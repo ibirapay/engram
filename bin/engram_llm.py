@@ -286,6 +286,23 @@ def _llamacpp_generate(prompt: str, role: str, cfg, *, audit_kind: str = "genera
     return text
 
 
+def _llamacpp_ping(cfg) -> None:
+    """Health without generating: GET /models must answer (auth included) and list the
+    configured model. Raises on failure, like _llamacpp_generate."""
+    lc = cfg.get("llama_cpp", {})
+    url = (lc.get("url") or "http://localhost:8080/v1").rstrip("/")
+    headers = {}
+    if lc.get("api_key"):
+        headers["Authorization"] = f"Bearer {lc['api_key']}"
+    req = urllib.request.Request(f"{url}/models", headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.loads(r.read().decode())
+    ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
+    want = lc.get("model")
+    if want and want not in ids:
+        raise RuntimeError(f"model {want!r} not served (models: {ids})")
+
+
 def _ollama_generate(prompt: str, role: str, cfg, *, audit_kind: str = "generation") -> str:
     oc = cfg.get("ollama", {})
     options = {
@@ -636,7 +653,10 @@ def health(cfg=None, force=False) -> dict:
             # real round-trip through the proxy — a --version check wouldn't exercise auth
             _ccg_generate("reply ok", "triage", cfg, audit_kind="health")
         elif b == "llama_cpp":
-            _llamacpp_generate("reply ok", "triage", cfg, audit_kind="health")
+            # No generation: a single-session server (Strata's solo path) replaces the cached
+            # conversation of whatever chat it served last with this probe, so a 10-min
+            # generate probe cost every idle chat a full prompt re-read.
+            _llamacpp_ping(cfg)
         else:
             _ollama_generate("reply ok", "triage", cfg, audit_kind="health")
         out["generate"] = True
