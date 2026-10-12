@@ -61,10 +61,31 @@ Turn the first two on only after you've watched the dry-run output and trust it.
 ## Daemon cadences
 ```yaml
 daemon:
-  intervals: { health: 300, graph: 1800, vector: 1800, maintenance: 21600, export: 86400, reconcile: 86400 }
+  intervals: { health: 300, graph: 1800, vector: 1800, maintenance: 21600, export: 86400, reconcile: 86400, logs: 86400 }
 schedule:
   times: ["03:30", "15:30"]   # systemd timer fallback fire times
+logs:
+  max_mb: 8   # rotate a ~/.claude/logs/*.log over this into <name>.1.gz ...
+  keep: 3     # ... keeping this many gzipped generations
 ```
+
+What the daemon tasks do beyond the obvious:
+
+- **`graph`.** It inserts new memories, and it also refreshes edited ones. When
+  `graph_sync.py` reports changed memories, the daemon runs
+  `graph_maint.py --refresh-changed --apply` for that tenant and store, then
+  inserts again. Before this, an edited memory kept its old content in the graph
+  forever, and the banner asking someone to run the refresh repeated every cycle.
+- **`logs`.** Plain-text logs used to grow without bound. Writers append per
+  line, so renaming a log away is safe. `llm_events.jsonl` rotates itself.
+- **Staged-candidate expiry.** `auto_graduate.staging_ttl_days`, default 14, is
+  housekeeping that runs whenever the pipeline passes `--apply`, even with
+  `auto_graduate.enabled: false`. Expired candidates move to `.staging/.expired/`
+  and can be recovered.
+
+On a host that runs `engram-daemon.service` system-wide, `install.sh --daemon
+systemd` leaves the per-user `engram.timer` and `engram-api.service` off. Their
+`--once` runs would only ever lose the singleton lock.
 
 ## Vector store (Qdrant) — optional
 A semantic index over the `.md` store for dense recall + fast (ANN) dedup. **Off by

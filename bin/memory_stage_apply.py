@@ -265,6 +265,11 @@ def main():
     if "--max" in args:
         max_per = int(args[args.index("--max") + 1])
 
+    # Expiry is housekeeping, not graduation: it follows the --apply the pipeline
+    # passes, NOT the lights-out switch. Tying it to the switch meant an install
+    # that never enabled auto-graduation also never expired anything, and
+    # .staging/ grew without bound (300 candidates, the oldest three months old).
+    housekeep = apply
     # Hard gate: real mutation requires BOTH the flag and the config switch.
     if apply and not ag["enabled"]:
         print("[stage-apply] --apply ignored: auto_graduate.enabled is false in engram.yaml "
@@ -280,7 +285,7 @@ def main():
     # user-direct candidate isn't silently destroyed — it's recoverable + auditable.
     pruned = 0
     ttl_days = int(ag.get("staging_ttl_days", 14))
-    if ttl_days > 0 and apply:
+    if ttl_days > 0 and housekeep:
         expired = STAGING / ".expired"
         cutoff = datetime.datetime.now().timestamp() - ttl_days * 86400
         for p in STAGING.glob("*.md"):

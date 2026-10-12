@@ -26,6 +26,7 @@ Paths are resolved from env (the installer / container set these):
 import fcntl
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -54,9 +55,10 @@ except Exception:
 #   distill (LLM) is gated WEEKLY inside memory_fixate_cron.sh.
 DEFAULT_INTERVALS = {"health": 300, "approvals": 300, "harvest": 3600,
                      "graph": 1800, "vector": 1800, "wiki": 1800, "maintenance": 86400,
-                     "backup": 86400, "curate": 604800, "export": 86400, "reconcile": 86400}
+                     "backup": 86400, "curate": 604800, "export": 86400, "reconcile": 86400,
+                     "logs": 86400}
 ORDER = ["health", "approvals", "harvest", "graph", "vector", "wiki", "maintenance",
-         "backup", "curate", "export", "reconcile"]
+         "backup", "curate", "export", "reconcile", "logs"]
 
 
 def cfg():
@@ -252,7 +254,10 @@ def save_state(s: dict):
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps(s, indent=1))
 
-def _run(cmd, timeout=3600) -> int:
+def _run(cmd, timeout=3600, output=None) -> int:
+    """Run a child, logging its stdout. A caller that acts on what the child
+    printed passes a list as `output` and gets the stdout appended to it — kept on
+    this one primitive so a test that fakes `_run` fakes every child process."""
     log("run: " + " ".join(str(c) for c in cmd))
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -260,6 +265,8 @@ def _run(cmd, timeout=3600) -> int:
             log(r.stdout.strip()[-2000:])
         if r.returncode:
             log(f"  exit {r.returncode}: {(r.stderr or '')[-500:]}")
+        if output is not None:
+            output.append(r.stdout or "")
         return r.returncode
     except Exception as e:
         log(f"  ERROR: {e}")
@@ -356,9 +363,28 @@ def task_graph():
     # Per tenant, like the vector task: graph_sync reads ONE store and inserts
     # into ONE Graphiti group, so a single pass would index whichever store the
     # environment happened to name and leave the others unsynced.
-    return _per_tenant("graph", lambda tenant, slug: _run(_scoped(
-        [sys.executable, str(ENGRAM_GRAPH / "graph_sync.py"), "--insert"],
-        tenant, slug) + ["--limit", "25"]) == 0)
+    return _per_tenant("graph", _graph_sync_store)
+
+# graph_sync only inserts NEW memories; an edited one is reported and left alone,
+# so the graph kept serving its old content indefinitely (the banner repeated
+# every cycle with nobody to act on it).
+GRAPH_CHANGED_RE = re.compile(r"^\[sync\] \d+ changed memory", re.MULTILINE)
+
+def _graph_sync_store(tenant, slug) -> bool:
+    """Insert new memories for one store, and refresh the ones edited since they
+    were inserted: graph_maint drops their stale episodes (and backfills sync
+    state for any that are byte-identical, which silences a false banner), then
+    a second insert re-adds them with current content."""
+    sync = _scoped([sys.executable, str(ENGRAM_GRAPH / "graph_sync.py"), "--insert"],
+                   tenant, slug) + ["--limit", "25"]
+    out = []
+    rc = _run(sync, output=out)
+    if rc == 0 and GRAPH_CHANGED_RE.search("".join(out)):
+        refresh = _scoped([sys.executable, str(ENGRAM_GRAPH / "graph_maint.py"),
+                           "--refresh-changed", "--apply"], tenant, slug)
+        if _run(refresh) == 0:
+            rc = _run(sync)
+    return rc == 0
 
 def task_vector():
     if not _vector_enabled():
@@ -567,10 +593,47 @@ def task_approvals():
         return
     _run([sys.executable, str(gate), "--poll"], timeout=60)
 
+# Plain-text logs in LOG_DIR (daemon.log, pipeline.log, codex-advisor.log, ...)
+# were append-only forever — daemon.log alone reached 13 MB, and the Telegram
+# gate re-reads all of pipeline.log on every activity check. Every writer opens
+# in append mode per write, so renaming a log away is safe: the next write
+# simply creates a fresh file. (llm_events.jsonl rotates itself.)
+LOG_ROTATE_DEFAULTS = {"max_mb": 8, "keep": 3}
+
+def rotate_log(path: Path, keep: int):
+    """path -> path.1.gz, shifting older generations up and dropping the oldest."""
+    import gzip
+    import shutil
+    path.with_name(f"{path.name}.{keep}.gz").unlink(missing_ok=True)
+    for n in range(keep - 1, 0, -1):
+        older = path.with_name(f"{path.name}.{n}.gz")
+        if older.exists():
+            older.replace(path.with_name(f"{path.name}.{n + 1}.gz"))
+    staged = path.with_name(f"{path.name}.1")
+    path.replace(staged)                      # atomic: writers reopen a new file
+    with open(staged, "rb") as src, gzip.open(f"{staged}.gz", "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    staged.unlink()
+
+def task_logs():
+    conf = {**LOG_ROTATE_DEFAULTS, **((cfg().get("logs") or {}))}
+    limit = float(conf["max_mb"]) * 1024 * 1024
+    keep = max(1, int(conf["keep"]))
+    for path in sorted(LOG_DIR.glob("*.log")):
+        try:
+            size = path.stat().st_size
+            if size > limit:
+                rotate_log(path, keep)
+                log(f"logs: rotated {path.name} ({size / 1048576:.1f} MB, keeping {keep})")
+        except OSError as error:
+            log(f"logs: could not rotate {path.name}: {error}")
+    return True
+
 TASKS = {"health": task_health, "approvals": task_approvals, "harvest": task_harvest,
          "graph": task_graph, "vector": task_vector, "wiki": task_wiki,
          "backup": task_backup, "maintenance": task_maintenance,
-         "curate": task_curate, "export": task_export, "reconcile": task_reconcile}
+         "curate": task_curate, "export": task_export, "reconcile": task_reconcile,
+         "logs": task_logs}
 
 
 def tick(force=None):

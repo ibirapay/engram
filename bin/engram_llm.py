@@ -617,7 +617,16 @@ def health(cfg=None, force=False) -> dict:
         return _HEALTH_CACHE["result"]
     cfg = _cfg(cfg)
     b = backend(cfg)
-    out = {"backend": b, "tier": tier(cfg), "generate": False, "embed": False, "detail": ""}
+    out = {"backend": b, "generate": False, "embed": False, "detail": ""}
+    # `tier` selects a model preset for Ollama only. Reported for every backend,
+    # it read "tier: small" beside a llama.cpp server running one large model;
+    # the other backends report the model they will actually call.
+    if b == "ollama":
+        out["tier"] = tier(cfg)
+    else:
+        model = (cfg.get(b) or {}).get("model") if isinstance(cfg.get(b), dict) else None
+        if model:
+            out["model"] = model
     try:
         if b == "claude":
             cc = cfg.get("claude", {})
@@ -655,7 +664,8 @@ def main():
         print(json.dumps(embed(sys.stdin.read().strip(), cfg))); return
     # default / --check
     h = health(cfg)
-    print(f"backend: {h['backend']}   tier: {h['tier']}")
+    print(f"backend: {h['backend']}   " + (f"tier: {h['tier']}" if "tier" in h
+                                            else f"model: {h.get('model', '?')}"))
     if h["backend"] == "ollama":
         print(f"ollama host: {_ollama_host(cfg)}")
         for role in ("harvest", "triage", "distill", "injection", "verify", "similarity"):

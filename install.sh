@@ -862,9 +862,21 @@ DENV
     elif [[ "${MEMORY_NIGHTLY_APPLY:-0}" == "1" ]]; then
       warn "MEMORY_NIGHTLY_APPLY=1 but nightly units missing from repo — NOT enabling"
     fi
-    if systemctl --user daemon-reload 2>/dev/null && systemctl --user enable --now engram.timer 2>/dev/null; then
-      say "systemd timer enabled (engram.timer); 'sudo loginctl enable-linger $USER' to run when logged out"
-      if [[ -x "$CLAUDE/rust/engram-app" ]]; then
+    # A host already running engram system-wide (engram-daemon.service --loop, plus
+    # its own engram-api) must not ALSO get the per-user timer and API: the timer's
+    # --once runs only ever lost the singleton lock (log noise every 30 min) and the
+    # user API competed for 127.0.0.1:8787. Leave them off, and switch off any a
+    # previous install enabled.
+    USER_UNITS=1
+    if systemctl is-enabled engram-daemon.service >/dev/null 2>&1; then
+      USER_UNITS=0
+      systemctl --user disable --now engram.timer engram-api.service >/dev/null 2>&1 || true
+      say "system-level engram-daemon.service is enabled — per-user engram.timer + engram-api left off"
+    fi
+    if systemctl --user daemon-reload 2>/dev/null \
+        && { (( USER_UNITS == 0 )) || systemctl --user enable --now engram.timer 2>/dev/null; }; then
+      (( USER_UNITS )) && say "systemd timer enabled (engram.timer); 'sudo loginctl enable-linger $USER' to run when logged out"
+      if (( USER_UNITS )) && [[ -x "$CLAUDE/rust/engram-app" ]]; then
         systemctl --user enable --now engram-api.service 2>/dev/null \
           && say "Rust API enabled on 127.0.0.1:8787" \
           || warn "could not enable engram-api.service"

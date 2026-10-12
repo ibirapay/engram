@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased — upkeep: graph refresh, log rotation, staging expiry, honest health
+
+- **Edited memories now reach the graph.** `graph_sync.py --insert` only inserts
+  new memories and merely printed "N changed memory(ies) — run graph_maint.py
+  --refresh-changed --apply"; nothing ran it, so the graph served old content
+  indefinitely. The daemon's graph task now runs that refresh, scoped to the
+  same tenant and store, whenever the banner appears, then inserts again.
+- **Log rotation.** A new daily daemon task, `logs`, rotates any
+  `~/.claude/logs/*.log` over `logs.max_mb` (default 8) into gzipped generations,
+  keeping `logs.keep` (default 3). daemon.log had reached 13 MB.
+- **Staged candidates expire again.** The `staging_ttl_days` expiry ran only when
+  auto-graduation was enabled. With the shipped default (off), `.staging/` grew
+  forever: 301 candidates, the oldest three months old. Expiry now follows the
+  pipeline's `--apply`. It moves candidates to `.staging/.expired/` rather than
+  deleting them.
+- **Health reports the model, not a meaningless tier.** `tier` selects an Ollama
+  preset; it was reported as "small" beside a llama.cpp backend. Non-Ollama
+  backends now report `model`.
+- **No duplicate daemons.** `install.sh --daemon systemd` no longer enables the
+  per-user `engram.timer`/`engram-api.service` on a host that already runs the
+  system `engram-daemon.service`, and it switches off any a previous install
+  enabled.
+- **Daemon children go through one primitive.** `_run(..., output=[])` captures
+  stdout for callers that act on it. A test faking `_run` therefore fakes every
+  child process, and no test can reach a live store.
+
+Tests: `tests/test_daemon_upkeep.py`.
+
 ## Unreleased — Codex CLI as a first-class engram client
 
 engram was Claude-Code-only: Codex sessions got no recall, and nothing they

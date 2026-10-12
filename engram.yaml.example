@@ -72,6 +72,14 @@ daemon:
     graph: 86400        # graph_sync.py --insert            (once/day)
     vector: 86400       # vector_sync.py --insert           (once/day)
     maintenance: 86400  # nightly fixate + light-pass pipeline (distill gated inside the cron)
+    # logs: 86400       # rotate ~/.claude/logs/*.log (see logs: below)
+
+# ── Log rotation (daemon `logs` task, daily) ───────────────────────────────
+# Plain-text logs over max_mb are renamed to <name>.1.gz, older generations shift
+# up, and anything beyond `keep` is dropped. llm_events.jsonl rotates itself.
+logs:
+  max_mb: 8
+  keep: 3
 
 # ── Backups (encrypted, off-host) ───────────────────────────────────────────
 # Daily restic backup of the AUTHORITATIVE data — the .md memory stores and the
