@@ -226,3 +226,39 @@ def tenant_of_slug(slug: str, cfg=None):
         if (slug or "").strip() in owned:
             return name
     return None
+
+
+def nearest_store_slug(directory, cfg=None, store_root=None):
+    """The slug of the deepest directory at or above ``directory`` holding a
+    store this install knows, or None.
+
+    Mirrors ``engram_tenant::nearest_store_dir`` (Rust), which the Codex recall
+    hook and MCP server use under ``--nearest-store``; harvest has to route a
+    Codex session to the same store recall reads it from. "Known" is a slug a
+    tenant claims, or, with no tenants configured, a store directory that exists
+    under ``store_root`` (default: the engram home's ``projects/``).
+
+    ``directory`` itself may match any store; an ANCESTOR never matches when it
+    is ``$HOME`` or a single-component path (``/root``, ``/tmp``) — those are
+    catch-alls that would adopt every unclaimed project beneath them. The
+    filesystem root is never a candidate.
+    """
+    cfg = _cfg(cfg)
+    tenants = _tenants(cfg)
+    if store_root is None:
+        home = os.environ.get("ENGRAM_BIN") or str(Path.home() / ".claude")
+        store_root = Path(home) / "projects"
+    user_home = Path(os.environ.get("HOME") or "/")
+    path = Path(directory)
+    for depth, ancestor in enumerate((path, *path.parents)):
+        if ancestor.parent == ancestor:
+            break
+        if depth and (len(ancestor.parts) - 1 < 2 or ancestor == user_home):
+            continue
+        slug = str(ancestor).replace("/", "-")
+        if tenants:
+            if tenant_of_slug(slug, cfg):
+                return slug
+        elif (Path(store_root) / slug / "memory").is_dir():
+            return slug
+    return None

@@ -2,6 +2,7 @@
 # memory_pipeline.sh — the unattended memory pipeline (stages ①→⑤), all local.
 #
 #   ①  memory_harvest.py        transcripts  -> .staging/ (quarantined candidates)
+#                               (+ --source codex: Codex CLI sessions, per-store)
 #   ②  memory_stage_apply.py    .staging/    -> recall (clean, user-direct only)
 #   ⑤  memory_skill_autoinstall.py  fixated memories -> installed skills
 #
@@ -44,6 +45,10 @@ log "pipeline start (apply='${APPLY:-dry}')"
 log "stage ① harvest"
 python3 "${HOME}/.claude/memory_harvest.py" >>"$PIPELOG" 2>&1 \
     || log "stage ① harvest errored (see pipeline.log)"
+# ①b Codex CLI sessions (a no-op unless harvest.codex.enabled). Each session is
+# staged into the store its working directory belongs to, not this one.
+python3 "${HOME}/.claude/memory_harvest.py" --source codex >>"$PIPELOG" 2>&1 \
+    || log "stage ①b codex harvest errored (see pipeline.log)"
 
 if (( HARVEST_ONLY )); then
     log "harvest-only — done"; exit 0
@@ -53,6 +58,15 @@ fi
 log "stage ②/④ graduate"
 python3 "${HOME}/.claude/memory_stage_apply.py" $APPLY >>"$PIPELOG" 2>&1 \
     || log "stage ②/④ graduate errored"
+# ...and every other store Codex harvest has staged into: stage-apply reads one
+# store, chosen by CLAUDE_MEMORY_SLUG.
+DEFAULT_SLUG="$(memory_slug 2>/dev/null || printf '%s' "$HOME" | sed 's|/|-|g')"
+while IFS= read -r codex_store; do
+    [[ -z "$codex_store" || "$codex_store" == "$DEFAULT_SLUG" ]] && continue
+    log "stage ②/④ graduate ($codex_store, from codex)"
+    CLAUDE_MEMORY_SLUG="$codex_store" python3 "${HOME}/.claude/memory_stage_apply.py" $APPLY \
+        >>"$PIPELOG" 2>&1 || log "stage ②/④ graduate errored ($codex_store)"
+done < <(python3 "${HOME}/.claude/memory_harvest.py" --codex-stores 2>/dev/null)
 
 # ⑤ Guarded skill auto-install (or dry-run if skill_autoinstall.enabled=false).
 log "stage ⑤ skill auto-install"

@@ -131,6 +131,28 @@ pub fn resolve_tenant(
     }
 }
 
+/// The deepest directory at or above `dir` holding a store this install knows,
+/// for clients that opt into `--nearest-store` (Codex).
+///
+/// "Knows" is the same test identity resolution applies afterwards: with
+/// tenancy configured, a slug some tenant CLAIMS — so the walk can only ever
+/// land on a store [`resolve_tenant`] will accept, and an unclaimed directory
+/// stays unclaimed rather than being adopted. On a pre-tenancy install, where
+/// every store is readable, a store directory that exists on disk.
+///
+/// The walk never climbs into a catch-all (`$HOME`, `/root`, `/tmp`): a tenant
+/// claiming `-root` owns a session IN `/root`, not every unclaimed project
+/// beneath it — see [`engram_paths::nearest_store_dir`].
+pub fn nearest_store_dir(config: &Config, config_path: &Path, dir: &Path) -> Option<PathBuf> {
+    engram_paths::nearest_store_dir(dir, |slug| {
+        if config.tenancy_enabled() {
+            config.tenant_of_slug(slug).is_some()
+        } else {
+            engram_paths::store_dir(config_path, slug).is_dir()
+        }
+    })
+}
+
 #[derive(Debug, Error, PartialEq)]
 pub enum TenantError {
     #[error(
@@ -565,6 +587,43 @@ mod tests {
     const TWO: &str = "tenants:\n  \
          homelab:\n    slugs: ['-root']\n    vault: /vaults/homelab\n  \
          work-company-x:\n    slugs: ['-root-MJSV']\n    vault: /vaults/work\n";
+
+    /// `--nearest-store` may only land on a store some tenant claims: a project
+    /// subdirectory reaches its tenant's store, and a directory under no
+    /// claimed store stays unresolved, so identity resolution still refuses it.
+    #[test]
+    fn nearest_store_lands_only_on_claimed_stores() {
+        let two = config(TWO);
+        let path = Path::new("/nonexistent/engram.yaml");
+        assert_eq!(
+            nearest_store_dir(&two, path, Path::new("/root/MJSV/api/src")),
+            Some(PathBuf::from("/root/MJSV"))
+        );
+        // `-root` is a catch-all: it owns /root itself, never /root/<unclaimed>.
+        assert_eq!(
+            nearest_store_dir(&two, path, Path::new("/root")),
+            Some(PathBuf::from("/root"))
+        );
+        assert_eq!(
+            nearest_store_dir(&two, path, Path::new("/root/scratch")),
+            None
+        );
+        assert_eq!(nearest_store_dir(&two, path, Path::new("/srv/x")), None);
+    }
+
+    /// Without tenants, a store is known when it exists on disk.
+    #[test]
+    fn nearest_store_without_tenants_follows_the_disk() {
+        let legacy = config("{}");
+        let home = std::env::temp_dir().join(format!("engram-nearest-{}", std::process::id()));
+        let config_path = home.join("engram.yaml");
+        std::fs::create_dir_all(home.join("projects/-srv-work/memory")).unwrap();
+        let found = nearest_store_dir(&legacy, &config_path, Path::new("/srv/work/api"));
+        let missing = nearest_store_dir(&legacy, &config_path, Path::new("/srv/other"));
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(found, Some(PathBuf::from("/srv/work")));
+        assert_eq!(missing, None);
+    }
 
     /// With tenancy configured, an absent `--tenant` must REFUSE — including
     /// when there is exactly one tenant to choose from.

@@ -221,6 +221,9 @@ def canonical_content(meta, body, provenance, sid):
     # Carry the explicit skill-promotion request through graduation so the promoter
     # sees it on the live memory (bypasses the maturity wait; keeps the runbook gate).
     promote_line = "\npromote: requested" if ((meta.get("harvest") or {}).get("promote") == "requested") else ""
+    # Candidates from a non-Claude client (memory_harvest.py --source codex) say so.
+    client = str((meta.get("harvest") or {}).get("client") or "").strip()
+    session = f"{client} session" if client else "session"
     return f"""---
 name: {name}
 description: {desc}
@@ -237,7 +240,7 @@ metadata:
 ## 1. {title}
 {body.strip()}
 {extra}
-_Provenance: auto-harvested from session {sid} ({provenance}); auto-graduated {now} by memory_stage_apply.py._
+_Provenance: auto-harvested from {session} {sid} ({provenance}); auto-graduated {now} by memory_stage_apply.py._
 """
 
 

@@ -108,6 +108,40 @@ pub fn slugify(path: &Path) -> String {
     path.to_string_lossy().replace('/', "-")
 }
 
+/// The deepest directory at or above `dir` whose slug `known` accepts.
+///
+/// Claude Code keeps a memory store per project directory, so its session cwd
+/// IS a store. A client with no per-directory memory of its own (Codex) runs
+/// sessions anywhere — `/srv/work/api/src` belongs to the `/srv/work` store, but
+/// slugifies to a store that does not exist, so recall found nothing. Walking up
+/// to the nearest store the install knows gives such a session the project it
+/// is working inside.
+///
+/// `dir` itself may match any store, exactly as a Claude Code session there
+/// would. An ANCESTOR must be a project-shaped directory: never `$HOME` or a
+/// single-component path (`/root`, `/tmp`, `/srv`). Those are catch-alls — a
+/// store claimed at `$HOME` would otherwise adopt every unclaimed project under
+/// it, so a work checkout nobody assigned would silently read the home store,
+/// where Claude Code in the same directory is refused.
+pub fn nearest_store_dir(dir: &Path, known: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let home = home_dir();
+    dir.ancestors()
+        .enumerate()
+        .filter(|(depth, ancestor)| {
+            *depth == 0 || (normal_components(ancestor) >= 2 && *ancestor != home.as_path())
+        })
+        .map(|(_, ancestor)| ancestor)
+        .filter(|ancestor| ancestor.parent().is_some())
+        .find(|ancestor| known(&slugify(ancestor)))
+        .map(Path::to_path_buf)
+}
+
+fn normal_components(path: &Path) -> usize {
+    path.components()
+        .filter(|part| matches!(part, std::path::Component::Normal(_)))
+        .count()
+}
+
 /// `<config dir>/projects/<slug>/memory` — the canonical markdown store.
 pub fn store_dir(config: &Path, slug: &str) -> PathBuf {
     config
@@ -188,6 +222,36 @@ mod tests {
         );
         // An explicit --slug still wins over both.
         assert_eq!(resolve_slug_in(Some("-pinned"), Some(supplied)), "-pinned");
+    }
+
+    /// A session in a project subdirectory resolves to the project's store and
+    /// the deepest known one wins; catch-all ancestors (`$HOME`, single-component
+    /// paths) are never adopted, though the session directory itself may be one.
+    #[test]
+    fn nearest_store_walks_up_to_project_stores_only() {
+        let _g = env_lock();
+        clear();
+        let known = |slug: &str| {
+            matches!(
+                slug,
+                "-srv" | "-srv-work" | "-srv-work-api" | "-home-tester" | "-home-tester-proj"
+            )
+        };
+        let nearest = |dir: &str| nearest_store_dir(Path::new(dir), known);
+        assert_eq!(nearest("/srv/work/api/src"), Some("/srv/work/api".into()));
+        assert_eq!(nearest("/srv/work/web"), Some("/srv/work".into()));
+        assert_eq!(
+            nearest("/home/tester/proj/x"),
+            Some("/home/tester/proj".into())
+        );
+        // catch-alls: only an exact match, never adopted from below
+        assert_eq!(nearest("/srv"), Some("/srv".into()));
+        assert_eq!(nearest("/srv/other"), None);
+        assert_eq!(nearest("/home/tester"), Some("/home/tester".into()));
+        assert_eq!(nearest("/home/tester/scratch"), None);
+        assert_eq!(nearest("/opt/x"), None);
+        // "/" slugifies to "-": never offered, even to a predicate that says yes.
+        assert_eq!(nearest_store_dir(Path::new("/"), |_| true), None);
     }
 
     /// Env vars are process-global and cargo runs tests on threads, so every test

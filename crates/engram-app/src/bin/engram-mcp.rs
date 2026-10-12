@@ -22,6 +22,12 @@ struct Args {
     /// Required on an install that defines tenants.
     #[arg(long, env = "ENGRAM_TENANT")]
     tenant: Option<String>,
+    /// Derive the default store from the deepest ancestor of the launch
+    /// directory that holds a known store, rather than the directory itself.
+    /// For clients that launch the server wherever a session happens to run
+    /// (Codex), not in a directory that is itself a store.
+    #[arg(long)]
+    nearest_store: bool,
 }
 
 #[tokio::main]
@@ -47,18 +53,23 @@ async fn main() {
     //
     // The identity still follows the launch directory's store when --tenant is
     // absent, so one global registration serves every identity on the host.
-    let derived = engram_paths::resolve_slug_in_cwd(None);
-    let tenant = match engram_config::Config::load(&config)
+    let loaded = engram_config::Config::load(&config);
+    let launch_dir = std::env::current_dir().ok().map(|dir| match &loaded {
+        Ok(loaded) if args.nearest_store => {
+            engram_tenant::nearest_store_dir(loaded, &config, &dir).unwrap_or(dir)
+        }
+        _ => dir,
+    });
+    let derived = engram_paths::resolve_slug_in(None, launch_dir.as_deref());
+    let tenant = match loaded.map_err(|e| e.to_string()).and_then(|loaded| {
+        engram_tenant::resolve_tenant(
+            &loaded,
+            args.tenant.as_deref(),
+            &derived,
+            args.slug.as_deref(),
+        )
         .map_err(|e| e.to_string())
-        .and_then(|loaded| {
-            engram_tenant::resolve_tenant(
-                &loaded,
-                args.tenant.as_deref(),
-                &derived,
-                args.slug.as_deref(),
-            )
-            .map_err(|e| e.to_string())
-        }) {
+    }) {
         Ok(tenant) => tenant,
         Err(error) => {
             eprintln!("engram-mcp: {error}");
@@ -87,11 +98,11 @@ async fn main() {
             "tools/list" => ok(
                 id,
                 json!({"tools":[
-                    {"name":"memory_recall","description":"Primary memory recall. Uses the configured graph backend; Graphiti compatibility preserves Graphiti ordering exactly.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]}},
-                    {"name":"memory_recall_hybrid","description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]}},
-                    {"name":"wiki_search","description":"Search this agent's Obsidian vault. Returns matching SECTIONS with their breadcrumb and path; use wiki_fetch to read the surrounding document.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]}},
-                    {"name":"wiki_fetch","description":"Read a vault document, or one of its sections, within a character budget. Use after wiki_search to get full context rather than a fragment.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"vault-relative path, as returned by wiki_search"},"heading":{"type":"string","description":"optional section name to narrow to"},"max_chars":{"type":"integer","minimum":500,"maximum":200000}},"required":["path"]}},
-                    {"name":"wiki_write","description":"File a note into this agent's own writable area of the vault. Only paths under the agent subtree are permitted; curated pages are read-only. Markdown only. Credentials are redacted before the file is written.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"vault-relative path under the agent subtree, ending in .md"},"content":{"type":"string"},"mode":{"type":"string","enum":["create","append","replace"],"description":"create (default) refuses to overwrite; append adds; replace overwrites"}},"required":["path","content"]}}
+                    {"name":"memory_recall","description":"Primary memory recall. Uses the configured graph backend; Graphiti compatibility preserves Graphiti ordering exactly.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+                    {"name":"memory_recall_hybrid","description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+                    {"name":"wiki_search","description":"Search this agent's Obsidian vault. Returns matching SECTIONS with their breadcrumb and path; use wiki_fetch to read the surrounding document.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+                    {"name":"wiki_fetch","description":"Read a vault document, or one of its sections, within a character budget. Use after wiki_search to get full context rather than a fragment.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"vault-relative path, as returned by wiki_search"},"heading":{"type":"string","description":"optional section name to narrow to"},"max_chars":{"type":"integer","minimum":500,"maximum":200000}},"required":["path"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+                    {"name":"wiki_write","description":"File a note into this agent's own writable area of the vault. Only paths under the agent subtree are permitted; curated pages are read-only. Markdown only. Credentials are redacted before the file is written.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"vault-relative path under the agent subtree, ending in .md"},"content":{"type":"string"},"mode":{"type":"string","enum":["create","append","replace"],"description":"create (default) refuses to overwrite; append adds; replace overwrites"}},"required":["path","content"]},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}}
                 ]}),
             ),
             "tools/call" => {

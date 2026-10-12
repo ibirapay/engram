@@ -32,6 +32,8 @@ CLI:
   memory_harvest.py --since-all        # ignore the watermark; reprocess everything (backfill)
   memory_harvest.py --dry-run          # extract + classify but DON'T write staging files
   memory_harvest.py --max-chars N      # cap transcript text sent per model call (default 24000)
+  memory_harvest.py --source codex     # harvest Codex CLI sessions instead (harvest.codex.enabled)
+  memory_harvest.py --codex-stores     # list the stores Codex harvest has staged into
 """
 from __future__ import annotations
 
@@ -266,19 +268,24 @@ PROMOTE_INTENT_RE = re.compile(
     r"\bso you can (do|run|use|repeat) (this|that|it)\b", re.IGNORECASE)
 
 
-def write_candidate(cand, provenance, session_id, valid_ids, promote=False):
+def write_candidate(cand, provenance, session_id, valid_ids, promote=False,
+                    staging=None, client=None):
+    staging = staging or STAGING
     typ = cand.get("type") if cand.get("type") in VALID_TYPES else "reference"
     base = _safe_name(cand.get("name"))
     fname = f"{typ}_{base}.md"
-    path = STAGING / fname
+    path = staging / fname
     n = 2
     while path.exists():
-        path = STAGING / f"{typ}_{base}-{n}.md"
+        path = staging / f"{typ}_{base}-{n}.md"
         n += 1
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     cites = [c for c in (cand.get("cites") or []) if c in valid_ids]
     desc = (cand.get("description") or "").replace("\n", " ").strip()
     body = (cand.get("body") or "").strip()
+    # Only non-Claude clients are stamped: an absent `client` has always meant a
+    # Claude Code transcript, and every existing candidate relies on that.
+    client_line = f"\n  client: {client}" if client else ""
     doc = f"""---
 name: {path.stem}
 description: {desc}
@@ -288,7 +295,7 @@ harvest:
   status: quarantined
   provenance: {provenance}
   skill_eligible: {str(provenance == "user-direct").lower()}
-  source_session: {session_id}
+  source_session: {session_id}{client_line}
   cites: {json.dumps(cites)}
   confidence: {float(cand.get('confidence') or 0.0):.2f}
   harvested_at: {now}
@@ -322,8 +329,13 @@ def save_state(state):
 # ----------------------------------------------------------------------------
 
 def harvest_transcript(path: Path, role: str, max_chars: int, state: dict,
-                       use_watermark: bool, dry_run: bool):
-    fkey = path.name
+                       use_watermark: bool, dry_run: bool, *, segment=None,
+                       staging=None, fkey=None, session_id=None, client=None):
+    """Harvest one transcript's new turns. The keyword arguments let another
+    client's transcript (Codex) reuse the whole pipeline — watermark, budget,
+    provenance, staging — with its own parser, store and state key."""
+    segment = segment or segment_events
+    fkey = fkey or path.name
     rec = state["files"].get(fkey, {}) if use_watermark else {}
     offset = int(rec.get("offset", 0)) if use_watermark else 0
     size = path.stat().st_size
@@ -348,7 +360,7 @@ def harvest_transcript(path: Path, role: str, max_chars: int, state: dict,
         line_end_off.append(pos)          # byte offset just AFTER this line
     new_offset = pos
 
-    segs = segment_events(new_lines)
+    segs = segment(new_lines)
     if not segs:
         if use_watermark:
             state["files"][fkey] = {"offset": new_offset}
@@ -362,7 +374,7 @@ def harvest_transcript(path: Path, role: str, max_chars: int, state: dict,
     else:
         watermark_off = new_offset
     seg_kind = {s["id"]: s["kind"] for s in segs}
-    session_id = path.stem
+    session_id = session_id or path.stem
 
     prompt = EXTRACT_PROMPT.format(segments=rendered)
     raw = memory_ai.ollama_generate(prompt, role=role)
@@ -398,7 +410,8 @@ def harvest_transcript(path: Path, role: str, max_chars: int, state: dict,
             "promote": promote,
         }
         if not dry_run:
-            out["path"] = str(write_candidate(c, prov, session_id, valid_ids, promote=promote))
+            out["path"] = str(write_candidate(c, prov, session_id, valid_ids, promote=promote,
+                                              staging=staging, client=client))
         results.append(out)
 
     if use_watermark and not dry_run:
@@ -408,8 +421,202 @@ def harvest_transcript(path: Path, role: str, max_chars: int, state: dict,
             "candidates": results}
 
 
+# ----------------------------------------------------------------------------
+# Codex CLI sessions (--source codex).
+#
+# Codex keeps no per-project memory dir: every session, from any directory, lands
+# in $CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl. So each session is routed
+# to the store its working directory belongs to — the same nearest-store rule the
+# Codex recall hook reads with (engram_tenant.nearest_store_slug) — and a session
+# under no known store is not harvested at all.
+#
+# Most rollouts on a host that uses engram are NOT conversations: `codex exec`
+# runs (engram's own Codex advisor, review gates, other agents) and subagent /
+# guardian-review threads. Harvesting those would encode tool prompts as facts,
+# so only sessions whose session_meta `source` is listed in
+# harvest.codex.sources (default: the interactive cli + IDE) and whose
+# thread_source is "user" are read.
+# ----------------------------------------------------------------------------
+
+CODEX_DEFAULT_SOURCES = ("cli", "vscode")
+CODEX_STATE_PREFIX = "codex/"
+
+
+def codex_settings(cfg) -> dict:
+    block = ((cfg.get("harvest") or {}).get("codex") or {})
+    return block if isinstance(block, dict) else {}
+
+
+def codex_home(cfg) -> Path:
+    configured = str(codex_settings(cfg).get("home") or "").strip()
+    if configured:
+        return Path(os.path.expanduser(configured))
+    return Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+
+
+def codex_session_meta(path: Path):
+    """The rollout's first record (session_meta) payload, or None."""
+    try:
+        with path.open("rb") as fh:
+            ev = json.loads(fh.readline().decode("utf-8", "ignore"))
+    except Exception:
+        return None
+    if ev.get("type") != "session_meta":
+        return None
+    meta = ev.get("payload")
+    return meta if isinstance(meta, dict) else None
+
+
+def codex_session_wanted(meta, sources) -> bool:
+    """Interactive, top-level sessions only. `source` is a plain string for
+    cli/exec/vscode and an object for subagents, so a non-string never matches."""
+    if not meta:
+        return False
+    source = meta.get("source")
+    if not isinstance(source, str) or source not in sources:
+        return False
+    return (meta.get("thread_source") or "user") == "user"
+
+
+def _codex_texts(content):
+    out = []
+    for block in content if isinstance(content, list) else []:
+        if isinstance(block, dict) and str(block.get("type", "")).lower() == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                out.append(text)
+    return out
+
+
+def segment_codex_events(lines):
+    """Codex rollout lines -> the same U#/A# segments segment_events produces.
+
+    Only the event stream's own message records are read: `item_completed`
+    UserMessage/AgentMessage (current) and `user_message`/`agent_message`
+    (older Codex; a rollout carries one style or the other). The `response_item`
+    copies are deliberately ignored — their user role also carries the injected
+    AGENTS.md and environment context, which are not the operator's words, and
+    hook output arrives there as developer messages. Tool calls, command output
+    and reasoning never become segments.
+    """
+    segs = []
+    u = a = 0
+    for line_idx, line in enumerate(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        if ev.get("type") != "event_msg":
+            continue
+        payload = ev.get("payload") or {}
+        kind, texts = None, []
+        if payload.get("type") == "item_completed":
+            item = payload.get("item") or {}
+            if item.get("type") == "UserMessage":
+                kind, texts = "user-direct", _codex_texts(item.get("content"))
+            elif item.get("type") == "AgentMessage":
+                kind, texts = "assistant", _codex_texts(item.get("content"))
+        elif payload.get("type") == "user_message":
+            kind, texts = "user-direct", [payload.get("message") or ""]
+        elif payload.get("type") == "agent_message":
+            kind, texts = "assistant", [payload.get("message") or ""]
+        for t in texts:
+            t = t.strip() if isinstance(t, str) else ""
+            if kind == "user-direct":
+                t = _strip_injected(t)
+            if not t:
+                continue
+            if kind == "user-direct":
+                u += 1
+                segs.append({"id": f"U{u}", "kind": kind, "text": t, "line_idx": line_idx})
+            else:
+                a += 1
+                segs.append({"id": f"A{a}", "kind": kind, "text": t, "line_idx": line_idx})
+    return segs
+
+
+def codex_store_for(meta, cfg):
+    """The memory store slug a Codex session belongs to, or None."""
+    cwd = (meta or {}).get("cwd")
+    if not isinstance(cwd, str) or not cwd.startswith("/"):
+        return None
+    import engram_tenant
+    return engram_tenant.nearest_store_slug(cwd, cfg)
+
+
+def codex_stores(state) -> list:
+    """Stores Codex harvest has staged into — memory_pipeline.sh graduates each."""
+    return sorted(set(state.get("codex_stores") or []))
+
+
+def harvest_codex(cfg, role, max_chars, max_files, idle_min, dry_run, since_all,
+                  only=None):
+    """Harvest Codex rollouts; returns (summary, state, use_watermark)."""
+    settings = codex_settings(cfg)
+    sources = settings.get("sources") or list(CODEX_DEFAULT_SOURCES)
+    max_files = int(settings.get("max_files_per_run", max_files))
+    use_watermark = not since_all and only is None
+    state = load_state()
+    if only is not None:
+        targets = [only]
+    else:
+        root = codex_home(cfg) / "sessions"
+        targets = sorted(root.glob("**/rollout-*.jsonl"), key=lambda p: p.stat().st_mtime) \
+            if root.is_dir() else []
+    now_ts = datetime.datetime.now().timestamp()
+    projects = HOME / ".claude" / "projects"
+    if os.environ.get("ENGRAM_BIN"):
+        projects = Path(os.environ["ENGRAM_BIN"]) / "projects"
+    summary, processed = [], 0
+    for t in targets:
+        fkey = CODEX_STATE_PREFIX + t.name
+        size = t.stat().st_size
+        if use_watermark:
+            if int(state["files"].get(fkey, {}).get("offset", 0)) >= size:
+                continue
+            if idle_min > 0 and (now_ts - t.stat().st_mtime) < idle_min * 60:
+                continue
+        meta = codex_session_meta(t)
+        slug_ = codex_store_for(meta, cfg) if codex_session_wanted(meta, sources) else None
+        if not slug_:
+            # Not a conversation we harvest (exec/subagent run, or a directory no
+            # store claims). Mark it read so it is never re-opened; a later turn
+            # appended to it is still picked up, and skipped the same way.
+            if use_watermark and not dry_run:
+                state["files"][fkey] = {"offset": size, "skipped": True}
+            continue
+        if processed >= max_files:
+            break
+        staging = projects / slug_ / "memory" / ".staging"
+        if not dry_run:
+            staging.mkdir(parents=True, exist_ok=True)
+        try:
+            res = harvest_transcript(
+                t, role, max_chars, state, use_watermark, dry_run, segment=segment_codex_events,
+                staging=staging, fkey=fkey, session_id=meta.get("session_id") or meta.get("id"),
+                client="codex")
+        except Exception as e:
+            print(f"[harvest] {t.name}: ERROR {e}", file=sys.stderr)
+            continue
+        res["store"] = slug_
+        summary.append(res)
+        if res.get("segments"):
+            processed += 1
+        if res.get("candidates") and not dry_run:
+            state["codex_stores"] = sorted(set(codex_stores(state)) | {slug_})
+    return summary, state, use_watermark
+
+
 def main():
     args = sys.argv[1:]
+    if "--codex-stores" in args:
+        # For memory_pipeline.sh: one store per line, the ones Codex harvest has
+        # staged into, so stage ② graduates them too. No LLM, no config gate.
+        print("\n".join(codex_stores(load_state())))
+        return
     cfg = memory_ai.load()
     if not memory_ai.local_enabled(cfg):
         print("local_enabled is false — harvest skipped.")
@@ -434,6 +641,25 @@ def main():
         max_files = int(args[args.index("--max-files") + 1])
     dry_run = "--dry-run" in args
     use_watermark = "--since-all" not in args and "--transcript" not in args
+    idle_min = float((cfg.get("harvest") or {}).get("idle_minutes", 30))
+    if "--idle-minutes" in args:
+        idle_min = float(args[args.index("--idle-minutes") + 1])
+
+    source = args[args.index("--source") + 1] if "--source" in args else "claude"
+    if source == "codex":
+        if "--transcript" not in args and not codex_settings(cfg).get("enabled"):
+            print("harvest.codex.enabled is false — codex harvest skipped.")
+            return
+        only = Path(args[args.index("--transcript") + 1]) if "--transcript" in args else None
+        summary, state, use_watermark = harvest_codex(
+            cfg, role, max_chars, max_files, idle_min, dry_run, "--since-all" in args, only)
+        if use_watermark and not dry_run:
+            save_state(state)
+        report(summary, role, dry_run, "per-store .staging/ (see store= above)")
+        return
+    if source != "claude":
+        print(f"[harvest] unknown --source {source!r} (claude|codex)", file=sys.stderr)
+        sys.exit(2)
 
     STAGING.mkdir(parents=True, exist_ok=True)
 
@@ -447,9 +673,6 @@ def main():
     # (active session) keeps gaining bytes, so harvesting it on a schedule would pay
     # tokens on the growing tail of an in-progress conversation, repeatedly. Skip any
     # transcript touched within `idle_minutes` — harvest it once it has settled.
-    idle_min = float((cfg.get("harvest") or {}).get("idle_minutes", 30))
-    if "--idle-minutes" in args:
-        idle_min = float(args[args.index("--idle-minutes") + 1])
     now_ts = datetime.datetime.now().timestamp()
 
     state = load_state()
@@ -479,7 +702,10 @@ def main():
 
     if use_watermark and not dry_run:
         save_state(state)
+    report(summary, role, dry_run, STAGING)
 
+
+def report(summary, role, dry_run, staged_into):
     # Print a structural summary ONLY — never candidate bodies (may hold secrets).
     total = sum(len(r.get("candidates", [])) for r in summary)
     by_prov = {}
@@ -494,12 +720,13 @@ def main():
         cs = r.get("candidates", [])
         if not cs:
             continue
-        print(f"\n{r['file']}  (segs={r.get('segments')}, user-direct={r.get('user_direct_segs')}):")
+        store = f", store={r['store']}" if r.get("store") else ""
+        print(f"\n{r['file']}  (segs={r.get('segments')}, user-direct={r.get('user_direct_segs')}{store}):")
         for c in cs:
             nm = _safe_name(c.get("name"))
             print(f"  - [{c['provenance']:<11}] {c.get('type') or '?':<9} {nm}  cites={c['cites']} conf={c.get('confidence')}")
     if not dry_run:
-        print(f"\nstaged into {STAGING}  (quarantined — not in recall until graduated)")
+        print(f"\nstaged into {staged_into}  (quarantined — not in recall until graduated)")
 
 
 if __name__ == "__main__":

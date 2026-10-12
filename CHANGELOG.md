@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased — Codex CLI as a first-class engram client
+
+engram was Claude-Code-only: Codex sessions got no recall, and nothing they
+learned reached memory. Codex is now wired the way Claude Code is, with the
+differences its model forces.
+
+- **`bin/engram_codex.py install|status|uninstall`** (run by `install.sh` when
+  `codex` is on `PATH`; `--codex` / `--no-codex`):
+  - Registers the `engram-rust` MCP server with its own `ENGRAM_BIN` and
+    `ENGRAM_CONFIG`, and `default_tools_approval_mode = "writes"`. Codex refused
+    every MCP call under `codex exec` and asked for each one interactively.
+  - Merges the prompt recall hook into `~/.codex/hooks.json`.
+  - Writes a usage block into `~/.codex/AGENTS.md`.
+  - Codex silently skips untrusted hooks and pins trust to its own hash of the
+    hook. The hook is trusted through `codex app-server` (`hooks/list` →
+    `config/batchWrite`). `status` detects a voided trust and `install` re-trusts.
+- **`--nearest-store`** on `engram-recall-hook` and `engram-mcp`. A session
+  resolves to the deepest claimed store at or above its cwd. Before this, a Codex
+  session in `/root/MJSV/Courtyard-backend` was refused, because no tenant owns
+  that slug. Ancestors that are `$HOME` or single-component paths are never
+  adopted: the cwd may match them, but an unassigned project under `/root` does
+  not inherit the home store. Mirrored in Python as
+  `engram_tenant.nearest_store_slug`.
+- **`--interactive-only`** on the hook. Codex runs prompt hooks for `codex exec`
+  too, which here means engram's own Codex advisor and other agents. The hook now
+  reads the session's `session_meta` and stays silent for exec, subagent and
+  guardian-review sessions.
+- **MCP tool annotations.** Recall and wiki reads are annotated `readOnlyHint`,
+  and `wiki_write` is annotated destructive.
+- **Harvest from Codex sessions** (`harvest.codex.enabled`, off by default):
+  - `memory_harvest.py --source codex` reads only interactive top-level rollouts.
+    On this host that is 22 of 155; the rest are `exec` runs and subagents.
+  - It reads only the user and assistant messages from the event stream. Both the
+    current `item_completed` and the older `user_message` formats parse.
+  - Each session is staged into its own store. The pipeline graduates every store
+    Codex staged into, and graduated memories say they came from a codex session.
+- **Not registered for Codex:** the Python `engram-graph` and `engram-vector`
+  servers. They take a fixed `ENGRAM_TENANT`, which under Codex would serve one
+  identity's index to every project.
+
+Tests: `tests/test_install_codex.sh` (fake `codex` incl. app-server),
+`tests/test_harvest_codex.py`, and Rust unit tests for the nearest-store rule.
+
 ## Unreleased — fix the 24/7 graph re-harvest loop (per-tenant ingest state)
 
 The local model was being called around the clock. Root cause: the graph ingest's

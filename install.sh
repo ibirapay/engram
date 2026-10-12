@@ -8,6 +8,7 @@
 #   --graph | --no-graph        (build the Neo4j graph venv + register the MCP server)
 #   --vector | --no-vector      (build the Qdrant vector venv + register the MCP server)
 #   --hermes | --no-hermes      (also register the MCP servers with hermes; default: auto)
+#   --codex | --no-codex        (also wire the Codex CLI: MCP, recall hook, AGENTS.md; default: auto)
 #   --no-start-services         (do NOT `docker compose up` Neo4j/Qdrant; just print how)
 #   --yes                       (accept defaults, no prompts)
 #
@@ -24,6 +25,7 @@ SETTINGS="$CLAUDE/settings.json"
 BACKEND=""; TIER="small"; OLLAMA_HOST="http://localhost:11434"
 STORAGE="local"; REPO_REMOTE=""; DAEMON="none"; YES=0; WANT_GRAPH="auto"; WANT_VECTOR="auto"
 WANT_HERMES="auto"   # auto = register only if the hermes CLI is on PATH
+WANT_CODEX="auto"    # auto = wire Codex only if the codex CLI is on PATH
 WANT_BACKUP="no"     # off unless asked: backups need an operator-provided bucket
 WANT_SILVERBULLET="no"  # off unless asked: stands up a web editor per vault
 WANT_WEB_AUTH="no"      # off unless asked: one web credential for atlas + SilverBullet
@@ -48,10 +50,12 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --no-web-auth) WANT_WEB_AUTH="no"; shift;;
   --hermes) WANT_HERMES="yes"; shift;;
   --no-hermes) WANT_HERMES="no"; shift;;
+  --codex) WANT_CODEX="yes"; shift;;
+  --no-codex) WANT_CODEX="no"; shift;;
   --start-services) START_SERVICES="yes"; shift;;
   --no-start-services) START_SERVICES="no"; shift;;
   --yes|-y) YES=1; shift;;
-  -h|--help) sed -n '2,17p' "$0"; exit 0;;
+  -h|--help) sed -n '2,18p' "$0"; exit 0;;
   *) echo "unknown arg: $1" >&2; exit 2;;
 esac; done
 
@@ -114,6 +118,27 @@ hermes_register() {
   fi
 }
 
+# codex_register — make the Codex CLI an engram client too, via engram_codex.py:
+# the engram-rust MCP server, the prompt recall hook, an AGENTS.md block. No-op
+# when codex isn't installed. Runs AFTER the Rust binaries are in place, since
+# both the MCP entry and the hook point at them. Two things only Codex itself can
+# do are done through it rather than by editing config.toml here: trusting the
+# hook (Codex silently SKIPS an untrusted one, and trust is pinned to a hash of
+# Codex's choosing) and the MCP approval mode (Codex otherwise asks before every
+# recall, and refuses outright under `codex exec`).
+codex_register() {
+  [[ "$WANT_CODEX" == no ]] && return 0
+  if ! command -v codex >/dev/null; then
+    [[ "$WANT_CODEX" == yes ]] && warn "codex not found on PATH — skipping the Codex integration"
+    return 0
+  fi
+  if python3 "$CLAUDE/engram_codex.py" install --engram-home "$CLAUDE"; then
+    say "Codex wired to engram (check: python3 $CLAUDE/engram_codex.py status)"
+  else
+    warn "Codex integration incomplete (see above) — re-run: python3 $CLAUDE/engram_codex.py install"
+  fi
+}
+
 # ---- prereqs ----
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 1; }
 command -v jq >/dev/null || warn "jq not found — settings.json hook merge will be skipped (install jq + re-run)"
@@ -129,7 +154,7 @@ ask STORAGE "Storage (local / github)" "$STORAGE"
 ask DAEMON "24h daemon (none / systemd / docker)" "$DAEMON"
 if [[ "$WANT_GRAPH" == auto ]]; then WANT_GRAPH="yes"; ask WANT_GRAPH "Build the Neo4j graph (yes/no)" "yes"; fi
 if [[ "$WANT_VECTOR" == auto ]]; then WANT_VECTOR="no"; ask WANT_VECTOR "Build the Qdrant vector index (yes/no)" "no"; fi
-say "backend=$BACKEND tier=$TIER storage=$STORAGE daemon=$DAEMON graph=$WANT_GRAPH vector=$WANT_VECTOR hermes=$WANT_HERMES"
+say "backend=$BACKEND tier=$TIER storage=$STORAGE daemon=$DAEMON graph=$WANT_GRAPH vector=$WANT_VECTOR hermes=$WANT_HERMES codex=$WANT_CODEX"
 
 # ---- place files ----
 mkdir -p "$CLAUDE/commands" "$CLAUDE/graph" "$CLAUDE/vector" "$CLAUDE/logs"
@@ -751,6 +776,7 @@ if command -v jq >/dev/null; then
   fi
   say "hooks merged into settings.json"
 fi
+codex_register
 
 # ---- seed synthetic examples (only if store empty) ----
 # SLUG/STORE resolved above, before the vector rebuild that depends on them.

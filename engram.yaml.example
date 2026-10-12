@@ -230,6 +230,11 @@ light_pass:
 harvest:
   max_files_per_run: 4
   idle_minutes: 30              # only harvest a chat idle >= this (finished session); avoids paying tokens on an active chat
+  codex:                        # also learn from Codex CLI sessions (see CONFIG.md "Codex CLI")
+    enabled: false              # memory_harvest.py --source codex; each session -> its cwd's nearest claimed store
+    # home: ~/.codex            # default: $CODEX_HOME, else ~/.codex
+    # sources: [cli, vscode]    # session_meta.source values harvested; `exec` (automation) is excluded by default
+    # max_files_per_run: 4
 
 auto_graduate:                     # stage ②/④
   enabled: false                   # OFF by default — flip on once you trust the harvester's output
