@@ -29,6 +29,7 @@ for _candidate in (_HERE.parent / "bin", _HERE.parent, Path.home() / ".claude"):
     if str(_candidate) not in sys.path:
         sys.path.append(str(_candidate))
 
+import engram_addons
 import engram_tenant
 from mg_config import build_graphiti
 
@@ -49,6 +50,11 @@ async def recall_records(query: str, k: int = 8, group: str = None) -> dict:
     older copy would get a silently unfiltered result; the Rust compatibility leg
     refuses a reply whose echo is missing or wrong rather than trusting that the
     flag was understood. Do not remove it from the payload.
+
+    `contract` is the reply's version (engram_addons.GRAPH_CONTRACT_VERSION). The
+    Rust leg refuses a reply without it, so a binary never parses the output of a
+    script older than the shape it expects. It is on BOTH return paths, the empty
+    one included: "nothing matched" must not read as "an old script".
     """
     group = group or engram_tenant.LEGACY_GRAPH_GROUP
     g = build_graphiti()
@@ -63,7 +69,8 @@ async def recall_records(query: str, k: int = 8, group: str = None) -> dict:
             for u in (getattr(e, "episodes", None) or []):
                 fact_by_ep[u].append(e.fact)
         if not fact_by_ep:
-            return {"records": [], "neighbours": [], "group": group}
+            return {"records": [], "neighbours": [], "group": group,
+                    "contract": engram_addons.GRAPH_CONTRACT_VERSION}
 
         recs, _, _ = await g.driver.execute_query(
             "MATCH (e:Episodic) WHERE e.uuid IN $u AND e.group_id = $g "
@@ -99,7 +106,8 @@ async def recall_records(query: str, k: int = 8, group: str = None) -> dict:
             u=[r for r in ranked][: len(records)], g=group,
         )
         neighbours = sorted({r["name"] for r in nbrs if r["name"]})
-        return {"records": records, "neighbours": neighbours, "group": group}
+        return {"records": records, "neighbours": neighbours, "group": group,
+                "contract": engram_addons.GRAPH_CONTRACT_VERSION}
     finally:
         await g.close()
 
@@ -171,7 +179,8 @@ async def _main():
     # array (memory_recall.graph_recall_leg). --json-full prints the whole reply,
     # including `neighbours` — the 1-hop related memories that --json silently drops
     # and that therefore never reached the hybrid layer or the Rust compatibility
-    # path at all — and `group`, the scoping echo the Rust leg verifies.
+    # path at all — `group`, the scoping echo the Rust leg verifies, and
+    # `contract`, the reply version it checks first.
     data = await recall_records(query, k, group)
     if options.get("--json-full"):
         print(json.dumps(data))

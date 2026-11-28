@@ -1,0 +1,15 @@
+# The graphiti add-on's Python footprint (addons.graph: graphiti).
+#
+# Installed into <engram graph dir>/venv by install.sh, and ONLY there: the writer
+# (graph_sync.py -> memory_graph_insert.py), the recall script
+# (memory_graph_recall.py) and the engram-graph MCP server run under that venv's
+# interpreter. Nothing else in engram imports these packages.
+#
+# Exact pins, on purpose: they are the versions the deployed venv already runs, so
+# the installer's metadata probe passes on an existing install and nothing is
+# changed there. Bump them together, by hand, after testing the writer.
+graphiti-core==0.29.2
+neo4j==6.2.0
+mcp[cli]==1.27.2
+fastembed==0.8.0
+pyyaml==6.0.3

@@ -17,6 +17,7 @@ Registered (the installer does this for you) with:
         <engram graph dir>/venv/bin/python <engram graph dir>/mg_mcp_server.py
 """
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -24,9 +25,12 @@ logging.getLogger("neo4j").setLevel(logging.ERROR)
 logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
 
 # mg_config pulls in the shared engine modules (memory_ai / engram_llm), which
-# live flat in ~/.claude; make that importable.
-if str(Path.home() / ".claude") not in sys.path:
-    sys.path.append(str(Path.home() / ".claude"))
+# live flat in ~/.claude; make that importable. Both layouts are covered: `bin/`
+# beside this directory in the repo, and flat in ~/.claude after install.
+_HERE = Path(__file__).resolve().parent
+for _candidate in (_HERE.parent / "bin", _HERE.parent, Path.home() / ".claude"):
+    if str(_candidate) not in sys.path:
+        sys.path.append(str(_candidate))
 
 from mcp.server.fastmcp import FastMCP
 from mg_config import build_graphiti, active_group
@@ -43,17 +47,55 @@ async def _graph():
     return _g
 
 
+def _tenant_from_store():
+    """The tenant that owns the store this server was started in, or None.
+
+    Used only when ENGRAM_TENANT is unset. A client that registers this server
+    without a tenant (`claude mcp add` with no -e) still starts it in a project
+    directory, and the store for that directory belongs to exactly one tenant. The
+    store slug follows the order the `engram-rust` MCP server uses in the same
+    Claude session (engram_paths::resolve, registered without --nearest-store):
+    CLAUDE_MEMORY_SLUG, then the operator's pin in `<engram home>/engram.env`, then
+    the exact slugified working directory. There is deliberately no walk up to a
+    parent store: that is the Codex / `--nearest-store` rule, and applying it here
+    would let the graph tools answer from a subgraph recall refuses to read.
+
+    Returns None when tenancy is off. Raises TenantError naming the slug when the
+    slug resolves but no tenant claims it (the Rust `unowned store <slug>`); a
+    store no tenant claims is never guessed at."""
+    import engram_tenant
+
+    if not engram_tenant.names():
+        return None
+    slug = (os.environ.get("CLAUDE_MEMORY_SLUG") or "").strip()
+    if not slug:
+        slug = (engram_tenant.pinned_slug() or "").strip()
+    if not slug:
+        slug = os.getcwd().replace("/", "-")
+    tenant = engram_tenant.tenant_of_slug(slug)
+    if tenant is None:
+        raise engram_tenant.TenantError(
+            f"unowned store {slug}: no tenant claims it; set ENGRAM_TENANT "
+            f"(known tenants: {', '.join(engram_tenant.names())})")
+    return tenant
+
+
 def _active_group() -> str:
     """The Graphiti group_id this server is allowed to read. Resolved from the
-    tenant (ENGRAM_TENANT) so EVERY tool below is confined to one identity's
-    subgraph — without it `g.search()` / an unscoped Cypher would return another
-    tenant's facts once Neo4j holds multiple identities. On a pre-tenancy install
-    this is the historical `canonical` group and nothing changes. Resolved once;
-    on a tenanted install with no tenant selected active_group() fails loudly,
-    which is the point — the server must not fall back to the shared group."""
+    tenant so EVERY tool below is confined to one identity's subgraph — without it
+    `g.search()` / an unscoped Cypher would return another tenant's facts once
+    Neo4j holds multiple identities. ENGRAM_TENANT wins when set; otherwise the
+    tenant that owns this session's store (_tenant_from_store). On a pre-tenancy
+    install this is the historical `canonical` group and nothing changes. Resolved
+    once; on a tenanted install where the store is unowned _tenant_from_store
+    raises, and the refusal is never cached — the server must not fall back to the
+    shared group."""
     global _group
     if _group is None:
-        _group = active_group()
+        tenant = None
+        if not (os.environ.get("ENGRAM_TENANT") or "").strip():
+            tenant = _tenant_from_store()
+        _group = active_group(tenant)
     return _group
 
 

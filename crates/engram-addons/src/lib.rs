@@ -160,6 +160,17 @@ mod tests {
         assert_eq!(ids.len(), ADDONS.len());
     }
 
+    /// `bin/engram_addons.py` `GRAPH_CONTRACT_VERSION` is the producer's copy of
+    /// this number (`memory_graph_recall.py --json-full` echoes it); the shared
+    /// fixture pins both.
+    #[test]
+    fn the_contract_version_matches_the_shared_fixture() {
+        assert_eq!(
+            fixture()["graph_contract_version"].as_u64(),
+            Some(u64::from(GRAPH_CONTRACT_VERSION))
+        );
+    }
+
     /// Driven by the table the Python twin reads.
     #[test]
     fn aliases_resolve_and_never_shadow_a_canonical_name() {

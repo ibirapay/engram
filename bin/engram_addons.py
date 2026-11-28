@@ -25,6 +25,14 @@ GRAPH_ALIASES = {"native": "neo4j", "graphiti_compat": "graphiti"}
 
 ENV_VAR = "ENGRAM_GRAPH_BACKEND"
 
+# The version of the reply `graph/memory_graph_recall.py --json-full` prints, which
+# the Rust Graphiti recall leg checks before it parses anything: a script that
+# predates the field, or a bare-array reply, is refused rather than guessed at.
+# Mirrors GRAPH_CONTRACT_VERSION in crates/engram-addons; the shared fixture's
+# `graph_contract_version` row pins the two. Bump both together, and only for a
+# reply a previous reader cannot parse.
+GRAPH_CONTRACT_VERSION = 1
+
 # Where graph_source() says the selection came from. Same names as the shared fixture.
 SOURCE_ENV = "env"
 SOURCE_ADDONS = "addons"

@@ -81,11 +81,25 @@ MEM_DIR = Path.home() / ".claude" / "projects" / _SLUG / "memory"
 EXTRACT_DIR, INSERT_STATE, SYNC_STATE = mg_state.paths(HERE, _SLUG)
 SPEC = HERE / "extract_spec.md"
 
-# graphiti lives in an isolated venv; run the insert/export/reconcile subprocesses
-# with THAT python (this orchestrator itself only needs engram_llm, no graphiti).
-GRAPH_PY = os.environ.get("ENGRAM_GRAPH_PYTHON") or str(HERE / "venv" / "bin" / "python")
-if not Path(GRAPH_PY).exists():
-    GRAPH_PY = sys.executable
+
+def _graph_py() -> str:
+    """The interpreter for the insert/export/reconcile subprocesses: the graph venv's.
+
+    graphiti lives in an isolated venv (this orchestrator itself only needs
+    engram_llm, no graphiti). ENGRAM_GRAPH_PYTHON overrides the venv beside this
+    file. There is NO fallback to sys.executable: the interpreter running this
+    script has no graphiti, so using it only moved the failure to an ImportError
+    inside the child, after the extraction had been paid for. A missing
+    interpreter is a clear, early exit 2 instead. Lazy, so --status and a run with
+    nothing to insert work on a box that has no venv.
+    """
+    py = os.environ.get("ENGRAM_GRAPH_PYTHON") or str(HERE / "venv" / "bin" / "python")
+    if not (Path(py).is_file() and os.access(py, os.X_OK)):
+        print(f"graph_sync: the graph interpreter {py} is missing or not executable; "
+              "run install.sh with the graphiti add-on to build the graph venv, or set "
+              "ENGRAM_GRAPH_PYTHON", file=sys.stderr)
+        raise SystemExit(2)
+    return py
 
 
 def _store_files():
@@ -168,6 +182,7 @@ def cmd_insert(limit=None):
     if not new:
         print("[sync] no new memories to insert")
         return
+    py = _graph_py()   # before the (slow, LLM-backed) extraction: fail early, not after it
     extracted = []
     for p in new:
         try:
@@ -191,7 +206,7 @@ def cmd_insert(limit=None):
     # "done", so the extractor above re-ran forever. Pass --slug AND the env so the
     # child's MEM_DIR and per-slug state match this run exactly.
     env = {**os.environ, "CLAUDE_MEMORY_SLUG": _SLUG}
-    r = subprocess.run([GRAPH_PY, str(HERE / "memory_graph_insert.py"), "--slug", _SLUG]
+    r = subprocess.run([py, str(HERE / "memory_graph_insert.py"), "--slug", _SLUG]
                        + (["--tenant", _t] if _t else [])
                        + ["--only", *extracted], env=env)
     if r.returncode:
@@ -201,7 +216,7 @@ def cmd_insert(limit=None):
 
 
 def cmd_export(verify=False, no_git=False):
-    args = [GRAPH_PY, str(HERE / "memory_graph_export.py")]
+    args = [_graph_py(), str(HERE / "memory_graph_export.py")]
     if verify:
         args.append("--verify")
     if no_git:
@@ -210,7 +225,7 @@ def cmd_export(verify=False, no_git=False):
 
 
 def cmd_reconcile():
-    subprocess.run([GRAPH_PY, str(HERE / "memory_graph_reconcile.py")])
+    subprocess.run([_graph_py(), str(HERE / "memory_graph_reconcile.py")])
 
 
 def cmd_status():
