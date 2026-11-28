@@ -22,6 +22,12 @@ struct Args {
     /// Required on an install that defines tenants.
     #[arg(long, env = "ENGRAM_TENANT")]
     tenant: Option<String>,
+    /// Derive the default store from the deepest ancestor of the launch
+    /// directory that holds a known store, rather than the directory itself.
+    /// For clients that launch the server wherever a session happens to run
+    /// (Codex), not in a directory that is itself a store.
+    #[arg(long)]
+    nearest_store: bool,
 }
 
 #[tokio::main]
@@ -45,18 +51,23 @@ async fn main() {
     //
     // The identity still follows the launch directory's store when --tenant is
     // absent, so one global registration serves every identity on the host.
-    let derived = engram_paths::resolve_slug_in_cwd(None);
-    let tenant = match engram_config::Config::load(&config)
+    let loaded = engram_config::Config::load(&config);
+    let launch_dir = std::env::current_dir().ok().map(|dir| match &loaded {
+        Ok(loaded) if args.nearest_store => {
+            engram_tenant::nearest_store_dir(loaded, &config, &dir).unwrap_or(dir)
+        }
+        _ => dir,
+    });
+    let derived = engram_paths::resolve_slug_in(None, launch_dir.as_deref());
+    let tenant = match loaded.map_err(|e| e.to_string()).and_then(|loaded| {
+        engram_tenant::resolve_tenant(
+            &loaded,
+            args.tenant.as_deref(),
+            &derived,
+            args.slug.as_deref(),
+        )
         .map_err(|e| e.to_string())
-        .and_then(|loaded| {
-            engram_tenant::resolve_tenant(
-                &loaded,
-                args.tenant.as_deref(),
-                &derived,
-                args.slug.as_deref(),
-            )
-            .map_err(|e| e.to_string())
-        }) {
+    }) {
         Ok(tenant) => tenant,
         Err(error) => {
             eprintln!("engram-mcp: {error}");
@@ -82,13 +93,7 @@ async fn main() {
                 id,
                 json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"engram-rust","version":"0.1.0"}}),
             ),
-            "tools/list" => ok(
-                id,
-                json!({"tools":[
-                    {"name":"memory_recall","description":"Primary memory recall: keyword index, vector search and the SQLite graph, fused.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]}},
-                    {"name":"memory_recall_hybrid","description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]}}
-                ]}),
-            ),
+            "tools/list" => ok(id, tool_list()),
             "tools/call" => {
                 call(
                     id,
@@ -104,6 +109,19 @@ async fn main() {
         let _ = writeln!(stdout, "{response}");
         let _ = stdout.flush();
     }
+}
+
+/// The advertised tools.
+///
+/// Every one is read-only, and says so: Codex's `writes` approval mode runs
+/// tools annotated `readOnlyHint` without a prompt and refuses the rest under
+/// `codex exec`, so a tool that loses the annotation makes every recall prompt
+/// (or fail). Kept in a function so a test can hold the annotations in place.
+fn tool_list() -> Value {
+    json!({"tools":[
+        {"name":"memory_recall","description":"Primary memory recall: keyword index, vector search and the SQLite graph, fused.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+        {"name":"memory_recall_hybrid","description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}
+    ]})
 }
 
 /// Note what is NOT a tool argument: the tenant.
@@ -174,4 +192,30 @@ fn ok(id: &Value, result: Value) -> Value {
 }
 fn err(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_advertised_tool_is_marked_read_only() {
+        let list = tool_list();
+        let tools = list["tools"].as_array().expect("tools array");
+        assert!(!tools.is_empty());
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool name");
+            assert!(name.starts_with("memory_"), "unexpected tool {name}");
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                json!(true),
+                "{name} must carry readOnlyHint=true"
+            );
+            assert_eq!(
+                tool["annotations"]["openWorldHint"],
+                json!(false),
+                "{name} must carry openWorldHint=false"
+            );
+        }
+    }
 }

@@ -96,14 +96,11 @@ def _graph_project() -> str:
     unscoped group built from it; the native graph is keyed by it). "-root" was
     hard-coded here, which is one particular host's slug: everywhere else every
     memory showed coverage "unknown" and no shared-entity edge was ever drawn."""
-    try:
-        for line in (ENGRAM_BIN / "engram.env").read_text().splitlines():
-            line = line.strip().removeprefix("export ").strip()
-            if line.startswith("CLAUDE_MEMORY_SLUG="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'") or "-root"
-    except OSError:
-        pass
-    return "-root"
+    # One parser for engram.env, shared with the daemon, harvest and the Rust
+    # resolver (engram_tenant.pinned_slug, loaded from ENGRAM_BIN above). An older
+    # installed engram_tenant without it degrades to the default, never a failure.
+    pin = _tenant.pinned_slug(ENGRAM_BIN) if hasattr(_tenant, "pinned_slug") else None
+    return pin or "-root"
 
 
 def _graph_rows(sql: str, params: tuple = ()) -> list[dict]:

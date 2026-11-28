@@ -50,6 +50,50 @@ experts:
 - **github**: opt-in sync. `./install.sh --storage github --repo owner/name` writes
   `~/.claude/engram.env` with `CLAUDE_MEMORY_REPO`; the engine reads it. Needs `gh` auth.
 
+**engram.env grammar.** `engram.env` is shell-sourced by `memory_lib.sh`, but every other reader
+(the daemon, harvest, Atlas, the TUI, the Rust resolver) understands only a strict allow-list, and
+a file with any other line yields no pin and one warning, never a guess. Each line must be blank, a
+full-line `#` comment, an assignment `[export [-- ]]NAME=VALUE [# comment]` (`NAME` =
+`[A-Za-z_][A-Za-z0-9_]*`; VALUE a bare word, `'...'` or `"..."` without `$`, backticks or
+backslashes), or a bare `export [-- ]NAME [NAME...] [# comment]`. Heredocs, `if`/functions/subshells,
+line continuations, `&&`/`||`/`|`, `source`, `return`/`exit`, `unset` and an unterminated quote are
+outside it. The pin is the value of the last `CLAUDE_MEMORY_SLUG=` assignment (an empty value is no
+pin); bare exports, other names and comments never change it. `install.sh` only ever writes
+comment/blank lines it preserves and one `export CLAUDE_MEMORY_REPO=<word>` assignment, so it stays
+inside the grammar (`--repo` is limited to letters, digits and `. _ / : @ + -` for that reason).
+
+**Which store.** Two resolvers, deliberately different, and one rule for Codex.
+
+- Shell tools (`memory_lib.sh`: `save_memory.sh`, the AGENTS.md save line, ...): the
+  `CLAUDE_MEMORY_SLUG` pin in `~/.claude/engram.env` > a caller's `$CLAUDE_MEMORY_SLUG` > the
+  `$HOME`-derived default. `ENGRAM_FORCE_SLUG` is the one explicit override: set, it wins over the
+  pin. It exists for a caller that names its target store on purpose (with `CLAUDE_MEMORY_SLUG`
+  set to the same value), and it must be a single path component (`.`, `..` and values containing
+  `/` or `\` are refused, not ignored).
+- The daemon and the Rust resolver (`engram_paths` `resolve()`, used by `engram-mcp` and
+  `engram-recall-hook`): env `CLAUDE_MEMORY_SLUG` > the `engram.env` pin > (Rust only, with
+  `--nearest-store`) the nearest claimed store > the `$HOME` default. They do not use
+  `ENGRAM_FORCE_SLUG`.
+
+On every Codex path the `engram.env` pin is authoritative; with no pin, the store is the nearest
+tenant-claimed store at or above the session's working directory (never `$HOME` or a
+single-component ancestor such as `/root`, `/tmp`).
+
+- Recall (`--nearest-store`): the pin if set, else the nearest store.
+- Harvest and graduation: `memory_harvest.py --source codex` routes every session to the pin if
+  set, else to the nearest store (a session under no store is skipped). The pin is read from the
+  `engram.env` file, not from `$CLAUDE_MEMORY_SLUG` (the pipeline sets that per store during a
+  run); a pin that is not a single path component is ignored with a warning. So on a pinned
+  install only the pin is ever staged to and graduated, and recall and harvest agree. Without a
+  pin, the pipeline's Codex-store graduation loop graduates each staged store with
+  `ENGRAM_FORCE_SLUG` and `CLAUDE_MEMORY_SLUG` both set to it.
+- Manual saves: the save command in the `AGENTS.md` block sets only `CLAUDE_MEMORY_SLUG`, so
+  `memory_lib.sh` lets the pin win and on a pinned install the save lands in the store recall
+  reads. It deliberately does not use `ENGRAM_FORCE_SLUG`. The block tells the agent to check
+  `engram.env` for a pin first, so on a pinned install a save works from any directory, even one
+  with no store on disk. Without a pin the agent saves only into the nearest existing store (and,
+  when tenants are configured, only a tenant-claimed one); under none it says so.
+
 ## Safety gates (ship OFF)
 ```yaml
 auto_graduate:    { enabled: false }   # graduate staged candidates into recall unattended
@@ -58,13 +102,29 @@ light_pass:       { enabled: true }    # cheap twice-daily pass (scoring/dedup/q
 ```
 Turn the first two on only after you've watched the dry-run output and trust it.
 
+Expiring stale staging is housekeeping, not graduation, so it does not wait for
+`auto_graduate.enabled`: whenever the pipeline runs `memory_stage_apply.py --apply`,
+candidates in `.staging/` older than `auto_graduate.staging_ttl_days` (default 14, `0`
+disables) move to `.staging/.expired/` (recoverable), even with auto-graduation off. Without
+`--apply` the run only reports how many it would expire.
+
 ## Daemon cadences
 ```yaml
 daemon:
-  intervals: { health: 300, graph: 1800, vector: 1800, maintenance: 21600, export: 86400, reconcile: 86400 }
+  intervals: { health: 300, graph: 1800, vector: 1800, maintenance: 21600, export: 86400, reconcile: 86400, logs: 79200 }
 schedule:
   times: ["03:30", "15:30"]   # systemd timer fallback fire times
+logs:
+  max_mb: 8   # rotate a ~/.claude/logs/*.log over this into <name>.1.gz ...
+  keep: 3     # ... keeping this many gzipped generations
 ```
+
+What the daemon tasks do beyond the obvious:
+
+- **`logs`.** Plain-text logs used to grow without bound. Writers append per
+  line, so renaming a log away is safe. `llm_events.jsonl` rotates itself. The code
+  default interval is `79200` (22 h, like the other daily tasks), so the daily tick
+  always finds it due.
 
 ## Vector store (Qdrant) — optional
 A semantic index over the `.md` store for dense recall + fast (ANN) dedup. **Off by
@@ -178,6 +238,83 @@ A prompt shorter than 25 characters, or starting with `/` or `!`, is skipped.
 ## Graph file
 `~/.claude/index/graph.db` holds the graph (see above). `ENGRAM_GRAPH_DB` points the readers
 and the writer at another file. There is no graph service to start and no password.
+
+## Codex CLI
+
+engram serves OpenAI's Codex CLI as a second client beside Claude Code. The
+installer wires it whenever `codex` is on `PATH` (`--codex` / `--no-codex` to
+force either way); `bin/engram_codex.py` does the work and can be re-run alone:
+
+```bash
+python3 ~/.claude/engram_codex.py install     # idempotent; also the updater
+python3 ~/.claude/engram_codex.py status      # ✅/❌ per piece, exit 1 if anything is off
+python3 ~/.claude/engram_codex.py uninstall   # MCP entry, hook, AGENTS.md block
+```
+
+What it writes, all under `$CODEX_HOME` (default `~/.codex`):
+
+| Piece | Where | Notes |
+|---|---|---|
+| `engram-rust` MCP server | `config.toml` (`codex mcp add`) | `engram-mcp --nearest-store`, with its own `ENGRAM_BIN`/`ENGRAM_CONFIG`; `default_tools_approval_mode = "writes"` |
+| Prompt recall hook | `hooks.json` → `UserPromptSubmit` | `engram-recall-hook --nearest-store --interactive-only`; trusted via `hooks.state` |
+| Usage notes | `AGENTS.md`, between `engram:begin`/`engram:end` markers | how recall works and how to save a memory |
+
+Things that differ from Claude Code, each for a reason:
+
+- **The store comes from the nearest claimed ancestor (`--nearest-store`).**
+  Claude Code keeps a store per project directory, so its cwd *is* a store.
+  Codex has no such directory and runs sessions anywhere, so a session in
+  `/root/work/api/src` resolves to the deepest directory at or above it whose
+  slug a tenant claims (`-root-work-api`, else `-root-work`). The session
+  directory itself may match any store; an *ancestor* never matches when it is
+  `$HOME` or a single-component path (`/root`, `/tmp`). Those are catch-alls,
+  and adopting them would hand every unassigned project the home store, where
+  Claude Code in the same directory is refused. Codex starts MCP servers in the
+  session directory, so the MCP server and the hook resolve the same store.
+- **No recall in `codex exec` (`--interactive-only`).** Codex fires the prompt
+  hook for automated runs too (review gates, advisors, other agents). The hook
+  reads the session's `session_meta` from `transcript_path` and injects only into
+  `cli`/`vscode` top-level sessions.
+- **Hook trust.** Codex silently skips a hook nobody has trusted, and trust is
+  pinned to a hash of the hook definition. The installer asks `codex app-server`
+  for the hook's key and hash (`hooks/list`) and persists trust through it
+  (`config/batchWrite`). Any edit to `hooks.json` voids it: `status` reports
+  that, and `install` re-trusts. Without the app-server, trust it with `/hooks`
+  inside Codex.
+- **Approval mode `writes`.** `engram_codex.py` sets it in the MCP registration
+  (`default_tools_approval_mode`); `engram-mcp` does not. Codex otherwise asks before
+  every MCP call, and refuses them outright under `codex exec`. `engram-mcp` marks
+  its tools (`memory_recall`, `memory_recall_hybrid`) `readOnlyHint`, which `writes`
+  mode runs without a prompt, so recall never prompts.
+- **Only the Rust MCP server is registered.** The optional Python `engram-vector`
+  server takes a fixed `ENGRAM_TENANT`, which under Codex would read one
+  identity's index from every project.
+
+### Learning from Codex sessions
+
+```yaml
+harvest:
+  codex:
+    enabled: true            # off by default
+    # home: ~/.codex
+    # sources: [cli, vscode]
+```
+
+The pipeline's harvest stage then also runs `memory_harvest.py --source codex`:
+
+- **Which sessions.** Interactive, top-level sessions only: `session_meta.source`
+  must be in `sources` and `thread_source` must be `user`, so `exec` runs,
+  subagents and guardian reviews are never read.
+- **Which text.** The user's and assistant's messages from the event stream.
+  Tool output, reasoning, and the injected AGENTS.md and environment context are
+  never segments.
+- **Where it goes.** Each session is staged into **its own store's** `.staging/`,
+  chosen by the same nearest-claimed-store rule. A session under no claimed store
+  is skipped, never dumped into the default store.
+- **State and graduation.** Watermarks share `logs/harvest/state.json` under
+  `codex/<file>` keys. Stage ② graduates every store Codex has staged into
+  (`memory_harvest.py --codex-stores`), and those candidates carry
+  `harvest.client: codex` into their provenance line.
 
 ## Tenants: agent identities
 

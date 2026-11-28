@@ -16,6 +16,7 @@ Tasks + default intervals (s), override via engram.yaml `daemon.intervals`:
   health      300     backend (ollama|claude) + Qdrant reachability -> log
   graph       1800    engram-native-graph-sync  (new memories -> the SQLite graph)
   maintenance 21600   memory_fixate_cron.sh || memory_pipeline.sh  (light pass + pipeline, gated)
+  logs        79200   rotate ~/.claude/logs/*.log over logs.max_mb (8) into .N.gz, keep logs.keep (3)
 
 Paths are resolved from env (the installer / container set these):
   ENGRAM_BIN   engine dir (default ~/.claude)        ENGRAM_GRAPH_DB  graph file (default $ENGRAM_BIN/index/graph.db)
@@ -39,6 +40,9 @@ LOG_DIR = Path(os.environ.get("ENGRAM_LOG_DIR", HOME / ".claude" / "logs"))
 STATE = Path(os.environ.get("ENGRAM_DAEMON_STATE", LOG_DIR / "daemon_state.json"))
 
 sys.path.insert(0, str(ENGRAM_BIN))
+# engram_tenant sits beside the daemon once installed; from a source checkout it is in ../bin.
+sys.path.append(str(HERE.parent / "bin"))
+import engram_tenant  # noqa: E402  (pinned_slug: the engram.env parser harvest shares)
 try:
     import memory_ai
 except Exception:
@@ -53,9 +57,9 @@ except Exception:
 #   distill (LLM) is gated WEEKLY inside memory_fixate_cron.sh.
 DEFAULT_INTERVALS = {"health": 300, "approvals": 300, "harvest": 3600,
                      "graph": 1800, "vector": 1800, "wiki": 1800, "maintenance": 79200,
-                     "backup": 79200, "curate": 604800}
+                     "backup": 79200, "curate": 604800, "logs": 79200}
 ORDER = ["health", "approvals", "harvest", "graph", "vector", "wiki", "maintenance",
-         "backup", "curate"]
+         "backup", "curate", "logs"]
 
 
 def cfg():
@@ -71,15 +75,9 @@ def memory_slug() -> str:
     s = (os.environ.get("CLAUDE_MEMORY_SLUG") or "").strip()
     if s:
         return s
-    try:
-        for line in (ENGRAM_BIN / "engram.env").read_text().splitlines():
-            line = line.strip().removeprefix("export ").strip()
-            if line.startswith("CLAUDE_MEMORY_SLUG="):
-                v = line.split("=", 1)[1].strip().strip('"').strip("'")
-                if v:
-                    return v
-    except Exception:
-        pass
+    pin = engram_tenant.pinned_slug(ENGRAM_BIN)
+    if pin:
+        return pin
     return str(HOME).replace("/", "-")
 
 
@@ -505,10 +503,46 @@ def task_approvals():
         return
     _run([sys.executable, str(gate), "--poll"], timeout=60)
 
+# Plain-text logs in LOG_DIR (daemon.log, pipeline.log, codex-advisor.log, ...)
+# were append-only forever — daemon.log alone reached 13 MB, and the Telegram
+# gate re-reads all of pipeline.log on every activity check. Every writer opens
+# in append mode per write, so renaming a log away is safe: the next write
+# simply creates a fresh file. (llm_events.jsonl rotates itself.)
+LOG_ROTATE_DEFAULTS = {"max_mb": 8, "keep": 3}
+
+def rotate_log(path: Path, keep: int):
+    """path -> path.1.gz, shifting older generations up and dropping the oldest."""
+    import gzip
+    import shutil
+    path.with_name(f"{path.name}.{keep}.gz").unlink(missing_ok=True)
+    for n in range(keep - 1, 0, -1):
+        older = path.with_name(f"{path.name}.{n}.gz")
+        if older.exists():
+            older.replace(path.with_name(f"{path.name}.{n + 1}.gz"))
+    staged = path.with_name(f"{path.name}.1")
+    path.replace(staged)                      # atomic: writers reopen a new file
+    with open(staged, "rb") as src, gzip.open(f"{staged}.gz", "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    staged.unlink()
+
+def task_logs():
+    conf = {**LOG_ROTATE_DEFAULTS, **((cfg().get("logs") or {}))}
+    limit = float(conf["max_mb"]) * 1024 * 1024
+    keep = max(1, int(conf["keep"]))
+    for path in sorted(LOG_DIR.glob("*.log")):
+        try:
+            size = path.stat().st_size
+            if size > limit:
+                rotate_log(path, keep)
+                log(f"logs: rotated {path.name} ({size / 1048576:.1f} MB, keeping {keep})")
+        except OSError as error:
+            log(f"logs: could not rotate {path.name}: {error}")
+    return True
+
 TASKS = {"health": task_health, "approvals": task_approvals, "harvest": task_harvest,
          "graph": task_graph, "vector": task_vector, "wiki": task_wiki,
          "backup": task_backup, "maintenance": task_maintenance,
-         "curate": task_curate}
+         "curate": task_curate, "logs": task_logs}
 
 
 def tick(force=None):

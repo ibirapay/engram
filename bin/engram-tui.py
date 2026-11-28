@@ -29,6 +29,7 @@ ENGRAM_BIN = Path(os.environ.get("ENGRAM_BIN", Path.home() / ".claude"))
 sys.path.insert(0, str(ENGRAM_BIN))
 try:
     import memory_ai
+    import engram_tenant  # pinned_slug: the one engram.env parser (installed beside this file)
 except Exception as e:                                   # pragma: no cover
     sys.exit(f"engram engine not importable from {ENGRAM_BIN}: {e}")
 
@@ -39,13 +40,7 @@ def resolve_slug() -> str:
     """Which store: explicit env, then the operator pin in engram.env, then $HOME slugified."""
     slug = os.environ.get("CLAUDE_MEMORY_SLUG", "")
     if not slug:
-        try:
-            for line in (ENGRAM_BIN / "engram.env").read_text().splitlines():
-                line = line.strip().removeprefix("export ").strip()
-                if line.startswith("CLAUDE_MEMORY_SLUG="):
-                    slug = line.split("=", 1)[1].strip().strip('"').strip("'")
-        except OSError:
-            pass
+        slug = engram_tenant.pinned_slug(ENGRAM_BIN) or ""
     return slug or str(Path.home()).replace("/", "-")
 
 

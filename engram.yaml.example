@@ -72,6 +72,14 @@ daemon:
     graph: 86400        # graph_sync.py --insert            (once/day)
     vector: 86400       # vector_sync.py --insert           (once/day)
     maintenance: 86400  # nightly fixate + light-pass pipeline (distill gated inside the cron)
+    # logs: 79200       # rotate ~/.claude/logs/*.log (code default: 22 h, like the other daily tasks; see logs: below)
+
+# ── Log rotation (daemon `logs` task, every 22 h by default) ───────────────────────────────
+# Plain-text logs over max_mb are renamed to <name>.1.gz, older generations shift
+# up, and anything beyond `keep` is dropped. llm_events.jsonl rotates itself.
+logs:
+  max_mb: 8
+  keep: 3
 
 # ── Backups (encrypted, off-host) ───────────────────────────────────────────
 # Daily restic backup of the AUTHORITATIVE data — the .md memory stores and the
@@ -100,6 +108,9 @@ backup:
 
 # OpenAI-compatible llama.cpp server (llama-server /v1). Used when backend: llama_cpp.
 # Generation routes to {url}/chat/completions; <think>…</think> reasoning is stripped.
+# Health does not generate: it GETs {url}/models with the bearer api_key. If `model` is not in
+# that list it is reported as a note in `detail` while generate stays true (llama-server ignores
+# the request's model field), and health reports `model` instead of the Ollama-only `tier`.
 llama_cpp:
   url: "http://localhost:8080/v1"   # llama-server base URL (must include /v1)
   model: "local"                    # the --alias your llama-server reports (e.g. qwen3-14b)
@@ -254,9 +265,16 @@ light_pass:
 harvest:
   max_files_per_run: 0
   idle_minutes: 30              # only harvest a chat idle >= this (finished session); avoids paying tokens on an active chat
+  codex:                        # also learn from Codex CLI sessions (see CONFIG.md "Codex CLI")
+    enabled: false              # memory_harvest.py --source codex; each session -> its cwd's nearest claimed store
+    # home: ~/.codex            # default: $CODEX_HOME, else ~/.codex
+    # sources: [cli, vscode]    # session_meta.source values harvested; `exec` (automation) is excluded by default
+    # max_files_per_run: 4
 
 auto_graduate:                     # stage ②/④
   enabled: false                   # OFF by default — flip on once you trust the harvester's output
+  # staging_ttl_days (below) is NOT gated by `enabled`: with --apply, candidates older than
+  # that move to .staging/.expired/ even while auto-graduation is off.
   allow_provenance: ["user-direct"]   # add "assistant" to also graduate passive assistant-authored memories (injection+secret+dedup screened)
   min_confidence: 0.6                # bar for user-direct
   assistant_min_confidence: 0.75     # HIGHER bar applied when "assistant" is in allow_provenance

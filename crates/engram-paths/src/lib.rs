@@ -114,6 +114,40 @@ pub fn slugify(path: &Path) -> String {
     path.to_string_lossy().replace('/', "-")
 }
 
+/// The deepest directory at or above `dir` whose slug `known` accepts.
+///
+/// Claude Code keeps a memory store per project directory, so its session cwd
+/// IS a store. A client with no per-directory memory of its own (Codex) runs
+/// sessions anywhere — `/srv/work/api/src` belongs to the `/srv/work` store, but
+/// slugifies to a store that does not exist, so recall found nothing. Walking up
+/// to the nearest store the install knows gives such a session the project it
+/// is working inside.
+///
+/// `dir` itself may match any store, exactly as a Claude Code session there
+/// would. An ANCESTOR must be a project-shaped directory: never `$HOME` or a
+/// single-component path (`/root`, `/tmp`, `/srv`). Those are catch-alls — a
+/// store claimed at `$HOME` would otherwise adopt every unclaimed project under
+/// it, so a work checkout nobody assigned would silently read the home store,
+/// where Claude Code in the same directory is refused.
+pub fn nearest_store_dir(dir: &Path, known: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let home = home_dir();
+    dir.ancestors()
+        .enumerate()
+        .filter(|(depth, ancestor)| {
+            *depth == 0 || (normal_components(ancestor) >= 2 && *ancestor != home.as_path())
+        })
+        .map(|(_, ancestor)| ancestor)
+        .filter(|ancestor| ancestor.parent().is_some())
+        .find(|ancestor| known(&slugify(ancestor)))
+        .map(Path::to_path_buf)
+}
+
+fn normal_components(path: &Path) -> usize {
+    path.components()
+        .filter(|part| matches!(part, std::path::Component::Normal(_)))
+        .count()
+}
+
 /// `<config dir>/projects/<slug>/memory` — the canonical markdown store.
 /// A slug is joined onto `projects/` as a directory name, so it must be exactly
 /// one ordinary path component: anything else (`..`, `/abs`, `a/b`) would make a
@@ -171,25 +205,182 @@ pub fn keyword_index_path(config: &Path, slug: &str) -> PathBuf {
 
 /// Read `CLAUDE_MEMORY_SLUG` out of an `engram.env`-style file.
 ///
-/// The file is shell-sourced by `memory_lib.sh`, so entries may be bare or
-/// `export`ed and the value may be quoted; a missing or unreadable file is simply
-/// "no pin", never an error.
+/// The file is shell-sourced by `memory_lib.sh`; [`parse_env_pin`] implements a
+/// strict allow-list grammar for it. A missing or unreadable file is simply "no
+/// pin", never an error. A file with any line outside the grammar means no pin
+/// too, with one warning on stderr per process (this crate has no other logging
+/// path).
 fn env_file_slug(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    for line in text.lines() {
-        let line = line
-            .trim()
-            .strip_prefix("export ")
-            .unwrap_or(line.trim())
-            .trim();
-        if let Some(value) = line.strip_prefix("CLAUDE_MEMORY_SLUG=") {
-            let value = value.trim().trim_matches('"').trim_matches('\'').trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let bytes = std::fs::read(path).ok()?;
+    let parsed = match String::from_utf8(bytes) {
+        Ok(text) => parse_env_pin(&text),
+        Err(_) => Err("not UTF-8".to_string()),
+    };
+    match parsed {
+        Ok(slug) => slug,
+        Err(problem) => {
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "engram: ignoring CLAUDE_MEMORY_SLUG in {}: {problem} (treated as no pin)",
+                    path.display()
+                );
             }
+            None
         }
     }
-    None
+}
+
+const PIN_VAR: &str = "CLAUDE_MEMORY_SLUG";
+
+fn is_blank(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// The VALUE part of one `NAME=<rest>` assignment; `Err` names why the
+/// subset cannot represent it. Mirrors `_pin_value` in `bin/engram_tenant.py`.
+fn parse_pin_value(rest: &str) -> Result<String, &'static str> {
+    if rest.chars().any(|c| (c < ' ' && c != '\t') || c == '\x7f') {
+        return Err("control character");
+    }
+    let (value, tail) = if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\''))
+    {
+        let inner = &rest[1..];
+        let end = inner.find(quote).ok_or("unterminated quote")?;
+        let (value, tail) = (&inner[..end], &inner[end + 1..]);
+        if quote == '"' && value.contains(['$', '`', '\\']) {
+            return Err("expansion or backslash inside double quotes");
+        }
+        if !tail.is_empty() && !tail.starts_with(is_blank) {
+            return Err("quoted value glued to more text");
+        }
+        (value, tail)
+    } else {
+        let end = rest.find(is_blank).unwrap_or(rest.len());
+        let (value, tail) = (&rest[..end], &rest[end..]);
+        if value.contains([
+            '$', '`', '\\', '"', '\'', ';', '&', '|', '<', '>', '(', ')', '{', '~',
+        ]) {
+            return Err("shell metacharacter in unquoted value");
+        }
+        (value, tail)
+    };
+    let tail = tail.trim_start_matches(is_blank);
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return Err("extra words after the value");
+    }
+    Ok(value.to_string())
+}
+
+/// Length of the leading shell identifier `[A-Za-z_][A-Za-z0-9_]*` of `s` (0 if none).
+fn name_len(s: &str) -> usize {
+    match s.chars().next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return 0,
+    }
+    s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len())
+}
+
+const NOT_GRAMMAR: &str = "not a blank line, a comment, NAME=VALUE or export NAME";
+
+/// Classify one `engram.env` line against the allow-list grammar documented on
+/// [`parse_env_pin`]: `Ok(Some((name, value)))` for an assignment, `Ok(None)` for a
+/// blank line, a full-line comment or a bare `export NAME...`, `Err(why)` for
+/// anything else. Mirrors `_env_line` in `bin/engram_tenant.py`.
+fn parse_env_line(line: &str) -> Result<Option<(&str, String)>, &'static str> {
+    let mut body = line.trim_start_matches(is_blank);
+    if body.is_empty() || body.starts_with('#') {
+        return Ok(None);
+    }
+    if body.chars().any(|c| (c < ' ' && c != '\t') || c == '\x7f') {
+        return Err("control character");
+    }
+    let mut exported = false;
+    if let Some(after) = body.strip_prefix("export")
+        && after.starts_with(is_blank)
+    {
+        exported = true;
+        body = after.trim_start_matches(is_blank);
+        if let Some(after) = body.strip_prefix("--")
+            && after.starts_with(is_blank)
+        {
+            body = after.trim_start_matches(is_blank);
+        }
+    }
+    let n = name_len(body);
+    if n == 0 {
+        return Err(NOT_GRAMMAR);
+    }
+    let (name, mut rest) = body.split_at(n);
+    if let Some(value) = rest.strip_prefix('=') {
+        return parse_pin_value(value).map(|v| Some((name, v)));
+    }
+    if !exported {
+        return Err(NOT_GRAMMAR);
+    }
+    // Bare `export NAME [NAME...] [# comment]`: sets nothing, changes no value.
+    while !rest.is_empty() {
+        if !rest.starts_with(is_blank) {
+            return Err("unsupported text after export NAME");
+        }
+        rest = rest.trim_start_matches(is_blank);
+        if rest.is_empty() || rest.starts_with('#') {
+            break;
+        }
+        let n = name_len(rest);
+        if n == 0 {
+            return Err("unsupported text after export NAME");
+        }
+        rest = &rest[n..];
+    }
+    Ok(None)
+}
+
+/// The pin in the contents of an `engram.env`: `Ok(None)` for no pin,
+/// `Err(why)` when the file is outside the supported grammar.
+///
+/// The file is shell-sourced by `memory_lib.sh`, but only a strict allow-list of
+/// it is understood here. EVERY line must be one of
+///
+/// - (a) blank (only spaces/tabs);
+/// - (b) a full-line comment (optional leading blanks, then `#`);
+/// - (c) an assignment `[blanks][export[blanks][-- ]]NAME=VALUE[blanks][#comment]`,
+///   `NAME` = `[A-Za-z_][A-Za-z0-9_]*`;
+/// - (d) a bare export `[blanks]export[blanks][-- ]NAME[blanks NAME...][#comment]`
+///   (no `=`).
+///
+/// A line outside (a)-(d) (heredoc, `if`/`fi`, function, subshell, line
+/// continuation, `&&`/`||`/`|` at a line end, an assignment whose quote is left
+/// open, `return`/`exit`, `source`, `unset`, anything else) makes the WHOLE file
+/// unsupported: no pin, and `Err` says which line and why. Otherwise the pin is
+/// the VALUE of the LAST (c) line whose NAME is `CLAUDE_MEMORY_SLUG`; (d) lines
+/// and assignments to other names never change it, an empty last value is no pin,
+/// and mentions of the name in a comment are irrelevant. This agrees with real
+/// bash on every supported file (`tests/fixtures/engram_env_pins.json`, also run
+/// by the Python twin `engram_tenant.parse_env_pin`).
+///
+/// VALUE rules (bash semantics for the supported subset):
+///
+/// - `"..."` / `'...'` give the quoted content; inside double quotes `$`, a
+///   backtick or a backslash is unsupported, so no escapes are interpreted;
+/// - unquoted runs to the first space/tab; `#` is literal inside a word
+///   (`-pin#x`) and starts a comment only after blanks (`-pin # c`);
+/// - unsupported: command substitution, `$` expansion, backslashes, unterminated
+///   quotes, quote concatenation, `; & | < > ( ) ~`, control characters (so a CRLF
+///   file), and extra words after the value (`X=a b` runs `b` in bash and sets
+///   nothing). `{` is refused even where bash keeps it literal (bare `X=-a{b}`)
+///   because under `export` it brace-expands.
+fn parse_env_pin(text: &str) -> Result<Option<String>, String> {
+    let mut pin = None;
+    for (index, line) in text.split('\n').enumerate() {
+        match parse_env_line(line) {
+            Ok(Some((PIN_VAR, value))) => pin = Some(value).filter(|v| !v.is_empty()),
+            Ok(_) => {}
+            Err(why) => return Err(format!("line {}: {why}", index + 1)),
+        }
+    }
+    Ok(pin)
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -240,6 +431,36 @@ mod tests {
         assert_eq!(resolve_slug_in(Some("-pinned"), Some(supplied)), "-pinned");
     }
 
+    /// A session in a project subdirectory resolves to the project's store and
+    /// the deepest known one wins; catch-all ancestors (`$HOME`, single-component
+    /// paths) are never adopted, though the session directory itself may be one.
+    #[test]
+    fn nearest_store_walks_up_to_project_stores_only() {
+        let _g = env_lock();
+        clear();
+        let known = |slug: &str| {
+            matches!(
+                slug,
+                "-srv" | "-srv-work" | "-srv-work-api" | "-home-tester" | "-home-tester-proj"
+            )
+        };
+        let nearest = |dir: &str| nearest_store_dir(Path::new(dir), known);
+        assert_eq!(nearest("/srv/work/api/src"), Some("/srv/work/api".into()));
+        assert_eq!(nearest("/srv/work/web"), Some("/srv/work".into()));
+        assert_eq!(
+            nearest("/home/tester/proj/x"),
+            Some("/home/tester/proj".into())
+        );
+        // catch-alls: only an exact match, never adopted from below
+        assert_eq!(nearest("/srv"), Some("/srv".into()));
+        assert_eq!(nearest("/srv/other"), None);
+        assert_eq!(nearest("/home/tester"), Some("/home/tester".into()));
+        assert_eq!(nearest("/home/tester/scratch"), None);
+        assert_eq!(nearest("/opt/x"), None);
+        // "/" slugifies to "-": never offered, even to a predicate that says yes.
+        assert_eq!(nearest_store_dir(Path::new("/"), |_| true), None);
+    }
+
     /// Env vars are process-global and cargo runs tests on threads, so every test
     /// that touches them has to take the same lock.
     fn env_lock() -> MutexGuard<'static, ()> {
@@ -276,6 +497,60 @@ mod tests {
         assert_eq!(pinned_slug(), None);
         std::fs::write(dir.join("engram.env"), "CLAUDE_MEMORY_SLUG=\"-pinned\"\n").unwrap();
         assert_eq!(pinned_slug().as_deref(), Some("-pinned"));
+        std::fs::remove_dir_all(&dir).ok();
+        clear();
+    }
+
+    /// The same table the Python twin and the real-bash test use.
+    #[test]
+    fn env_pin_parsing_matches_the_shared_fixture_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/engram_env_pins.json"))
+                .unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let env = case["env"].as_str().unwrap();
+            let expected = case["expected"].as_str().map(str::to_string);
+            let unsupported = case["unsupported"].as_bool().unwrap_or(false);
+            match parse_env_pin(env) {
+                Ok(slug) => {
+                    assert!(!unsupported, "{name}: unsupported row parsed as {slug:?}");
+                    assert_eq!(slug, expected, "{name}");
+                }
+                Err(problem) => {
+                    assert!(unsupported, "{name}: unexpected unsupported: {problem}");
+                    assert_eq!(expected, None, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unsupported_pin_line_is_no_pin() {
+        let _g = env_lock();
+        clear();
+        let dir = std::env::temp_dir().join("engram-paths-pin-unsupported-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("engram.env");
+        std::fs::write(&file, "CLAUDE_MEMORY_SLUG=-good\nCLAUDE_MEMORY_SLUG=$(x)\n").unwrap();
+        assert_eq!(env_file_slug(&file), None);
+        std::fs::write(&file, "CLAUDE_MEMORY_SLUG=-pin   # my pin\n").unwrap();
+        assert_eq!(env_file_slug(&file).as_deref(), Some("-pin"));
+        std::fs::remove_dir_all(&dir).ok();
+        clear();
+    }
+
+    #[test]
+    fn a_non_utf8_env_file_is_no_pin() {
+        let _g = env_lock();
+        clear();
+        let dir = std::env::temp_dir().join("engram-paths-pin-non-utf8-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("engram.env");
+        std::fs::write(&file, b"CLAUDE_MEMORY_SLUG=-pin\n# caf\xe9\n").unwrap();
+        assert_eq!(env_file_slug(&file), None);
         std::fs::remove_dir_all(&dir).ok();
         clear();
     }

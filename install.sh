@@ -9,6 +9,7 @@
 #   --vector | --no-vector      (build the Qdrant vector venv + register the MCP server)
 #   --hermes | --no-hermes      (also register the MCP servers with hermes; default: auto)
 #   --opencode | --no-opencode  (recall plugin + MCP server for opencode; default: auto)
+#   --codex | --no-codex        (also wire the Codex CLI: MCP, recall hook, AGENTS.md; default: auto)
 #   --no-start-services         (do NOT `docker compose up` Qdrant; just print how)
 #   --yes                       (accept defaults, no prompts)
 #
@@ -26,6 +27,7 @@ BACKEND=""; TIER="small"; OLLAMA_HOST="http://localhost:11434"
 STORAGE="local"; REPO_REMOTE=""; DAEMON="none"; YES=0; WANT_GRAPH="auto"; WANT_VECTOR="auto"
 WANT_HERMES="auto"   # auto = register only if the hermes CLI is on PATH
 WANT_OPENCODE="auto" # auto = register only if the opencode CLI is on PATH
+WANT_CODEX="auto"    # auto = wire Codex only if the codex CLI is on PATH
 WANT_BACKUP="no"     # off unless asked: backups need an operator-provided bucket
 WANT_SILVERBULLET="no"  # off unless asked: stands up a web editor per vault
 WANT_WEB_AUTH="no"      # off unless asked: one web credential for atlas + SilverBullet
@@ -52,10 +54,12 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --no-hermes) WANT_HERMES="no"; shift;;
   --opencode) WANT_OPENCODE="yes"; shift;;
   --no-opencode) WANT_OPENCODE="no"; shift;;
+  --codex) WANT_CODEX="yes"; shift;;
+  --no-codex) WANT_CODEX="no"; shift;;
   --start-services) START_SERVICES="yes"; shift;;
   --no-start-services) START_SERVICES="no"; shift;;
   --yes|-y) YES=1; shift;;
-  -h|--help) sed -n '2,17p' "$0"; exit 0;;
+  -h|--help) sed -n '2,18p' "$0"; exit 0;;
   *) echo "unknown arg: $1" >&2; exit 2;;
 esac; done
 
@@ -247,6 +251,27 @@ PY
   esac
 }
 
+# codex_register — make the Codex CLI an engram client too, via engram_codex.py:
+# the engram-rust MCP server, the prompt recall hook, an AGENTS.md block. No-op
+# when codex isn't installed. Runs AFTER the Rust binaries are in place, since
+# both the MCP entry and the hook point at them. Two things only Codex itself can
+# do are done through it rather than by editing config.toml here: trusting the
+# hook (Codex silently SKIPS an untrusted one, and trust is pinned to a hash of
+# Codex's choosing) and the MCP approval mode (Codex otherwise asks before every
+# recall, and refuses outright under `codex exec`).
+codex_register() {
+  [[ "$WANT_CODEX" == no ]] && return 0
+  if ! command -v codex >/dev/null; then
+    [[ "$WANT_CODEX" == yes ]] && warn "codex not found on PATH — skipping the Codex integration"
+    return 0
+  fi
+  if python3 "$CLAUDE/engram_codex.py" install --engram-home "$CLAUDE"; then
+    say "Codex wired to engram (check: python3 $CLAUDE/engram_codex.py status)"
+  else
+    warn "Codex integration incomplete (see above) — re-run: python3 $CLAUDE/engram_codex.py install"
+  fi
+}
+
 # ---- prereqs ----
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 1; }
 command -v jq >/dev/null || warn "jq not found — settings.json hook merge will be skipped (install jq + re-run)"
@@ -259,9 +284,14 @@ if [[ "$BACKEND" == ollama ]]; then
 fi
 ask STORAGE "Storage (local / github)" "$STORAGE"
 [[ "$STORAGE" == github && -z "$REPO_REMOTE" ]] && ask REPO_REMOTE "GitHub memory repo (owner/name)" ""
+# engram.env is read by strict parsers (CONFIG.md, "engram.env grammar"): %q would emit
+# backslashes or $'..' for an unusual value and a refused file loses the pins in it too.
+if [[ "$STORAGE" == github && -n "$REPO_REMOTE" && ! "$REPO_REMOTE" =~ ^[A-Za-z0-9._/:@+-]+$ ]]; then
+  echo "unsupported characters in repo '$REPO_REMOTE' (allowed: letters, digits and . _ / : @ + -)" >&2; exit 2
+fi
 ask DAEMON "24h daemon (none / systemd / docker)" "$DAEMON"
 if [[ "$WANT_VECTOR" == auto ]]; then WANT_VECTOR="no"; ask WANT_VECTOR "Build the Qdrant vector index (yes/no)" "no"; fi
-say "backend=$BACKEND tier=$TIER storage=$STORAGE daemon=$DAEMON vector=$WANT_VECTOR hermes=$WANT_HERMES"
+say "backend=$BACKEND tier=$TIER storage=$STORAGE daemon=$DAEMON vector=$WANT_VECTOR hermes=$WANT_HERMES codex=$WANT_CODEX"
 
 # ---- place files ----
 mkdir -p "$CLAUDE/commands" "$CLAUDE/graph" "$CLAUDE/vector" "$CLAUDE/logs"
@@ -713,6 +743,10 @@ fi
 # notably CLAUDE_MEMORY_SLUG (canonical store) and CLAUDE_MEMORY_USERNAME. We own
 # only the CLAUDE_MEMORY_REPO line: PRESERVE every other line, because a re-install
 # used to truncate the file (`>`) or delete it outright, silently dropping pins.
+# The only lines this installer writes are blank/comment lines it preserves and ONE
+# `export CLAUDE_MEMORY_REPO=<word>` assignment: the file stays inside the grammar the
+# Python/Rust pin parsers accept (CONFIG.md, "engram.env grammar"). --repo is checked
+# up front (see the storage prompts) so %q below never emits backslashes.
 ENVF="$CLAUDE/engram.env"
 PRESERVED_ENV="$(grep -vE '^[[:space:]]*export[[:space:]]+CLAUDE_MEMORY_REPO=' "$ENVF" 2>/dev/null || true)"
 if [[ "$STORAGE" == github && -n "$REPO_REMOTE" ]]; then
@@ -859,6 +893,7 @@ if command -v jq >/dev/null; then
   fi
   say "hooks merged into settings.json"
 fi
+codex_register
 
 # ---- seed synthetic examples (only if store empty) ----
 # SLUG/STORE resolved above, before the vector rebuild that depends on them.
@@ -943,9 +978,21 @@ DENV
     elif [[ "${MEMORY_NIGHTLY_APPLY:-0}" == "1" ]]; then
       warn "MEMORY_NIGHTLY_APPLY=1 but nightly units missing from repo — NOT enabling"
     fi
-    if systemctl --user daemon-reload 2>/dev/null && systemctl --user enable --now engram.timer 2>/dev/null; then
-      say "systemd timer enabled (engram.timer); 'sudo loginctl enable-linger $USER' to run when logged out"
-      if [[ -x "$CLAUDE/rust/engram-app" ]]; then
+    # A host already running engram system-wide (engram-daemon.service --loop, plus
+    # its own engram-api) must not ALSO get the per-user timer and API: the timer's
+    # --once runs only ever lost the singleton lock (log noise every 30 min) and the
+    # user API competed for 127.0.0.1:8787. Leave them off, and switch off any a
+    # previous install enabled.
+    USER_UNITS=1
+    if systemctl is-enabled engram-daemon.service >/dev/null 2>&1; then
+      USER_UNITS=0
+      systemctl --user disable --now engram.timer engram-api.service >/dev/null 2>&1 || true
+      say "system-level engram-daemon.service is enabled — per-user engram.timer + engram-api left off"
+    fi
+    if systemctl --user daemon-reload 2>/dev/null \
+        && { (( USER_UNITS == 0 )) || systemctl --user enable --now engram.timer 2>/dev/null; }; then
+      (( USER_UNITS )) && say "systemd timer enabled (engram.timer); 'sudo loginctl enable-linger $USER' to run when logged out"
+      if (( USER_UNITS )) && [[ -x "$CLAUDE/rust/engram-app" ]]; then
         systemctl --user enable --now engram-api.service 2>/dev/null \
           && say "Rust API enabled on 127.0.0.1:8787" \
           || warn "could not enable engram-api.service"

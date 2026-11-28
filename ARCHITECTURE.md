@@ -176,12 +176,31 @@ memory or wiki page.
   where no store can be determined (the API service), and an unclaimed store is
   refused rather than adopted.
 
+## 4f. Clients: Claude Code and Codex
+
+Claude Code is the native client: its project directory is a store, its
+transcripts are what harvest reads, and install.sh registers the MCP servers and
+hooks in `settings.json`. **Codex** gets the same recall through
+`bin/engram_codex.py`:
+
+- **Recall.** The `engram-rust` MCP server and the Rust prompt hook, both run
+  with `--nearest-store`. Codex has no per-directory memory, so a session
+  resolves to the nearest store a tenant claims at or above its cwd, never a
+  catch-all ancestor.
+- **Hook gating.** `--interactive-only` keeps recall out of `codex exec` runs.
+- **Harvest.** `memory_harvest.py --source codex` reads interactive rollouts from
+  `$CODEX_HOME/sessions` and stages each one into the store it resolves to.
+
+The isolation rule is unchanged: Codex can only ever land on a store some tenant
+claims, so the tenant still follows the store. See CONFIG.md → Codex CLI.
+
 ## 5. The daemon (24/7) — `daemon/engram-daemon.py`
 A supervisor that runs tasks on independent cadences (a due-check against
 `daemon_state.json` means one timer yields per-task intervals):
 `health` (backend + Qdrant when enabled) · `graph` (`engram-native-graph-sync`) ·
 `vector` (`vector_sync --insert`, when enabled) · `maintenance` (light pass + pipeline,
-gated) · `backup` · `curate`. Two shapes: **systemd** user timer (`--once`)
+gated) · `backup` · `curate` · `logs` (daily rotation of `~/.claude/logs/*.log`,
+`logs.max_mb`/`logs.keep`). Two shapes: **systemd** user timer (`--once`)
 or the **claude-only loop container** (`--loop`, `daemon/docker-compose.yml`).
 Respects `local_enabled` and the dry-run gates.
 
@@ -189,6 +208,7 @@ Respects `local_enabled` and the dry-run gates.
 ```
 bin/      engine + engram_llm.py + engram-tui.py → ~/.claude/
 crates/   the Rust engine: recall hook, MCP server, graph sync, index → ~/.claude/rust/
+bin/engram_codex.py  wires the Codex CLI (MCP, recall hook, AGENTS.md) → ~/.claude/
 commands/ the 6 /memory-* slash commands                        → ~/.claude/commands/
 vector/   OPTIONAL Qdrant: vector_store, vector_sync, mcp_server → ~/.claude/vector/ (+ venv)
 daemon/   engram-daemon.py, systemd units, Dockerfile + compose

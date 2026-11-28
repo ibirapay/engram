@@ -9,6 +9,9 @@
 #   1. $CLAUDE_MEMORY_SLUG  — explicit override (e.g. "-home-user" or a
 #                             per-project slug like "-home-user-myproj")
 #   2. home-scoped slug     — $HOME with "/" -> "-"   (DEFAULT; ignores $PWD)
+# An operator pin of CLAUDE_MEMORY_SLUG in ~/.claude/engram.env (sourced below) beats a
+# caller's CLAUDE_MEMORY_SLUG. A caller that must name its target store sets ENGRAM_FORCE_SLUG,
+# which beats the pin.
 #
 # Why: the tools used to derive the slug from $PWD, so a session running in a
 # subdirectory wrote/read a *different* (usually empty) store and fragmented
@@ -28,6 +31,20 @@ MEMORY_AUTO_SECTION="## Uncategorized (auto-added)"
 
 # Optional install-time env (e.g. CLAUDE_MEMORY_REPO for opt-in GitHub sync).
 [[ -f "${HOME}/.claude/engram.env" ]] && source "${HOME}/.claude/engram.env"
+# ENGRAM_FORCE_SLUG is the one explicit override of an engram.env pin: a caller that names a
+# target store on purpose (the pipeline graduating a Codex store's staging) sets it, and it
+# wins over the pin. A plain CLAUDE_MEMORY_SLUG does not: the operator's pin still beats it
+# (precedence above). The value becomes a directory name under ~/.claude/projects/, so it must
+# be one path component (mirrors engram_paths::is_store_component); anything else is refused
+# rather than silently falling back to the pin.
+if [[ -n "${ENGRAM_FORCE_SLUG:-}" ]]; then
+    case "$ENGRAM_FORCE_SLUG" in
+        .|..|*/*|*\\*)
+            echo "[memory_lib] ENGRAM_FORCE_SLUG must be one path component: $ENGRAM_FORCE_SLUG" >&2
+            return 1 2>/dev/null || exit 1 ;;
+    esac
+    export CLAUDE_MEMORY_SLUG="$ENGRAM_FORCE_SLUG"
+fi
 
 memory_repo()        { printf '%s' "${CLAUDE_MEMORY_REPO:-}"; }   # local-first: empty = no remote sync
 memory_username()    { printf '%s' "${CLAUDE_MEMORY_USERNAME:-$(basename "$HOME")}"; }  # override for shared/central stores

@@ -268,6 +268,23 @@ Run in any Claude session. Each is **dry-run first** — it shows a plan and you
 
 - **Other agents** (`opencode`, `hermes`): if the CLI is on `PATH` the installer registers the `engram` MCP server with it (`--no-opencode` / `--no-hermes` skip it). opencode also gets the `engram-recall` plugin, so recall happens on every prompt; Hermes gets a managed block in its `SOUL.md` that teaches it when to recall and how to save. A **local Ollama model** driven through Hermes can therefore recall your memories from the terminal: `hermes -z "recall what you know about X"`. Their sessions are exported to `<store>/.sources/` (`bin/engram_sources.py`: user and assistant text only, no tools, reasoning, sub-agents or cron) and harvested like Claude Code transcripts.
 
+### Codex CLI
+Codex is a first-class client too. When `codex` is on `PATH`, `install.sh` (or
+`python3 ~/.claude/engram_codex.py install`) sets up four things:
+
+- It registers the `engram-rust` MCP server, so Codex has `memory_recall`.
+- It adds the same prompt recall hook, trusted through Codex itself.
+- It sets MCP approval to `writes`, so read-only recall never prompts.
+- It adds a usage block to `~/.codex/AGENTS.md`.
+
+A Codex session resolves to the nearest store a tenant claims at or above its
+directory, so `/root/work/api/src` recalls `-root-work-api`. It never falls into a
+catch-all like `$HOME`. Recall is skipped for `codex exec` runs.
+
+Set `harvest.codex.enabled: true` to also learn from interactive Codex sessions.
+Check the wiring with `engram_codex.py status`; details are in
+[CONFIG.md → Codex CLI](CONFIG.md#codex-cli).
+
 ### Automatic
 A Stop hook harvests new facts each session; the daemon consolidates / fixates / syncs the graph (and the vector index, if enabled) on a cadence — all dry-run + human-approved.
 

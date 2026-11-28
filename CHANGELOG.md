@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased — 2.0 integration
+
+Local carries merged on top of upstream 1.9.2.
+
+- **Codex CLI as a first-class engram client.**
+  - `bin/engram_codex.py install|status|uninstall` registers the `engram-rust` MCP
+    server (own `ENGRAM_BIN`/`ENGRAM_CONFIG`; sets `default_tools_approval_mode = "writes"` in
+    the Codex MCP registration),
+    merges the prompt recall hook into `~/.codex/hooks.json`, writes an engram block into
+    `~/.codex/AGENTS.md`, and trusts the hook through `codex app-server` (Codex skips
+    untrusted hooks; `status` detects voided trust and `install` re-trusts). `install.sh`
+    runs it when `codex` is on `PATH` (`--codex` / `--no-codex`).
+  - `engram-mcp` and `engram-recall-hook` take `--nearest-store`: a session resolves to the
+    deepest claimed store at or above its cwd, never adopting `$HOME` or single-component
+    ancestors (`nearest_store_dir` in `engram-tenant` / `engram-paths`, mirrored in Python
+    as `engram_tenant.nearest_store_slug`). `engram-mcp` marks `memory_recall` and
+    `memory_recall_hybrid` `readOnlyHint`, so Codex's `writes` approval mode (set by
+    `engram_codex.py`, not by `engram-mcp`) auto-approves recall.
+  - `engram-recall-hook --interactive-only` stays silent for `codex exec`, subagent and
+    guardian-review sessions.
+  - `harvest.codex` (off by default): `memory_harvest.py --source codex` reads only
+    interactive (`cli`/`vscode`) top-level rollouts, user and assistant messages only,
+    staging each session into its own store.
+  - One store rule on every Codex path: the `engram.env` pin is authoritative; with no pin, the
+    nearest tenant-claimed store at or above the session's cwd (never `$HOME` or a
+    single-component ancestor). Recall (`--nearest-store`), harvest/graduation and manual saves
+    all follow it. Harvest reads the pin from the `engram.env` file (new shared helper
+    `engram_tenant.pinned_slug()`, which the daemon's `memory_slug()` now uses too, precedence
+    unchanged), routes every Codex session to it, and ignores a pin that is not a single path
+    component with a warning; so a pinned install stages and graduates only the pin. The daemon
+    and the Rust `resolve()` use env `CLAUDE_MEMORY_SLUG` > pin; `memory_lib.sh` keeps
+    upstream's pin > env order.
+  - The `engram.env` pin is parsed by a strict allow-list grammar for the whole file (blank,
+    full-line comment, `[export [-- ]]NAME=VALUE [# comment]`, bare `export [-- ]NAME...`); any
+    other line (heredoc, `if`/function/subshell, continuation, `&&`, `return`/`exit`, an open
+    quote, ...) makes the file unsupported: no pin and one warning. Atlas and the TUI now read the
+    pin through the same helper. Shared table: `tests/fixtures/engram_env_pins.json`; see
+    CONFIG.md "engram.env grammar".
+  - `ENGRAM_FORCE_SLUG`: for a caller that names its target store explicitly, `memory_lib.sh`
+    lets it win over the `engram.env` pin. Must be a single path component (validated, refused
+    otherwise). Used by the pipeline's Codex-store graduation loop (with `CLAUDE_MEMORY_SLUG`
+    set to the same store). The `AGENTS.md` save command does not use it, so a pinned install's
+    Codex saves land in the pin that recall reads. Test: `tests/test_force_slug.sh`,
+    `tests/test_pipeline_codex_loop.sh`.
+  - Tests: `tests/test_install_codex.sh`, `tests/test_harvest_codex.py`.
+- **Log rotation.** A new daemon task, `logs`, rotates any `~/.claude/logs/*.log` larger
+  than `logs.max_mb` (default 8) into gzipped `.N.gz` generations, keeping `logs.keep`
+  (default 3). The task runs every 79200 s (22 h, like the other daily tasks;
+  `daemon.intervals.logs`). Tests: `tests/test_daemon_upkeep.py`.
+- **llama.cpp health check no longer generates.** With `backend: llama_cpp`, the health
+  probe is `GET {base}/models` with the bearer `llama_cpp.api_key` instead of a chat completion,
+  which on a single-session server evicted the cached conversation of whatever chat ran last.
+  A configured `llama_cpp.model` that is not in the list is reported as a note in `detail`,
+  while `generate` stays true (llama-server ignores the request's `model` field). For
+  non-Ollama backends health reports the configured `model` instead of the Ollama-only `tier`
+  (`bin/engram_llm.py`).
+- **Staged candidates expire again with auto-graduation off.** `memory_stage_apply.py` expires
+  candidates older than `auto_graduate.staging_ttl_days` into `.staging/.expired/` (recoverable)
+  whenever the run has `--apply`, whatever `auto_graduate.enabled` says, so `.staging/` no longer
+  grows forever on an install that never enabled graduation. Without `--apply` it only reports
+  what it would expire. Graduation itself is still gated by `enabled`.
+- **`install.sh` skips the per-user units on a system install.** When a system-level
+  `engram-daemon.service` is enabled, the per-user `engram.timer` and `engram-api.service` are
+  left off (and disabled if a previous install enabled them).
+
 ## 1.9.2 — power-cut safe writes
 
 - **A power cut no longer empties memories.** On 2026-11-27 the power failed 30 seconds after a
