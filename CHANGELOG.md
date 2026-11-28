@@ -4,6 +4,33 @@
 
 Local carries merged on top of upstream 1.9.2.
 
+- **`install.sh` builds the Rust binaries before it places any file, and a failed build stops
+  the install.** It used to build after the engine was copied and only warn on failure, so a
+  box whose build failed (for example the `engram-embed` link, below) kept every old Rust binary
+  beside new Python files, and `update.sh` re-applied local overrides on top of that mix. Now the
+  build is a preflight: on failure the installer prints the tail of the cargo output, exits 1 and
+  has changed nothing on disk. `ENGRAM_RUST_BUILD=best-effort` restores the old tolerance (warn,
+  keep the installed binaries, install the rest); `ENGRAM_RUST_BUILD=skip` never runs cargo
+  (tests, emergencies). A missing `cargo` is still only a warning. The binaries are read from
+  `CARGO_TARGET_DIR` when it is set (they used to be read from `<repo>/target` regardless).
+- **`engram-embed` is installed only on request (behaviour change on a fresh install).** The
+  installer builds with `--no-default-features` and adds the `embed-onnx` feature only for
+  `--embed-onnx` / `ENGRAM_EMBED_ONNX=yes`, or when `~/.claude/rust/engram-embed` is already
+  installed, so an upgrade keeps a server an operator may be running. `--no-embed-onnx` /
+  `ENGRAM_EMBED_ONNX=no` forces it off. A stale `target/release/engram-embed` from an earlier
+  default build is never installed, and an installed copy is never deleted. Nothing reads
+  `engram.yaml` for this: `embed.provider: fastembed` embeds in-process in Python and never
+  contacts `engram-embed`. The default `cargo build` still builds all ten binaries (CI and
+  Ubuntu are unchanged); the point is that the prebuilt onnxruntime needs glibc 2.38, which
+  EL9 (2.34) cannot link, and that one failure used to skip installing every Rust binary.
+- **The installer's legacy graph-backend warning is split by value.** `graph.backend: native`
+  (a Neo4j graph) still points at `engram-graph-to-sqlite`. `graphiti` / `graphiti_compat` now
+  says the graphiti add-on is not built into this engram, that the Graphiti graph is not read,
+  written or changed, and how to switch to the (empty) SQLite graph; it never recommends
+  `engram-graph-to-sqlite`, which copies only native `Engram*` graphs and would leave an empty
+  copy of a Graphiti graph. `addons.graph` is read first because it beats `graph.backend`.
+  Test: `tests/test_install_rust_build.sh`.
+
 - **Codex CLI as a first-class engram client.**
   - `bin/engram_codex.py install|status|uninstall` registers the `engram-rust` MCP
     server (own `ENGRAM_BIN`/`ENGRAM_CONFIG`; sets `default_tools_approval_mode = "writes"` in

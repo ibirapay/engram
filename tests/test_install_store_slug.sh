@@ -20,7 +20,10 @@ run_install() {   # run_install <home> <args...>
     # would make this test drive a real `codex` on a developer box. CODEX_HOME is
     # pinned into the sandbox too, since engram_codex.py prefers it over $HOME and
     # an exported operator value would otherwise point at their live ~/.codex.
-    HOME="$h" ENGRAM_CLAUDE_HOME="$h/.claude" CODEX_HOME="$h/.codex" \
+    # ENGRAM_RUST_BUILD=skip: this test is about the store slug, and a real cargo build
+    # of the workspace here would be minutes of unrelated work (the build itself is
+    # covered by test_install_rust_build.sh).
+    HOME="$h" ENGRAM_CLAUDE_HOME="$h/.claude" CODEX_HOME="$h/.codex" ENGRAM_RUST_BUILD=skip \
         "$REPO/install.sh" --no-graph --no-vector --no-codex --daemon none "$@" >"$h/install.log" 2>&1
 }
 

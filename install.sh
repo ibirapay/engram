@@ -11,7 +11,19 @@
 #   --opencode | --no-opencode  (recall plugin + MCP server for opencode; default: auto)
 #   --codex | --no-codex        (also wire the Codex CLI: MCP, recall hook, AGENTS.md; default: auto)
 #   --no-start-services         (do NOT `docker compose up` Qdrant; just print how)
+#   --embed-onnx | --no-embed-onnx
+#                               (also build + install engram-embed, the local ONNX embedding
+#                                server. Off on a fresh install: it needs a prebuilt onnxruntime
+#                                that wants glibc 2.38. An installed ~/.claude/rust/engram-embed
+#                                keeps it on, so an upgrade does not drop it; --no-embed-onnx
+#                                overrides that. Same as ENGRAM_EMBED_ONNX=yes|no)
 #   --yes                       (accept defaults, no prompts)
+#
+# Environment: ENGRAM_RUST_BUILD=require|best-effort|skip   (default require)
+#   The Rust binaries are built BEFORE any file is placed; require stops the install
+#   (nothing changed on disk) when the build fails. best-effort warns and keeps the
+#   installed binaries; skip never runs cargo (tests, emergencies). A missing cargo is
+#   always only a warning.
 #
 # What it does: copies the engine into ~/.claude, writes engram.yaml, merges the
 # Stop/SessionStart hooks into settings.json, optionally builds the graph venv +
@@ -32,6 +44,9 @@ WANT_BACKUP="no"     # off unless asked: backups need an operator-provided bucke
 WANT_SILVERBULLET="no"  # off unless asked: stands up a web editor per vault
 WANT_WEB_AUTH="no"      # off unless asked: one web credential for atlas + SilverBullet
 START_SERVICES="yes" # bring Qdrant UP (it was only ever printed as a hint)
+# engram-embed (the local ONNX server) is built only on request; see embed_wants_onnx.
+WANT_EMBED_ONNX="${ENGRAM_EMBED_ONNX:-auto}"   # yes | no | auto (auto = keep an installed copy)
+RUST_BUILD_MODE="${ENGRAM_RUST_BUILD:-require}"  # require | best-effort | skip
 
 while [[ $# -gt 0 ]]; do case "$1" in
   --backend) BACKEND="$2"; shift 2;;
@@ -58,14 +73,111 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --no-codex) WANT_CODEX="no"; shift;;
   --start-services) START_SERVICES="yes"; shift;;
   --no-start-services) START_SERVICES="no"; shift;;
+  --embed-onnx) WANT_EMBED_ONNX="yes"; shift;;
+  --no-embed-onnx) WANT_EMBED_ONNX="no"; shift;;
   --yes|-y) YES=1; shift;;
-  -h|--help) sed -n '2,18p' "$0"; exit 0;;
+  -h|--help) sed -n '2,/^set -eo/{/^set -eo/!p;}' "$0"; exit 0;;
   *) echo "unknown arg: $1" >&2; exit 2;;
 esac; done
+case "$WANT_EMBED_ONNX" in
+  yes|true|1) WANT_EMBED_ONNX=yes;;
+  no|false|0) WANT_EMBED_ONNX=no;;
+  auto|"") WANT_EMBED_ONNX=auto;;
+  *) echo "ENGRAM_EMBED_ONNX must be yes, no or unset (got '$WANT_EMBED_ONNX')" >&2; exit 2;;
+esac
+case "$RUST_BUILD_MODE" in
+  require|best-effort|skip) ;;
+  *) echo "ENGRAM_RUST_BUILD must be require, best-effort or skip (got '$RUST_BUILD_MODE')" >&2; exit 2;;
+esac
 
 say()  { printf '\033[1;36m[engram]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[engram] warning:\033[0m %s\n' "$*"; }
 ask()  { local __v="$1" __p="$2" __d="$3" __a; if [[ "$YES" == 1 || ! -t 0 ]]; then printf -v "$__v" '%s' "${!__v:-$__d}"; return; fi; read -r -p "$__p [$__d]: " __a || true; printf -v "$__v" '%s' "${__a:-${!__v:-$__d}}"; }
+
+# ---- Rust build (runs BEFORE any file is placed; see "build the Rust binaries" below) ----
+# embed_wants_onnx — 0 when THIS install builds engram-embed (the local ONNX server).
+# It needs a prebuilt onnxruntime that wants glibc 2.38, so it is built only on request
+# (--embed-onnx / ENGRAM_EMBED_ONNX=yes) or when a copy is already installed, so an
+# upgrade does not silently drop a server an operator may be running. --no-embed-onnx /
+# ENGRAM_EMBED_ONNX=no forces it off. Nothing reads engram.yaml here: no config key says
+# "uses the local ONNX server" (embed.provider: fastembed embeds in-process in Python).
+embed_wants_onnx(){
+  case "${WANT_EMBED_ONNX:-auto}" in
+    yes) return 0;;
+    no)  return 1;;
+  esac
+  [[ -e "$CLAUDE/rust/engram-embed" ]]
+}
+
+# rust_features — the Cargo feature list for this install, comma separated (empty = none).
+# `--no-default-features` is always passed, so a feature is on only if it is named here.
+rust_features(){
+  local f=""
+  embed_wants_onnx && f="embed-onnx"
+  printf '%s' "$f"
+}
+
+# build_rust — build every engram-app binary. The output goes to a log; on failure the
+# tail is printed to stderr and the cargo exit status is returned.
+build_rust(){
+  local f args log rc=0
+  f="$(rust_features)"
+  args=(build --release -q -p engram-app --bins --no-default-features)
+  [[ -n "$f" ]] && args+=(--features "$f")
+  log="$(mktemp "${TMPDIR:-/tmp}/engram-rust-build.XXXXXX")"
+  (cd "$REPO" && cargo "${args[@]}") >"$log" 2>&1 || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    echo "---- last lines of the cargo output (cargo ${args[*]}) ----" >&2
+    tail -n 40 "$log" >&2
+  fi
+  rm -f "$log"
+  return "$rc"
+}
+
+# warn_legacy_graph_backend <engram.yaml> — the graph is a SQLite file by default. An
+# install that still selects `native` or `graphiti_compat` keeps loading, but its graph
+# leg and its sync refuse to run. The advice depends on WHICH graph it holds:
+#   * native (a Neo4j graph): `engram-graph-to-sqlite` copies it once;
+#   * graphiti / graphiti_compat: that tool copies only native Engram* graphs and would
+#     leave an EMPTY copy of a Graphiti graph, so it is never advised. The add-on is not
+#     built into this engram and the Graphiti graph is left untouched.
+# The selection is NOT parsed here when it can be avoided: the installed
+# engram_addons.graph_refusal (the code the daemon and Atlas use, same precedence,
+# aliases and wording as the Rust graph leg) reads the parsed YAML. ENGRAM_GRAPH_BACKEND
+# is ignored on purpose ({}): the installer's environment is not the service's. Only when
+# PyYAML or engram_addons is unavailable (or the YAML does not parse) does the awk
+# fallback below run; it is a best-effort reader of `addons.graph` / `graph.backend`.
+warn_legacy_graph_backend(){
+  local cfg="$1" sel key val msg
+  [[ -f "$cfg" ]] || return 0
+  if msg="$(python3 -c 'import sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons
+r = engram_addons.graph_refusal(yaml.safe_load(open(sys.argv[2])) or {}, {})
+r and print(r)' "$CLAUDE" "$cfg" 2>/dev/null)"; then
+    [[ -n "$msg" ]] && warn "engram.yaml: $msg"
+    return 0
+  fi
+  sel="$(awk '
+    function clean(v) { sub(/[[:space:]]*#.*/, "", v); gsub(/["'"'"'[:space:]]/, "", v); return v }
+    /^[^ \t#]/ { blk = ""; if ($0 ~ /^graph:/) blk = "graph"; else if ($0 ~ /^addons:/) blk = "addons" }
+    blk == "graph" && /^graph:[ \t]*\{/ && match($0, /backend:[ \t]*[^,} \t]+/) { gb = clean(substr($0, RSTART + 8, RLENGTH - 8)) }
+    blk == "addons" && /^addons:[ \t]*\{/ && match($0, /graph:[ \t]*[^,} \t]+/) { ag = clean(substr($0, RSTART + 6, RLENGTH - 6)) }
+    blk == "graph" && /^[ \t]+backend:/ { v = $0; sub(/^[ \t]+backend:/, "", v); gb = clean(v) }
+    blk == "addons" && /^[ \t]+graph:/ { v = $0; sub(/^[ \t]+graph:/, "", v); ag = clean(v) }
+    END { if (ag != "") print "addons.graph " ag; else if (gb != "") print "graph.backend " gb }
+  ' "$cfg" 2>/dev/null)"
+  key="${sel%% *}"; val="${sel#* }"
+  case "$val" in
+    native|neo4j)
+      warn "engram.yaml still has $key: $val (removed in 1.5.0)"
+      warn "  -> run: $CLAUDE/rust/engram-graph-to-sqlite   then set $key: sqlite";;
+    graphiti|graphiti_compat)
+      warn "engram.yaml has $key: $val, but the graphiti graph add-on is not built into this engram,"
+      warn "  so the graph leg and the graph sync are off. Your Graphiti graph is not read, written or changed."
+      warn "  -> to use the built-in SQLite graph instead (it starts empty), set $key: sqlite;"
+      warn "     to keep Graphiti, install an engram build that includes the graphiti add-on";;
+  esac
+  return 0
+}
 
 # compose_up <dir> <container> <label> — actually START a dependency instead of just
 # printing the command. Both compose files already declare `restart: unless-stopped`,
@@ -292,6 +404,37 @@ fi
 ask DAEMON "24h daemon (none / systemd / docker)" "$DAEMON"
 if [[ "$WANT_VECTOR" == auto ]]; then WANT_VECTOR="no"; ask WANT_VECTOR "Build the Qdrant vector index (yes/no)" "no"; fi
 say "backend=$BACKEND tier=$TIER storage=$STORAGE daemon=$DAEMON vector=$WANT_VECTOR hermes=$WANT_HERMES codex=$WANT_CODEX"
+
+# ---- build the Rust binaries (BEFORE any file is placed) ----
+# update.sh is `set -euo pipefail` and re-applies local overrides only after this script
+# returns, so a build that failed AFTER the files were placed would leave new Python
+# beside old binaries. Build first: on failure nothing on disk has changed. cargo is
+# built into CARGO_TARGET_DIR when the operator sets one (relative to $REPO, where cargo
+# runs); the copy step below reads the binaries from there.
+RUST_OUT="${CARGO_TARGET_DIR:-$REPO/target}"
+[[ "$RUST_OUT" == /* ]] || RUST_OUT="$REPO/$RUST_OUT"
+RUST_OUT="$RUST_OUT/release"
+RUST_BUILT=0; EMBED_BUILT=0
+if [[ "$RUST_BUILD_MODE" == skip ]]; then
+  say "ENGRAM_RUST_BUILD=skip — not building the Rust binaries; none will be installed"
+elif command -v cargo >/dev/null; then
+  embed_wants_onnx && EMBED_BUILT=1
+  say "building Rust API and recall tools (engram-embed: $( ((EMBED_BUILT)) && echo yes || echo 'no — pass --embed-onnx to build it'))"
+  if build_rust; then
+    RUST_BUILT=1
+  else
+    EMBED_BUILT=0
+    if [[ "$RUST_BUILD_MODE" == best-effort ]]; then
+      warn "Rust build failed (ENGRAM_RUST_BUILD=best-effort) — retaining the installed Rust binaries and Python services"
+    else
+      echo "[engram] error: the Rust build failed; nothing was installed or changed." >&2
+      echo "  Fix the build above and re-run, or set ENGRAM_RUST_BUILD=best-effort to install the rest anyway." >&2
+      exit 1
+    fi
+  fi
+else
+  warn "cargo not found — Rust API not installed; install Rust and re-run this installer"
+fi
 
 # ---- place files ----
 mkdir -p "$CLAUDE/commands" "$CLAUDE/graph" "$CLAUDE/vector" "$CLAUDE/logs"
@@ -669,7 +812,7 @@ sync_service_binaries(){
       # Already the installer-managed copy, or not ours to touch.
       [[ "$path" == "$CLAUDE/rust/engram-app" ]] && continue
       [[ -f "$path" ]] || continue
-      install -m 0755 "$REPO/target/release/engram-app" "$path" || continue
+      install -m 0755 "${RUST_OUT:-$REPO/target/release}/engram-app" "$path" || continue
       command -v restorecon >/dev/null && restorecon "$path" 2>/dev/null
       say "refreshed $path (run by $(basename "$unit"))"
       updated=1
@@ -679,27 +822,24 @@ sync_service_binaries(){
   return 0
 }
 
-# Build the Rust API and command-line migration tools when Cargo is available.
-# Python services remain installed during the staged cutover, so a missing Rust
-# toolchain never turns an update into an outage.
-if command -v cargo >/dev/null; then
-  say "building Rust API and recall tools"
-  if (cd "$REPO" && cargo build --release -q -p engram-app --bins); then
-    mkdir -p "$CLAUDE/rust"
-    for rust_bin in engram-app engram-embed engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall engram-recall-hook engram-wiki-index; do
-      [[ -x "$REPO/target/release/$rust_bin" ]] && install -m 0755 "$REPO/target/release/$rust_bin" "$CLAUDE/rust/$rust_bin"
-    done
-    # Binaries retired with the Graphiti graph (1.5.0): drop copies left by older installs.
-    rm -f "$CLAUDE/rust/engram-graph-compat" "$CLAUDE/rust/engram-graph-sync" \
-          "$CLAUDE/rust/engram-graph-recall-eval" "$CLAUDE/rust/engram-tenant-migrate" \
-          "$CLAUDE/rust/engram-graph-facts" "$CLAUDE/rust/graph_recall_eval.json"
-    say "Rust executables installed into $CLAUDE/rust"
-    sync_service_binaries
-  else
-    warn "Rust build failed — retaining the installed Python services"
-  fi
-else
-  warn "cargo not found — Rust API not installed; install Rust and re-run this installer"
+# Install the Rust API and command-line migration tools built above. A failed build
+# stopped the install (or, under best-effort, left the installed binaries alone), and a
+# missing cargo is only a warning: the Python services stay installed during the staged
+# cutover, so a missing Rust toolchain never turns an update into an outage.
+if [[ "$RUST_BUILT" == 1 ]]; then
+  mkdir -p "$CLAUDE/rust"
+  for rust_bin in engram-app engram-embed engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall engram-recall-hook engram-wiki-index; do
+    # engram-embed only when THIS run built it: a target/release/engram-embed left by an
+    # earlier default-feature build is stale. An already-installed copy is never deleted.
+    [[ "$rust_bin" == engram-embed && "$EMBED_BUILT" != 1 ]] && continue
+    [[ -x "$RUST_OUT/$rust_bin" ]] && install -m 0755 "$RUST_OUT/$rust_bin" "$CLAUDE/rust/$rust_bin"
+  done
+  # Binaries retired with the Graphiti graph (1.5.0): drop copies left by older installs.
+  rm -f "$CLAUDE/rust/engram-graph-compat" "$CLAUDE/rust/engram-graph-sync" \
+        "$CLAUDE/rust/engram-graph-recall-eval" "$CLAUDE/rust/engram-tenant-migrate" \
+        "$CLAUDE/rust/engram-graph-facts" "$CLAUDE/rust/graph_recall_eval.json"
+  say "Rust executables installed into $CLAUDE/rust"
+  sync_service_binaries
 fi
 
 # ---- engram.yaml ----
@@ -716,14 +856,10 @@ if [[ -f "$CLAUDE/engram.yaml" ]]; then
     warn "new config keys available since your engram.yaml was written:${NEWKEYS}"
     warn "  -> compare $REPO/engram.yaml.example and add the blocks you want (e.g. auto_curate, telegram)."
   fi
-  # The graph is a SQLite file (graph.backend: sqlite, the default). An install that
-  # still says `native` or `graphiti_compat` keeps loading, but its graph leg and its
-  # sync refuse to run until the old graph is copied once.
-  if grep -qE '^\s*backend:\s*(native|graphiti_compat)\s*$' "$CLAUDE/engram.yaml" 2>/dev/null \
-     && awk '/^graph:/{g=1;next} /^[^ #]/{g=0} g&&/backend:/{print}' "$CLAUDE/engram.yaml" | grep -qE 'native|graphiti_compat'; then
-    warn "engram.yaml still has graph.backend: native/graphiti_compat (removed in 1.5.0)"
-    warn "  -> run: $CLAUDE/rust/engram-graph-to-sqlite   then set graph.backend: sqlite"
-  fi
+  # The graph is a SQLite file (the default). An install that still selects `native` or
+  # `graphiti_compat` keeps loading, but its graph leg and its sync refuse to run; what to
+  # do about it depends on which graph it holds (see warn_legacy_graph_backend).
+  warn_legacy_graph_backend "$CLAUDE/engram.yaml"
 else
   sed -e "s|^backend: .*|backend: $BACKEND|" \
       -e "s|^tier: .*|tier: $TIER|" \
