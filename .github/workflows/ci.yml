@@ -112,6 +112,18 @@ jobs:
           for b in engram-app engram-embed engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall-hook engram-recall engram-wiki-index; do
             test -x "target/release/$b" || { echo "::error::target/release/$b was not built"; exit 1; }
           done
+      - name: The add-on registry is reachable from the shipped binary
+        run: |
+          set -euo pipefail
+          # No config, no API token: `addons list` must still answer.
+          out="$(HOME="$(mktemp -d)" target/release/engram-app --config /nonexistent/engram.yaml addons list --json)"
+          printf '%s' "$out" | python3 -c '
+          import json, sys
+          doc = json.load(sys.stdin)
+          assert doc["registry_version"] == 1, doc["registry_version"]
+          rows = [r for r in doc["addons"] if r["kind"] == "graph" and r["name"] == "sqlite"]
+          assert rows and rows[0]["compiled"] is True, rows
+          '
       - name: Assert no baked-in root paths or slugs
         run: |
           set -euo pipefail

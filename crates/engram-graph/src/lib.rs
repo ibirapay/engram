@@ -223,6 +223,20 @@ fn not_built(addon: GraphAddon, raw: &str, source: GraphSource) -> String {
     }
 }
 
+/// Why [`GraphClient::connect`] would refuse this selection, or `None` when it would
+/// open the add-on. The one source of the operator hint, shared with
+/// `engram-app addons list`.
+pub fn selection_refusal(selection: &engram_config::GraphSelection) -> Option<String> {
+    match &selection.addon {
+        Ok(addon) if addon.is_compiled() => None,
+        Ok(addon) => Some(not_built(*addon, &selection.raw, selection.source)),
+        Err(raw) => Some(format!(
+            "unknown graph add-on '{raw}' (known: {})",
+            GraphAddon::ALL.map(GraphAddon::name).join(", ")
+        )),
+    }
+}
+
 impl GraphClient {
     /// A SQLite graph file.
     pub fn open(path: &std::path::Path) -> Result<Self, GraphError> {
@@ -247,16 +261,14 @@ impl GraphClient {
         selection: engram_config::GraphSelection,
         config_path: &std::path::Path,
     ) -> Result<Self, GraphError> {
+        if let Some(hint) = selection_refusal(&selection) {
+            return Err(GraphError::AddonUnavailable(hint));
+        }
+        // No refusal means the selection is a known, built add-on.
         match selection.addon {
-            Ok(addon) if addon.is_compiled() => Self::open_addon(addon, config_path),
-            Ok(addon) => Err(GraphError::AddonUnavailable(not_built(
-                addon,
-                &selection.raw,
-                selection.source,
-            ))),
+            Ok(addon) => Self::open_addon(addon, config_path),
             Err(raw) => Err(GraphError::AddonUnavailable(format!(
-                "unknown graph add-on '{raw}' (known: {})",
-                GraphAddon::ALL.map(GraphAddon::name).join(", ")
+                "unknown graph add-on '{raw}'"
             ))),
         }
     }

@@ -29,11 +29,13 @@ use std::{
 // reporting an add-on this build does not contain.
 const _: () = assert!(engram_addons::embed::ONNX.compiled == cfg!(feature = "embed-onnx"));
 
+mod addons_cmd;
+
 #[derive(Parser)]
 struct Args {
     /// Path to engram.yaml. Resolved via engram-paths when omitted, so this binary
     /// works for any user instead of only the root-owned install it was written on.
-    #[arg(long, env = "ENGRAM_CONFIG")]
+    #[arg(long, env = "ENGRAM_CONFIG", global = true)]
     config: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8787")]
     bind: SocketAddr,
@@ -47,6 +49,28 @@ struct Args {
     /// to make.
     #[arg(long, env = "ENGRAM_TENANT")]
     tenant: Option<String>,
+    /// Without a subcommand this binary serves, as it always has.
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Inspect the add-ons this binary was built with.
+    Addons {
+        #[command(subcommand)]
+        action: AddonsCommand,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum AddonsCommand {
+    /// List every add-on, whether it is built in, and which the config selects.
+    List {
+        /// One JSON document instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -191,6 +215,25 @@ struct SaveResponse {
 async fn main() {
     let args = Args::parse();
     let config = engram_paths::config_path(args.config);
+    // Handled before the token is read: this inspects the build and the config and
+    // binds nothing, so it must work on a machine that has never started the server.
+    if let Some(Command::Addons {
+        action: AddonsCommand::List { json },
+    }) = args.command
+    {
+        use std::io::Write;
+        let report = addons_cmd::addons_report(&config);
+        let text = if json {
+            format!("{}\n", addons_cmd::render_json(&report))
+        } else {
+            addons_cmd::render_human(&report)
+        };
+        if let Err(error) = std::io::stdout().write_all(text.as_bytes()) {
+            eprintln!("engram-app: could not write the add-ons list: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let token = match api_token() {
         Ok(token) => Arc::new(token),
         Err(error) => {
@@ -406,7 +449,7 @@ fn editable(config: &Config) -> EditableConfig {
             document_prefix: config.embed.document_prefix.clone(),
         },
         graph: GraphEdit {
-            backend: config.graph.backend.clone(),
+            backend: config.graph_selection_from(None).raw,
         },
     }
 }
@@ -641,7 +684,6 @@ fn write_edit(path: &Path, edit: &EditableConfig) -> Result<String, String> {
     for (section, values) in [
         ("llama_cpp", serde_yaml::to_value(&edit.llama_cpp)),
         ("embed", serde_yaml::to_value(&edit.embed)),
-        ("graph", serde_yaml::to_value(&edit.graph)),
     ] {
         let section_map = root
             .entry(section.into())
@@ -662,6 +704,27 @@ fn write_edit(path: &Path, edit: &EditableConfig) -> Result<String, String> {
             section_map.insert(key.clone(), value.clone());
         }
     }
+
+    // The graph selection is written where the config keeps it: `addons.graph` when
+    // that key is what the readers use, `graph.backend` otherwise. Writing
+    // `graph.backend` under a live `addons.graph` would change nothing, because
+    // `addons.graph` wins; writing `addons.graph` into a file that never had one
+    // would stop v1.9.x and `pre-2.0-local` from seeing the edit.
+    let uses_addons_key = root
+        .get("addons")
+        .and_then(|addons| addons.get("graph"))
+        .and_then(|value| value.as_str())
+        .is_some_and(|value| !value.trim().is_empty());
+    let (section, key) = if uses_addons_key {
+        ("addons", "graph")
+    } else {
+        ("graph", "backend")
+    };
+    root.entry(section.into())
+        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()))
+        .as_mapping_mut()
+        .ok_or("configuration section must be a mapping")?
+        .insert(key.into(), edit.graph.backend.clone().into());
 
     let parent = path.parent().ok_or("configuration path has no parent")?;
     let unique = unique_suffix();
@@ -1225,6 +1288,103 @@ mod tests {
         assert!(rendered.contains("backend"), "non-secret keys must survive");
         // and unmodelled sections are present, which the typed view dropped entirely
         assert!(rendered.contains("telegram"), "{rendered}");
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn no_subcommand_still_parses_as_the_server() {
+        let args = Args::try_parse_from(["engram-app", "--bind", "127.0.0.1:9999"]).unwrap();
+        assert!(args.command.is_none());
+        assert_eq!(args.bind.port(), 9999);
+        // `--config` is global, so it works on either side of the subcommand.
+        for argv in [
+            ["engram-app", "--config", "/x.yaml", "addons", "list"],
+            ["engram-app", "addons", "list", "--config", "/x.yaml"],
+        ] {
+            let args = Args::try_parse_from(argv).unwrap();
+            assert_eq!(args.config.as_deref(), Some(Path::new("/x.yaml")));
+            assert!(matches!(
+                args.command,
+                Some(Command::Addons {
+                    action: AddonsCommand::List { json: false }
+                })
+            ));
+        }
+    }
+
+    /// The editor shows the selection from wherever the config keeps it, and a save
+    /// writes it back to that same key, leaving the other one alone.
+    #[test]
+    fn the_editor_reads_and_writes_the_graph_selection_where_the_config_keeps_it() {
+        let base = "backend: llama_cpp\n\
+                    llama_cpp: {url: 'http://ai/v1', model: qwen, timeout_seconds: 600}\n\
+                    embed: {provider: llama_cpp, url: 'http://e/v1', model: bge-m3, dim: 1024}\n";
+        let read = |path: &Path| editable(&Config::load(path).unwrap()).graph.backend;
+        let yaml = |path: &Path| -> serde_yaml::Value {
+            serde_yaml::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        };
+
+        // addons.graph in use: shown, and the save rewrites it, not graph.backend.
+        let path = scratch(
+            "editor-addons",
+            &format!("{base}addons: {{graph: sqlite}}\ngraph: {{backend: graphiti_compat}}\n"),
+        );
+        assert_eq!(read(&path), "sqlite", "addons.graph beats graph.backend");
+        let mut next = edit();
+        next.graph.backend = "sqlite".into();
+        write_edit(&path, &next).unwrap();
+        let saved = yaml(&path);
+        assert_eq!(saved["addons"]["graph"].as_str(), Some("sqlite"));
+        assert_eq!(
+            saved["graph"]["backend"].as_str(),
+            Some("graphiti_compat"),
+            "the key the editor did not read is left alone"
+        );
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // Only graph.backend: written there, and no addons block appears.
+        let path = scratch(
+            "editor-legacy",
+            &format!("{base}graph: {{backend: sqlite}}\n"),
+        );
+        assert_eq!(read(&path), "sqlite");
+        write_edit(&path, &edit()).unwrap();
+        let saved = yaml(&path);
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("sqlite"));
+        assert!(saved.get("addons").is_none(), "{saved:?}");
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // No graph keys at all: the old behaviour, a graph block is created.
+        let path = scratch("editor-none", base);
+        assert_eq!(read(&path), "sqlite");
+        write_edit(&path, &edit()).unwrap();
+        let saved = yaml(&path);
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("sqlite"));
+        assert!(saved.get("addons").is_none());
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // A blank addons.graph is not in use (the readers skip it), so the save goes
+        // to graph.backend and the other keys under addons: survive.
+        let path = scratch(
+            "editor-blank",
+            &format!("{base}addons: {{graph: '  ', future: 1}}\ngraph: {{backend: sqlite}}\n"),
+        );
+        write_edit(&path, &edit()).unwrap();
+        let saved = yaml(&path);
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("sqlite"));
+        assert_eq!(saved["addons"]["future"].as_i64(), Some(1));
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // The legacy spelling is shown as written, so the existing "only sqlite"
+        // validation still names what the operator has.
+        let path = scratch(
+            "editor-native",
+            &format!("{base}graph: {{backend: native}}\n"),
+        );
+        assert_eq!(read(&path), "native");
+        let mut next = edit();
+        next.graph.backend = read(&path);
+        assert!(validate_edit(&path, next).is_err());
         fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }
