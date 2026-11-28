@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex};
 use engram_tenant::GraphScope;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::contract::{
+    GraphAddon, GraphBackend, GraphRead, GraphResult, GraphStats, GraphWrite, Neighbor, SyncedFile,
+    WriterStatus,
+};
 use crate::{GraphError, NativeTriple, RecallHit, is_valid_relation, supersession_targets};
 use crate::{triple_key, triple_status};
 
@@ -506,6 +510,81 @@ impl SqliteGraph {
         })
     }
 
+    /// Counts of one store. `facts` is the live facts plus the live (active, open)
+    /// triples; `entities` is the distinct lowercased triple subjects and objects.
+    pub fn stats(&self, scope: &GraphScope) -> Result<GraphStats, GraphError> {
+        self.with(|conn| {
+            conn.query_row(
+                "SELECT
+                   (SELECT COUNT(*) FROM memories WHERE tenant = ?1 AND slug = ?2),
+                   (SELECT COUNT(*) FROM (
+                        SELECT subject_l FROM triples WHERE tenant = ?1 AND slug = ?2
+                        UNION
+                        SELECT object_l FROM triples WHERE tenant = ?1 AND slug = ?2)),
+                   (SELECT COUNT(*) FROM facts
+                     WHERE tenant = ?1 AND slug = ?2 AND valid_until IS NULL)
+                   + (SELECT COUNT(*) FROM triples
+                       WHERE tenant = ?1 AND slug = ?2
+                         AND status = 'active' AND valid_until IS NULL)",
+                params![scope.tenant(), scope.slug()],
+                |row| Ok(GraphStats::new(row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+    }
+
+    /// Live relationships of the entity named `entity` (case-insensitive, exact),
+    /// as subject or as object, oldest first. `triples` has no index on `subject_l`,
+    /// so this scans one store's triples.
+    pub fn neighbors(
+        &self,
+        scope: &GraphScope,
+        entity: &str,
+        limit: usize,
+    ) -> Result<Vec<Neighbor>, GraphError> {
+        let entity = entity.to_lowercase();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT relation,
+                        CASE WHEN subject_l = ?3 THEN object ELSE subject END,
+                        subject || ' ' || relation || ' ' || object
+                 FROM triples
+                 WHERE tenant = ?1 AND slug = ?2
+                   AND status = 'active' AND valid_until IS NULL
+                   AND (subject_l = ?3 OR object_l = ?3)
+                 ORDER BY id LIMIT ?4",
+            )?;
+            stmt.query_map(
+                params![scope.tenant(), scope.slug(), entity, limit],
+                |row| {
+                    Ok(Neighbor::new(
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .collect()
+        })
+    }
+
+    /// Files whose commit marker is set, with the time of that sync.
+    pub fn synced_files(&self, scope: &GraphScope) -> Result<Vec<SyncedFile>, GraphError> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT file, synced_at FROM memories
+                 WHERE tenant = ?1 AND slug = ?2 AND sha IS NOT NULL",
+            )?;
+            stmt.query_map(params![scope.tenant(), scope.slug()], |row| {
+                Ok(SyncedFile::new(
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                ))
+            })?
+            .collect()
+        })
+    }
+
     pub fn memory_is_current(
         &self,
         scope: &GraphScope,
@@ -949,6 +1028,141 @@ impl SqliteGraph {
     }
 }
 
+// ---- the contract -------------------------------------------------------------
+//
+// The trait methods share their names with the inherent ones above. Every body
+// calls `SqliteGraph::name(self, ..)`, which resolves to the inherent method (the
+// synchronous one): inherent items win path resolution. Deleting an inherent method
+// would make that path resolve to the trait method and fail to compile, because the
+// trait method returns a future where the body expects a `Result`.
+
+impl GraphBackend for SqliteGraph {
+    fn addon(&self) -> GraphAddon {
+        GraphAddon::Sqlite
+    }
+}
+
+impl GraphRead for SqliteGraph {
+    async fn facts_for_tokens(
+        &self,
+        scope: &GraphScope,
+        tokens: &[String],
+        limit: usize,
+    ) -> GraphResult<Vec<String>> {
+        SqliteGraph::facts_for_tokens(self, scope, tokens, limit)
+    }
+
+    async fn keyword_files(
+        &self,
+        scope: &GraphScope,
+        tokens: &[String],
+        limit: usize,
+    ) -> GraphResult<Vec<RecallHit>> {
+        SqliteGraph::keyword_files(self, scope, tokens, limit)
+    }
+
+    async fn semantic_files(
+        &self,
+        scope: &GraphScope,
+        vector: &[f32],
+        limit: usize,
+    ) -> GraphResult<Vec<RecallHit>> {
+        SqliteGraph::semantic_files(self, scope, vector, limit)
+    }
+
+    async fn stats(&self, scope: &GraphScope) -> GraphResult<GraphStats> {
+        SqliteGraph::stats(self, scope)
+    }
+
+    async fn neighbors(
+        &self,
+        scope: &GraphScope,
+        entity: &str,
+        limit: usize,
+    ) -> GraphResult<Vec<Neighbor>> {
+        SqliteGraph::neighbors(self, scope, entity, limit)
+    }
+}
+
+impl GraphWrite for SqliteGraph {
+    async fn memory_is_current(
+        &self,
+        scope: &GraphScope,
+        file: &str,
+        sha: &str,
+        space: &str,
+    ) -> GraphResult<bool> {
+        SqliteGraph::memory_is_current(self, scope, file, sha, space)
+    }
+
+    async fn set_memory_mtimes(
+        &self,
+        scope: &GraphScope,
+        memories: &[(String, i64)],
+    ) -> GraphResult<()> {
+        SqliteGraph::set_memory_mtimes(self, scope, memories)
+    }
+
+    async fn upsert_memory(
+        &self,
+        scope: &GraphScope,
+        file: &str,
+        name: &str,
+        description: &str,
+        body: &str,
+        source_mtime: i64,
+    ) -> GraphResult<()> {
+        SqliteGraph::upsert_memory(self, scope, file, name, description, body, source_mtime)
+    }
+
+    async fn replace_facts(
+        &self,
+        scope: &GraphScope,
+        file: &str,
+        facts: &[String],
+    ) -> GraphResult<()> {
+        SqliteGraph::replace_facts(self, scope, file, facts)
+    }
+
+    async fn set_fact_embeddings(
+        &self,
+        scope: &GraphScope,
+        file: &str,
+        points: &[(&str, Vec<f32>)],
+    ) -> GraphResult<()> {
+        SqliteGraph::set_fact_embeddings(self, scope, file, points)
+    }
+
+    async fn replace_triples(
+        &self,
+        scope: &GraphScope,
+        file: &str,
+        triples: &[NativeTriple],
+    ) -> GraphResult<()> {
+        SqliteGraph::replace_triples(self, scope, file, triples)
+    }
+
+    async fn mark_memory_current(
+        &self,
+        scope: &GraphScope,
+        file: &str,
+        sha: &str,
+        space: &str,
+    ) -> GraphResult<()> {
+        SqliteGraph::mark_memory_current(self, scope, file, sha, space)
+    }
+
+    async fn prune_missing(&self, scope: &GraphScope, files: &[String]) -> GraphResult<()> {
+        SqliteGraph::prune_missing(self, scope, files)
+    }
+}
+
+impl WriterStatus for SqliteGraph {
+    async fn synced_files(&self, scope: &GraphScope) -> GraphResult<Vec<SyncedFile>> {
+        SqliteGraph::synced_files(self, scope)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1366,5 +1580,180 @@ mod tests {
         assert!(!has_word("gateways", "gateway"));
         assert!(has_word("a nó b", "nó"));
         assert!(!has_word("anó", "nó"));
+    }
+
+    // ---- the contract ----------------------------------------------------------
+
+    fn sorted_files(mut files: Vec<SyncedFile>) -> Vec<(String, bool)> {
+        files.sort_by(|a, b| a.file.cmp(&b.file));
+        files
+            .into_iter()
+            .map(|synced| (synced.file, synced.synced_at.is_some()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sqlite_serves_exactly_what_it_declares() -> TestResult {
+        let graph = SqliteGraph::open_in_memory()?;
+        let scope = scope();
+        assert_eq!(graph.addon(), GraphAddon::Sqlite);
+        for capability in GraphAddon::Sqlite.descriptor().capabilities {
+            assert!(graph.supports(*capability), "{}", capability.name());
+        }
+        // Every declared read answers Ok on an empty graph, never Unsupported.
+        assert!(
+            GraphRead::facts_for_tokens(&graph, &scope, &strings(&["gateway"]), 5)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            GraphRead::keyword_files(&graph, &scope, &strings(&["gateway"]), 5)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            GraphRead::semantic_files(&graph, &scope, &[1.0, 0.0], 5)
+                .await?
+                .is_empty()
+        );
+        assert_eq!(
+            GraphRead::stats(&graph, &scope).await?,
+            GraphStats::default()
+        );
+        assert!(
+            GraphRead::neighbors(&graph, &scope, "gateway", 5)
+                .await?
+                .is_empty()
+        );
+        // The whole write protocol and the status read.
+        assert!(!GraphWrite::memory_is_current(&graph, &scope, "a.md", "sha", "space").await?);
+        GraphWrite::set_memory_mtimes(&graph, &scope, &[]).await?;
+        GraphWrite::upsert_memory(&graph, &scope, "a.md", "a", "", "corpo", 1).await?;
+        GraphWrite::replace_facts(&graph, &scope, "a.md", &strings(&["um fato"])).await?;
+        GraphWrite::set_fact_embeddings(&graph, &scope, "a.md", &[("um fato", vec![1.0, 0.0])])
+            .await?;
+        GraphWrite::replace_triples(&graph, &scope, "a.md", &[triple("a", "uses", "b")]).await?;
+        GraphWrite::mark_memory_current(&graph, &scope, "a.md", "sha", "space").await?;
+        assert!(GraphWrite::memory_is_current(&graph, &scope, "a.md", "sha", "space").await?);
+        assert_eq!(WriterStatus::synced_files(&graph, &scope).await?.len(), 1);
+        GraphWrite::prune_missing(&graph, &scope, &[]).await?;
+        assert_eq!(
+            GraphRead::stats(&graph, &scope).await?,
+            GraphStats::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stats_count_one_scope_and_match_the_api_shape() -> TestResult {
+        let graph = graph_with(&[("a.md", 1), ("b.md", 1)])?;
+        graph.replace_facts(&scope(), "a.md", &strings(&["fato um", "fato dois"]))?;
+        graph.replace_triples(
+            &scope(),
+            "a.md",
+            &[
+                triple("Gateway", "uses", "Tailscale"),
+                triple("gateway", "hosts", "LND"),
+                // closed: not a live fact, but its terms are still entities.
+                NativeTriple {
+                    temporal: "formerly".into(),
+                    ..triple("antigo", "uses", "coisa")
+                },
+            ],
+        )?;
+        // Another scope's data must not leak in.
+        let other = GraphScope::unchecked("t", "outro");
+        graph.upsert_memory(&other, "z.md", "z", "", "corpo", 1)?;
+        graph.replace_triples(&other, "z.md", &[triple("x", "uses", "y")])?;
+
+        let stats = graph.stats(&scope())?;
+        // episodes: two memories. entities: gateway, tailscale, lnd, antigo, coisa
+        // (case-folded, closed triples still name entities). facts: 2 facts + 2 live
+        // triples.
+        assert_eq!(stats, GraphStats::new(2, 5, 4));
+        assert_eq!(
+            serde_json::to_value(stats)?,
+            serde_json::json!({"episodes": 2, "entities": 5, "facts": 4})
+        );
+        assert_eq!(graph.stats(&other)?, GraphStats::new(1, 2, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn neighbors_are_live_triples_of_the_named_entity() -> TestResult {
+        let graph = graph_with(&[("a.md", 1)])?;
+        graph.replace_triples(
+            &scope(),
+            "a.md",
+            &[
+                triple("Gateway", "hosts", "lnd"),
+                triple("unbound", "runs_on", "gateway"),
+                triple("lnd", "uses", "tailscale"),
+                NativeTriple {
+                    temporal: "formerly".into(),
+                    ..triple("gateway", "uses", "antigo")
+                },
+                NativeTriple {
+                    confidence: 0.1,
+                    ..triple("gateway", "uses", "duvidoso")
+                },
+            ],
+        )?;
+        let other = GraphScope::unchecked("t", "outro");
+        graph.upsert_memory(&other, "z.md", "z", "", "corpo", 1)?;
+        graph.replace_triples(&other, "z.md", &[triple("gateway", "uses", "alheio")])?;
+
+        // Case-insensitive, exact, either side; closed, quarantined and foreign
+        // triples are excluded.
+        let neighbors = graph.neighbors(&scope(), "GATEWAY", 50)?;
+        assert_eq!(
+            neighbors,
+            vec![
+                Neighbor::new("hosts", "lnd", "Gateway hosts lnd"),
+                Neighbor::new("runs_on", "unbound", "unbound runs_on gateway"),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&neighbors[0])?,
+            serde_json::json!({"rel": "hosts", "other": "lnd", "fact": "Gateway hosts lnd"})
+        );
+        assert_eq!(graph.neighbors(&scope(), "gateway", 1)?.len(), 1);
+        assert!(graph.neighbors(&scope(), "gatewa", 50)?.is_empty());
+        assert_eq!(graph.neighbors(&other, "gateway", 50)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn synced_files_are_the_committed_ones() -> TestResult {
+        let graph = graph_with(&[("a.md", 1), ("b.md", 1), ("c.md", 1)])?;
+        assert!(graph.synced_files(&scope())?.is_empty());
+        graph.mark_memory_current(&scope(), "a.md", "sha", "space")?;
+        // b.md holds facts but no commit marker: not synced.
+        graph.replace_facts(&scope(), "b.md", &strings(&["um fato"]))?;
+        assert_eq!(
+            sorted_files(graph.synced_files(&scope())?),
+            vec![("a.md".to_string(), true)]
+        );
+        let other = GraphScope::unchecked("t", "outro");
+        assert!(graph.synced_files(&other)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_counts_store_files_without_a_marker() -> TestResult {
+        let graph = graph_with(&[("a.md", 1), ("b.md", 1)])?;
+        graph.mark_memory_current(&scope(), "a.md", "sha", "space")?;
+        let present = strings(&["a.md", "b.md", "c.md", "c.md"]);
+        // b.md has a row but no marker; c.md has no row at all; duplicates count once.
+        assert_eq!(
+            WriterStatus::pending_count(&graph, &scope(), &present).await?,
+            2
+        );
+        assert_eq!(WriterStatus::pending_count(&graph, &scope(), &[]).await?, 0);
+        assert_eq!(
+            WriterStatus::pending_count(&graph, &scope(), &strings(&["a.md"])).await?,
+            0
+        );
+        Ok(())
     }
 }

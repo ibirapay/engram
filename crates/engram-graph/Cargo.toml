@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
+engram-addons = { path = "../engram-addons" }
 engram-config = { path = "../engram-config" }
 engram-tenant = { path = "../engram-tenant" }
 engram-paths = { path = "../engram-paths" }

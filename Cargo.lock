@@ -607,6 +607,7 @@ name = "engram-graph"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "engram-addons",
  "engram-config",
  "engram-paths",
  "engram-tenant",
