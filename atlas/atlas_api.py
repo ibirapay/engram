@@ -73,6 +73,22 @@ try:
 except Exception:
     _tenant = None
 
+# Add-on selection (engram_addons.graph_raw), loaded from ENGRAM_BIN the same NON-FATAL way:
+# an installed bin/ that predates the module must leave the editor reading graph.backend
+# as before, never fail startup.
+_addons = None
+try:
+    _addons_spec = importlib.util.spec_from_file_location(
+        "engram_addons_atlas", ENGRAM_BIN / "engram_addons.py")
+    if _addons_spec and _addons_spec.loader:
+        _addons_mod = importlib.util.module_from_spec(_addons_spec)
+        sys.modules[_addons_spec.name] = _addons_mod
+        _addons_spec.loader.exec_module(_addons_mod)
+        if hasattr(_addons_mod, "graph_raw"):
+            _addons = _addons_mod
+except Exception:
+    _addons = None
+
 _snapshot_cache: dict[str, tuple[float, dict]] = {}
 _model_cache: tuple[float, dict] | None = None
 
@@ -379,12 +395,16 @@ def _editable_config(cfg: dict) -> dict:
     llama = cfg.get("llama_cpp", {}) or {}
     embed = cfg.get("embed", {}) or {}
     graph = cfg.get("graph", {}) or {}
+    # The file's selection (no environment override: the editor edits the file), read
+    # the way the daemon and the Rust binaries read it. Without the helper, today's line.
+    graph_backend = (_addons.graph_raw(cfg) if _addons
+                     else graph.get("backend", "sqlite"))
     return {
         "backend": cfg.get("backend", ""),
         "llama_cpp": {key: llama.get(key, "") for key in ("url", "model", "timeout_seconds")},
         "embed": {key: embed.get(key, "") for key in ("provider", "url", "model", "dim")},
         # sqlite, matching Config::default_graph_backend and the daemon.
-        "graph": {"backend": graph.get("backend", "sqlite")},
+        "graph": {"backend": graph_backend},
     }
 
 
@@ -461,7 +481,18 @@ def _write_config(editable: dict) -> str:
             old.pop("api_key", None)
     raw.setdefault("llama_cpp", {}).update(editable["llama_cpp"])
     raw.setdefault("embed", {}).update(editable["embed"])
-    raw.setdefault("graph", {}).update(editable["graph"])
+    # The graph selection is written where the config keeps it (same rule as the Rust
+    # writer): `addons.graph` when that key is what the readers use, `graph.backend`
+    # otherwise. `graph.backend` under a live `addons.graph` would change nothing
+    # (addons.graph wins), and a new `addons.graph` in a file that never had one would
+    # hide the edit from v1.9.x and `pre-2.0-local`, which ignore `addons:`.
+    addons = raw.get("addons")
+    uses_addons_key = (isinstance(addons, dict) and isinstance(addons.get("graph"), str)
+                       and bool(addons["graph"].strip()))
+    if uses_addons_key:
+        addons["graph"] = editable["graph"]["backend"]
+    else:
+        raw.setdefault("graph", {}).update(editable["graph"])
     # Same directory and the same naming scheme as the Rust writer
     # (`engram.yaml.<secs>.<nanos>.<pid>.bak`). Two conventions in one directory
     # made the backup history unreadable, and second-granularity names collided

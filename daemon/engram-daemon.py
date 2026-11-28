@@ -43,6 +43,7 @@ sys.path.insert(0, str(ENGRAM_BIN))
 # engram_tenant sits beside the daemon once installed; from a source checkout it is in ../bin.
 sys.path.append(str(HERE.parent / "bin"))
 import engram_tenant  # noqa: E402  (pinned_slug: the engram.env parser harvest shares)
+import engram_addons  # noqa: E402  (graph selection: env > addons.graph > graph.backend > sqlite)
 try:
     import memory_ai
 except Exception:
@@ -148,11 +149,13 @@ def graph_backend() -> str:
     ENGRAM_GRAPH_BACKEND was honoured only on the read side, so exporting it moved
     recall to one index while this daemon kept writing to the other. And a config
     with no `graph:` block defaults to sqlite here, matching engram-config.
+
+    Precedence is ENGRAM_GRAPH_BACKEND, then `addons.graph`, then `graph.backend`
+    (engram_addons.graph_raw, pinned to the Rust resolver by a shared fixture). The
+    RAW value comes back, aliases unresolved: no alias maps to sqlite, so comparing
+    it with "sqlite" is exact.
     """
-    env = (os.environ.get("ENGRAM_GRAPH_BACKEND") or "").strip()
-    if env:
-        return env
-    return ((cfg().get("graph", {}) or {}).get("backend") or "sqlite").strip()
+    return engram_addons.graph_raw(cfg(), os.environ)
 
 
 def rust_embedding_supported() -> bool:
@@ -320,8 +323,10 @@ def _graph_sync_limit() -> int:
 def task_graph():
     backend = graph_backend()
     if backend != "sqlite":
-        log("graph: graph.backend: %s was removed in 1.5.0. Copy the graph once with "
-            "engram-graph-to-sqlite, then set graph.backend: sqlite" % backend)
+        # Source-aware, the same wording as the Rust graph leg (engram_addons.graph_refusal):
+        # `native` keeps the copy-tool advice; a Graphiti graph is left untouched and is
+        # never pointed at engram-graph-to-sqlite, which would copy nothing from it.
+        log("graph: %s" % engram_addons.graph_refusal(cfg(), os.environ))
         return False
     # --limit: daemon.graph_sync_limit, 0 (the default since 1.9.0) = every pending memory. The
     # native sync commits per memory, so a run cut short costs only the memory in flight. A

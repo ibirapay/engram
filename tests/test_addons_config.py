@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""The add-on selection as the Python side reads it (bin/engram_addons.py).
+
+The daemon and Atlas resolve the graph add-on without the Rust binary. The precedence
+rule and the alias table are duplicated from crates/engram-config on purpose, and
+tests/fixtures/addon_aliases.json is the shared table: the Rust tests read the same
+rows (engram-addons names/aliases, engram-config Config::graph_selection_from).
+
+Covers:
+  * fixture parity of graph_raw / graph_addon / graph_source;
+  * the operator hint for a selection this install cannot run (graph_refusal), which
+    is source-aware and never recommends engram-graph-to-sqlite for a Graphiti graph;
+  * the daemon: graph_backend() honours addons.graph, task_graph() refuses a non-sqlite
+    selection, runs nothing and logs the right advice;
+  * Atlas: the editor reads the selection like the daemon does and writes it where the
+    config keeps it (addons.graph only when the file already has that key).
+"""
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURE = json.loads((ROOT / "tests" / "fixtures" / "addon_aliases.json").read_text())
+FAILURES = []
+
+STUB_API = '''
+import memory_ai
+
+
+class _App:
+    def __getattr__(self, name):
+        return lambda *a, **k: (lambda fn: fn)
+
+
+app = _App()
+'''
+
+
+def check(label, got, want):
+    if got != want:
+        FAILURES.append(f"{label}: got {got!r}, want {want!r}")
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def install(home, with_addons=True):
+    """bin/*.py copied into ~/.claude, as install.sh places them."""
+    claude = Path(home) / ".claude"
+    claude.mkdir(parents=True, exist_ok=True)
+    for f in (ROOT / "bin").glob("*.py"):
+        if f.name == "engram_addons.py" and not with_addons:
+            continue
+        (claude / f.name).write_bytes(f.read_bytes())
+    if not with_addons and (claude / "engram_addons.py").exists():
+        (claude / "engram_addons.py").unlink()
+    os.environ["HOME"] = str(home)
+    os.environ["ENGRAM_BIN"] = str(claude)
+    os.environ["ENGRAM_CONFIG"] = str(claude / "engram.yaml")
+    os.environ["ENGRAM_LOG_DIR"] = str(claude / "logs")  # never the real ~/.claude/logs
+    os.environ.pop("ENGRAM_GRAPH_BACKEND", None)
+    os.environ.pop("CLAUDE_MEMORY_SLUG", None)
+    if str(claude) not in sys.path:
+        sys.path.insert(0, str(claude))
+    return claude
+
+
+def write_config(claude, text):
+    (claude / "engram.yaml").write_text(text)
+
+
+addons = load("engram_addons_under_test", ROOT / "bin" / "engram_addons.py")
+
+
+# ---- fixture parity --------------------------------------------------------
+def test_tables_match_the_fixture():
+    check("graph_addons", list(addons.GRAPH_ADDONS), FIXTURE["graph_addons"])
+    check("graph_aliases", addons.GRAPH_ALIASES, FIXTURE["graph_aliases"])
+    for alias, target in FIXTURE["graph_aliases"].items():
+        check(f"alias {alias} resolves", addons.canonical_graph_addon(alias), target)
+        if alias in FIXTURE["graph_addons"]:
+            FAILURES.append(f"alias {alias} shadows a canonical name")
+    for name in FIXTURE["graph_addons"]:
+        check(f"canonical {name}", addons.canonical_graph_addon(name), name)
+    for spelling in FIXTURE["rejected_spellings"]:
+        check(f"rejected {spelling!r}", addons.canonical_graph_addon(spelling), None)
+        # ... also when it is what the config selects.
+        cfg = {"addons": {"graph": spelling}}
+        stripped = spelling.strip()
+        if stripped:
+            check(f"rejected {spelling!r} selects nothing", addons.graph_addon(cfg), None)
+
+
+def test_selection_cases_match_the_fixture():
+    cases = FIXTURE["selection_cases"]
+    assert len(cases) >= 25, len(cases)
+    for case in cases:
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        env = {} if case["env"] is None else {"ENGRAM_GRAPH_BACKEND": case["env"]}
+        name = case["name"]
+        check(f"{name}: raw", addons.graph_raw(cfg, env), case["expected_raw"])
+        check(f"{name}: addon", addons.graph_addon(cfg, env), case["expected_addon"])
+        check(f"{name}: source", addons.graph_source(cfg, env), case["expected_source"])
+        # env=None means "no override": the environment is never read implicitly.
+        check(f"{name}: no env mapping reads no override", addons.graph_source(cfg) == "env", False)
+
+
+def test_degenerate_configs_resolve_to_the_default():
+    for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"graph": 7}},
+                {"graph": None}, {"graph": "x"}, {"graph": {}}, {"graph": {"backend": None}}):
+        check(f"degenerate {cfg!r}", addons.graph_raw(cfg), "sqlite")
+        check(f"degenerate {cfg!r} source", addons.graph_source(cfg), "default")
+
+
+# ---- the operator hint -------------------------------------------------------
+def test_refusal_wording_is_source_aware():
+    def hint(yaml_text, env=None):
+        return addons.graph_refusal(yaml.safe_load(yaml_text) or {},
+                                    {} if env is None else {"ENGRAM_GRAPH_BACKEND": env})
+
+    check("sqlite is not refused", hint("graph: {backend: sqlite}\n"), None)
+    check("no config is not refused", hint("backend: ollama\n"), None)
+    check("addons sqlite is not refused", hint("addons: {graph: sqlite}\n"), None)
+
+    # The legacy `native` spelling under graph.backend keeps the 1.5.0 text, byte for byte.
+    check("graph.backend native", hint("graph: {backend: native}\n"),
+          "graph.backend: native was removed in 1.5.0. Copy the graph once with "
+          "`engram-graph-to-sqlite`, then set graph.backend: sqlite")
+
+    # Graphiti, from any source: the Graphiti graph is untouched and the copy tool,
+    # which copies only native Engram* graphs, is never recommended.
+    graphiti_untouched = (
+        "%s is not built into this engram, so the graph leg is off. The existing "
+        "Graphiti graph is not read, written or changed. To use the built-in SQLite "
+        "graph instead (it starts empty), %s; to keep Graphiti, run an engram "
+        "build that includes the graphiti add-on")
+    plain, compat = "graph add-on 'graphiti'", "graph add-on 'graphiti_compat' (graphiti)"
+    config_key, env_var = "set addons.graph: sqlite", "unset ENGRAM_GRAPH_BACKEND or set it to sqlite"
+    for label, text, env, named, switch in [
+        ("graph.backend graphiti_compat", "graph: {backend: graphiti_compat}\n", None,
+         compat, config_key),
+        ("addons.graph graphiti", "addons: {graph: graphiti}\n", None, plain, config_key),
+        ("addons.graph graphiti_compat", "addons: {graph: graphiti_compat}\n", None,
+         compat, config_key),
+        ("env graphiti", "graph: {backend: sqlite}\n", "graphiti", plain, env_var),
+        ("env graphiti_compat over addons.graph", "addons: {graph: sqlite}\n",
+         "graphiti_compat", compat, env_var),
+    ]:
+        got = hint(text, env)
+        check(label, got, graphiti_untouched % (named, switch))
+        check(f"{label}: never the copy tool", "engram-graph-to-sqlite" in (got or ""), False)
+
+    # Neo4j: the copy tool is right, and the switch names the key that works.
+    check("addons.graph native", hint("addons: {graph: native}\n"),
+          "graph add-on 'native' (neo4j) is not built into this engram; copy it once with "
+          "`engram-graph-to-sqlite`, then set addons.graph: sqlite")
+    check("addons.graph neo4j", hint("addons: {graph: neo4j}\n"),
+          "graph add-on 'neo4j' is not built into this engram; copy it once with "
+          "`engram-graph-to-sqlite`, then set addons.graph: sqlite")
+    # Under the env var every arm says to unset it, never a key the variable overrides.
+    for env in ("native", "neo4j", "graphiti", "graphiti_compat"):
+        got = hint("addons: {graph: sqlite}\ngraph: {backend: sqlite}\n", env)
+        assert "unset ENGRAM_GRAPH_BACKEND or set it to sqlite" in got, (env, got)
+        assert "graph.backend" not in got and "addons.graph" not in got, (env, got)
+    check("env native", hint("backend: ollama\n", "native"),
+          "graph add-on 'native' (neo4j) is not built into this engram; copy it once with "
+          "`engram-graph-to-sqlite`, then unset ENGRAM_GRAPH_BACKEND or set it to sqlite")
+
+    # An unknown name names the known add-ons.
+    check("unknown", hint("addons: {graph: kuzu}\n"),
+          "unknown graph add-on 'kuzu' (known: sqlite, neo4j, graphiti)")
+    check("unknown case", hint("addons: {graph: Graphiti}\n"),
+          "unknown graph add-on 'Graphiti' (known: sqlite, neo4j, graphiti)")
+
+
+# ---- the daemon --------------------------------------------------------------
+def load_daemon(claude):
+    return load("engram_daemon_under_test", ROOT / "daemon" / "engram-daemon.py")
+
+
+def test_daemon_honours_addons_graph(claude):
+    mod = load_daemon(claude)
+
+    write_config(claude, "backend: ollama\n")
+    check("daemon default", mod.graph_backend(), "sqlite")
+    write_config(claude, "backend: ollama\ngraph: {backend: native}\n")
+    check("daemon graph.backend", mod.graph_backend(), "native")
+    write_config(claude, "backend: ollama\naddons: {graph: graphiti}\n")
+    check("daemon addons.graph", mod.graph_backend(), "graphiti")
+    write_config(claude, "backend: ollama\naddons: {graph: sqlite}\ngraph: {backend: native}\n")
+    check("addons.graph wins over graph.backend", mod.graph_backend(), "sqlite")
+    try:
+        os.environ["ENGRAM_GRAPH_BACKEND"] = "neo4j"
+        check("env wins over addons.graph", mod.graph_backend(), "neo4j")
+        os.environ["ENGRAM_GRAPH_BACKEND"] = "  "
+        check("a blank env is not a choice", mod.graph_backend(), "sqlite")
+    finally:
+        os.environ.pop("ENGRAM_GRAPH_BACKEND", None)
+
+    # health still reports the raw selection.
+    write_config(claude, "backend: ollama\naddons: {graph: graphiti_compat}\n")
+    check("raw value kept", mod.graph_backend(), "graphiti_compat")
+
+
+def test_daemon_task_graph_refuses_a_non_sqlite_selection(claude):
+    mod = load_daemon(claude)
+    ran, logged = [], []
+    mod._run = lambda cmd, **kw: ran.append(cmd) or 0
+    mod.log = logged.append
+
+    def task(text, env=None):
+        write_config(claude, text)
+        del logged[:]
+        try:
+            if env is not None:
+                os.environ["ENGRAM_GRAPH_BACKEND"] = env
+            result = mod.task_graph()
+        finally:
+            os.environ.pop("ENGRAM_GRAPH_BACKEND", None)
+        return result, "\n".join(logged)
+
+    result, text = task("backend: ollama\naddons:\n  graph: graphiti\n")
+    check("addons graphiti returns False", result, False)
+    assert "not built into this engram" in text and "addons.graph: sqlite" in text, text
+    assert "engram-graph-to-sqlite" not in text, text
+    assert "not read, written or changed" in text, text
+
+    # graph.backend graphiti_compat: the same not-built / graph-untouched wording.
+    result, text = task("backend: ollama\ngraph:\n  backend: graphiti_compat\n")
+    check("graph.backend graphiti_compat returns False", result, False)
+    assert "not built into this engram" in text and "engram-graph-to-sqlite" not in text, text
+
+    # graph.backend native: the copy-tool advice survives.
+    result, text = task("backend: ollama\ngraph:\n  backend: native\n")
+    check("graph.backend native returns False", result, False)
+    assert "engram-graph-to-sqlite" in text and "removed in 1.5.0" in text, text
+
+    result, text = task("backend: ollama\naddons: {graph: neo4j}\n")
+    check("addons neo4j returns False", result, False)
+    assert "engram-graph-to-sqlite" in text and "addons.graph: sqlite" in text, text
+
+    # Under the env override the hint names the variable, not a key it would override.
+    result, text = task("backend: ollama\naddons: {graph: sqlite}\n", env="graphiti")
+    check("env graphiti returns False", result, False)
+    assert "unset ENGRAM_GRAPH_BACKEND" in text, text
+    assert "engram-graph-to-sqlite" not in text and "addons.graph" not in text, text
+
+    result, text = task("backend: ollama\naddons: {graph: kuzu}\n")
+    check("unknown returns False", result, False)
+    assert "unknown graph add-on 'kuzu'" in text, text
+
+    check("nothing was run", ran, [])
+
+
+# ---- Atlas -------------------------------------------------------------------
+def load_atlas(claude, name):
+    (claude / "engram_api.py").write_text(STUB_API)   # the real one needs fastapi
+    fake = types.ModuleType("fastapi")
+    fake.Body = fake.Query = lambda *a, **k: None
+    fake.HTTPException = Exception
+    static = types.ModuleType("fastapi.staticfiles")
+    static.StaticFiles = lambda **k: None
+    saved = {k: sys.modules.get(k) for k in ("fastapi", "fastapi.staticfiles")}
+    sys.modules["fastapi"], sys.modules["fastapi.staticfiles"] = fake, static
+    try:
+        return load(name, ROOT / "atlas" / "atlas_api.py")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def saved_config(claude):
+    return yaml.safe_load((claude / "engram.yaml").read_text())
+
+
+def test_atlas_reads_and_writes_the_selection_where_the_config_keeps_it(claude):
+    atlas = load_atlas(claude, "atlas_api_addons_test")
+    assert atlas._addons is not None, "the installed engram_addons.py was not picked up"
+    base_cfg = "backend: llama_cpp\nllama_cpp: {url: 'http://ai/v1', model: q}\n"
+
+    def editable_graph(text):
+        return atlas._editable_config(yaml.safe_load(text))["graph"]["backend"]
+
+    check("editor: default", editable_graph("backend: ollama\n"), "sqlite")
+    check("editor: graph.backend", editable_graph("graph: {backend: native}\n"), "native")
+    check("editor: addons.graph", editable_graph("addons: {graph: graphiti}\n"), "graphiti")
+    check("editor: addons.graph beats graph.backend",
+          editable_graph("addons: {graph: sqlite}\ngraph: {backend: native}\n"), "sqlite")
+    # The editor edits the file: the environment override is not shown as the file's value.
+    os.environ["ENGRAM_GRAPH_BACKEND"] = "graphiti"
+    try:
+        check("editor: ignores the env override", editable_graph("backend: ollama\n"), "sqlite")
+    finally:
+        os.environ.pop("ENGRAM_GRAPH_BACKEND", None)
+
+    def edit(backend):
+        return {"backend": "llama_cpp",
+                "llama_cpp": {"url": "http://ai/v1", "model": "q", "timeout_seconds": 600},
+                "embed": {"provider": "", "url": "", "model": "", "dim": 8},
+                "graph": {"backend": backend}}
+
+    # The file keeps the selection in addons.graph: write it there, leave graph.backend.
+    write_config(claude, base_cfg + "addons: {graph: graphiti, wiki: auto}\n"
+                                    "graph: {backend: graphiti_compat}\n")
+    atlas._write_config(edit("sqlite"))
+    saved = saved_config(claude)
+    check("addons.graph rewritten", saved["addons"]["graph"], "sqlite")
+    check("addons siblings kept", saved["addons"]["wiki"], "auto")
+    check("graph.backend left alone", saved["graph"]["backend"], "graphiti_compat")
+
+    # Only graph.backend: written there, and no addons block appears.
+    write_config(claude, base_cfg + "graph: {backend: native}\n")
+    atlas._write_config(edit("sqlite"))
+    saved = saved_config(claude)
+    check("graph.backend rewritten", saved["graph"]["backend"], "sqlite")
+    check("no addons block appears", "addons" in saved, False)
+
+    # No graph keys at all: today's behaviour, graph.backend.
+    write_config(claude, base_cfg)
+    atlas._write_config(edit("sqlite"))
+    saved = saved_config(claude)
+    check("graph.backend created", saved["graph"]["backend"], "sqlite")
+    check("no addons block for a fresh file", "addons" in saved, False)
+
+    # An empty or non-string addons.graph is not what the readers use.
+    for body in ("addons: {graph: ''}\n", "addons: {graph: null}\n", "addons: {}\n"):
+        write_config(claude, base_cfg + body)
+        atlas._write_config(edit("sqlite"))
+        saved = saved_config(claude)
+        check(f"{body.strip()}: graph.backend written", saved["graph"]["backend"], "sqlite")
+        check(f"{body.strip()}: addons.graph untouched",
+              (saved.get("addons") or {}).get("graph") in (None, ""), True)
+
+
+def test_atlas_falls_back_when_the_installed_bin_predates_the_module(home):
+    claude = install(home, with_addons=False)
+    sys.modules.pop("engram_addons", None)
+    sys.modules.pop("engram_addons_atlas", None)
+    atlas = load_atlas(claude, "atlas_api_no_addons_test")
+    check("module absent", atlas._addons, None)
+    check("fallback reads graph.backend",
+          atlas._editable_config({"graph": {"backend": "native"}})["graph"]["backend"], "native")
+    check("fallback default",
+          atlas._editable_config({})["graph"]["backend"], "sqlite")
+    write_config(claude, "backend: llama_cpp\naddons: {graph: graphiti}\n")
+    atlas._write_config({"backend": "llama_cpp", "llama_cpp": {}, "embed": {},
+                         "graph": {"backend": "sqlite"}})
+    # Where the edit lands depends on the file, not on the helper: a file that already
+    # selects through addons.graph is written there, or the save would change nothing.
+    saved = saved_config(claude)
+    check("fallback writes where the file keeps it", saved["addons"]["graph"], "sqlite")
+    check("fallback adds no graph block", "graph" in saved, False)
+
+
+def main():
+    test_tables_match_the_fixture()
+    test_selection_cases_match_the_fixture()
+    test_degenerate_configs_resolve_to_the_default()
+    test_refusal_wording_is_source_aware()
+    with tempfile.TemporaryDirectory() as home:
+        claude = install(home)
+        write_config(claude, "backend: ollama\n")
+        test_daemon_honours_addons_graph(claude)
+        test_daemon_task_graph_refuses_a_non_sqlite_selection(claude)
+        test_atlas_reads_and_writes_the_selection_where_the_config_keeps_it(claude)
+        # Last: it removes engram_addons.py from the installed copy.
+        test_atlas_falls_back_when_the_installed_bin_predates_the_module(home)
+    if FAILURES:
+        print("FAIL")
+        for line in FAILURES:
+            print("  " + line)
+        sys.exit(1)
+    print("ok — engram_addons parity with the shared fixture; the daemon and Atlas honour addons.graph")
+
+
+if __name__ == "__main__":
+    main()
