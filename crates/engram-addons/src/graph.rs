@@ -4,8 +4,8 @@ use crate::{AddonDescriptor, AddonKind, Capability};
 use serde::Serialize;
 
 /// The version of the graph kind's out-of-process JSON contract. Every graph row
-/// takes its `contract_version` from this constant. Nothing checks it yet: nothing
-/// out of process exists until the graphiti add-on lands.
+/// takes its `contract_version` from this constant. A reply from an out-of-process
+/// add-on is checked against it by `engram_graph::check_contract`.
 pub const GRAPH_CONTRACT_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]

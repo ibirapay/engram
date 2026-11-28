@@ -202,6 +202,11 @@ pub trait WriterStatus: GraphBackend {
 pub struct SyncedFile {
     pub file: String,
     pub synced_at: Option<i64>,
+    /// SHA-256 of the file content the writer last inserted, when the writer keeps
+    /// one (the Graphiti writer's `sync_state.json`). Absent from the JSON when the
+    /// backend has none, so the SQLite shape is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
 }
 
 impl SyncedFile {
@@ -209,8 +214,40 @@ impl SyncedFile {
         Self {
             file: file.into(),
             synced_at,
+            content_sha256: None,
         }
     }
+
+    pub fn with_content_sha256(mut self, content_sha256: Option<String>) -> Self {
+        self.content_sha256 = content_sha256;
+        self
+    }
+}
+
+/// Refuse the reply of an out-of-process add-on that does not carry this engram's
+/// contract version for that add-on's kind.
+///
+/// The reply must be a JSON object with an integer `contract` equal to
+/// `addon.descriptor().contract_version`. A bare array (the pre-contract shape) or
+/// an object without the field is a script older than this binary, and a different
+/// number is a script from another contract; both are
+/// [`GraphError::ContractMismatch`] rather than a best-effort parse.
+pub fn check_contract(addon: GraphAddon, reply: &serde_json::Value) -> GraphResult<()> {
+    let expected = addon.descriptor().contract_version;
+    let found = match reply {
+        serde_json::Value::Object(object) => match object.get("contract") {
+            Some(value) if value.as_u64() == Some(u64::from(expected)) => return Ok(()),
+            Some(value) => value.to_string(),
+            None => "none".to_string(),
+        },
+        serde_json::Value::Array(_) => "none (a bare array)".to_string(),
+        other => format!("none ({other})"),
+    };
+    Err(GraphError::ContractMismatch {
+        addon: addon.name(),
+        expected,
+        found,
+    })
 }
 
 /// Counts of one store. Serialises to the JSON `/api/graph/stats` returns today.
@@ -312,6 +349,72 @@ mod tests {
             }
             .to_string(),
             "graph add-on 'neo4j' does not support stats"
+        );
+    }
+
+    #[test]
+    fn a_reply_with_the_contract_version_passes() {
+        let reply = serde_json::json!({"records": [], "contract": 1});
+        assert!(check_contract(GraphAddon::Graphiti, &reply).is_ok());
+        // The version is the kind's, read from the registry row.
+        let expected = GraphAddon::Graphiti.descriptor().contract_version;
+        let reply = serde_json::json!({"contract": expected});
+        assert!(check_contract(GraphAddon::Graphiti, &reply).is_ok());
+    }
+
+    #[test]
+    fn a_reply_without_the_contract_version_is_refused() {
+        let expected = GraphAddon::Graphiti.descriptor().contract_version;
+        let refused = |reply: serde_json::Value| match check_contract(GraphAddon::Graphiti, &reply)
+        {
+            Err(GraphError::ContractMismatch {
+                addon,
+                expected: wanted,
+                found,
+            }) => {
+                assert_eq!(addon, "graphiti");
+                assert_eq!(wanted, expected);
+                found
+            }
+            other => panic!("expected ContractMismatch for {reply}, got {other:?}"),
+        };
+        assert_eq!(refused(serde_json::json!({"records": []})), "none");
+        assert_eq!(
+            refused(serde_json::json!([{"file": "a.md"}])),
+            "none (a bare array)"
+        );
+        assert_eq!(refused(serde_json::json!(null)), "none (null)");
+        assert_eq!(refused(serde_json::json!({"contract": 2})), "2");
+        assert_eq!(refused(serde_json::json!({"contract": "1"})), "\"1\"");
+        assert_eq!(refused(serde_json::json!({"contract": 1.5})), "1.5");
+        assert_eq!(refused(serde_json::json!({"contract": null})), "null");
+        // 2^32 + 1 must not wrap to 1.
+        assert_eq!(
+            refused(serde_json::json!({"contract": 4294967297u64})),
+            "4294967297"
+        );
+    }
+
+    #[test]
+    fn the_mismatch_error_says_how_to_fix_it() {
+        let error = check_contract(GraphAddon::Graphiti, &serde_json::json!([])).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("'graphiti'"), "{text}");
+        assert!(text.contains("expects 1"), "{text}");
+        assert!(text.contains("install.sh"), "{text}");
+    }
+
+    #[test]
+    fn synced_file_json_omits_an_absent_sha() {
+        let plain = SyncedFile::new("a.md", Some(5));
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({"file": "a.md", "synced_at": 5})
+        );
+        let stamped = SyncedFile::new("a.md", None).with_content_sha256(Some("ab".into()));
+        assert_eq!(
+            serde_json::to_value(&stamped).unwrap(),
+            serde_json::json!({"file": "a.md", "synced_at": null, "content_sha256": "ab"})
         );
     }
 

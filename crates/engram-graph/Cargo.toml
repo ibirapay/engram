@@ -4,6 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The Graphiti read side (`graphiti.rs`). Crate-local on purpose: nothing forwards it
+# and no add-on row selects it yet, so no shipped build contains it.
+graphiti = []
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 engram-addons = { path = "../engram-addons" }

@@ -6,6 +6,8 @@
 //! read-only source of the one-time copy into SQLite.
 
 pub mod contract;
+#[cfg(feature = "graphiti")]
+pub mod graphiti;
 pub mod neo4j;
 pub mod sqlite;
 
@@ -145,6 +147,17 @@ pub enum GraphError {
         addon: &'static str,
         capability: &'static str,
     },
+    /// An out-of-process add-on answered with another contract version than this
+    /// engram speaks (or none at all). See [`contract::check_contract`].
+    #[error(
+        "graph add-on '{addon}' replied with contract {found}, but this engram expects \
+         {expected}; the add-on's scripts and this binary are out of step, re-run install.sh"
+    )]
+    ContractMismatch {
+        addon: &'static str,
+        expected: u32,
+        found: String,
+    },
 }
 
 /// The graph store the recall legs and the sync talk to. Cheap to clone.
@@ -160,15 +173,35 @@ pub struct GraphClient {
 #[derive(Clone)]
 enum Backend {
     Sqlite(sqlite::SqliteGraph),
+    #[cfg(feature = "graphiti")]
+    Graphiti(graphiti::GraphitiGraph),
 }
 
-/// Forward one trait method to whichever backend the client holds. The call is
+/// Forward one read method to whichever backend the client holds. The call is
 /// path-qualified on purpose: `SqliteGraph` has inherent methods with the same
 /// names, and a method-call spelling would resolve to those.
 macro_rules! dispatch {
     ($client:expr, $trait:ident::$method:ident($($arg:expr),* $(,)?)) => {
         match &$client.backend {
             Backend::Sqlite(graph) => $trait::$method(graph, $($arg),*).await,
+            #[cfg(feature = "graphiti")]
+            Backend::Graphiti(graph) => $trait::$method(graph, $($arg),*).await,
+        }
+    };
+}
+
+/// [`dispatch!`] for the write protocol. A Graphiti graph is written by its own
+/// Python writer, so through this client every write is refused with the same
+/// `Unsupported` the capability table promises.
+macro_rules! dispatch_write {
+    ($client:expr, GraphWrite::$method:ident($($arg:expr),* $(,)?)) => {
+        match &$client.backend {
+            Backend::Sqlite(graph) => GraphWrite::$method(graph, $($arg),*).await,
+            #[cfg(feature = "graphiti")]
+            Backend::Graphiti(_) => Err(GraphError::Unsupported {
+                addon: GraphAddon::Graphiti.name(),
+                capability: Capability::NativeWrite.name(),
+            }),
         }
     };
 }
@@ -237,6 +270,17 @@ pub fn selection_refusal(selection: &engram_config::GraphSelection) -> Option<St
     }
 }
 
+/// Lets a test (or a later phase) hold a client over an already-built Graphiti graph
+/// without going through the environment-reading [`GraphClient::connect`].
+#[cfg(feature = "graphiti")]
+impl From<graphiti::GraphitiGraph> for GraphClient {
+    fn from(graph: graphiti::GraphitiGraph) -> Self {
+        Self {
+            backend: Backend::Graphiti(graph),
+        }
+    }
+}
+
 impl GraphClient {
     /// A SQLite graph file.
     pub fn open(path: &std::path::Path) -> Result<Self, GraphError> {
@@ -290,6 +334,8 @@ impl GraphClient {
     pub fn addon(&self) -> GraphAddon {
         match &self.backend {
             Backend::Sqlite(graph) => GraphBackend::addon(graph),
+            #[cfg(feature = "graphiti")]
+            Backend::Graphiti(graph) => GraphBackend::addon(graph),
         }
     }
 
@@ -336,7 +382,7 @@ impl GraphClient {
         body: &str,
         source_mtime: i64,
     ) -> Result<(), GraphError> {
-        dispatch!(
+        dispatch_write!(
             self,
             GraphWrite::upsert_memory(scope, file, name, description, body, source_mtime)
         )
@@ -349,7 +395,7 @@ impl GraphClient {
         scope: &GraphScope,
         memories: &[(String, i64)],
     ) -> Result<(), GraphError> {
-        dispatch!(self, GraphWrite::set_memory_mtimes(scope, memories))
+        dispatch_write!(self, GraphWrite::set_memory_mtimes(scope, memories))
     }
 
     pub async fn native_memory_is_current(
@@ -359,7 +405,7 @@ impl GraphClient {
         sha: &str,
         space: &str,
     ) -> Result<bool, GraphError> {
-        dispatch!(self, GraphWrite::memory_is_current(scope, file, sha, space))
+        dispatch_write!(self, GraphWrite::memory_is_current(scope, file, sha, space))
     }
 
     pub async fn replace_native_facts(
@@ -368,7 +414,7 @@ impl GraphClient {
         file: &str,
         facts: &[String],
     ) -> Result<(), GraphError> {
-        dispatch!(self, GraphWrite::replace_facts(scope, file, facts))
+        dispatch_write!(self, GraphWrite::replace_facts(scope, file, facts))
     }
 
     pub async fn replace_native_triples(
@@ -377,7 +423,7 @@ impl GraphClient {
         file: &str,
         triples: &[NativeTriple],
     ) -> Result<(), GraphError> {
-        dispatch!(self, GraphWrite::replace_triples(scope, file, triples))
+        dispatch_write!(self, GraphWrite::replace_triples(scope, file, triples))
     }
 
     pub async fn set_native_fact_embeddings(
@@ -386,7 +432,7 @@ impl GraphClient {
         file: &str,
         points: &[(&str, Vec<f32>)],
     ) -> Result<(), GraphError> {
-        dispatch!(self, GraphWrite::set_fact_embeddings(scope, file, points))
+        dispatch_write!(self, GraphWrite::set_fact_embeddings(scope, file, points))
     }
 
     /// Record that `file` is fully synced. Must be the LAST write of a sync.
@@ -397,7 +443,7 @@ impl GraphClient {
         sha: &str,
         space: &str,
     ) -> Result<(), GraphError> {
-        dispatch!(
+        dispatch_write!(
             self,
             GraphWrite::mark_memory_current(scope, file, sha, space)
         )
@@ -409,7 +455,7 @@ impl GraphClient {
         scope: &GraphScope,
         files: &[String],
     ) -> Result<(), GraphError> {
-        dispatch!(self, GraphWrite::prune_missing(scope, files))
+        dispatch_write!(self, GraphWrite::prune_missing(scope, files))
     }
 }
 
