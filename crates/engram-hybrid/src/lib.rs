@@ -1,10 +1,10 @@
 //! Recall orchestration: the keyword, vector and graph legs, and their fusion.
 //!
-//! The graph leg reads the SQLite native graph (`graph.backend: sqlite`); the keyword
+//! The graph leg reads the SQLite native graph (the `sqlite` graph add-on); the keyword
 //! leg reads the persistent keyword index; the vector leg reads Qdrant.
 
 use engram_config::Config;
-use engram_graph::GraphClient;
+use engram_graph::{GraphClient, GraphError};
 use engram_models::OpenAiCompatibleClient;
 use engram_retrieval::index::KeywordIndex;
 use engram_retrieval::{bm25, rrf, rrf_weighted};
@@ -156,7 +156,6 @@ async fn recall_with_backend(
         )
     })?;
     let mut legs = HashMap::new();
-    let backend = graph_backend(&config);
     let keyword = keyword_leg(config_path, &store, slug, query, k * 2, &mut legs)?;
     let vector = {
         // In fast mode the vector leg gets its OWN, tighter deadline.
@@ -177,18 +176,7 @@ async fn recall_with_backend(
     };
     let graph_limit = k * 2;
     let graph = match mode {
-        Mode::Full => {
-            native_leg(
-                &config,
-                config_path,
-                &backend,
-                &scope,
-                query,
-                graph_limit,
-                &mut legs,
-            )
-            .await
-        }
+        Mode::Full => native_leg(&config, config_path, &scope, query, graph_limit, &mut legs).await,
         Mode::Fast => fast_graph_leg(&config, config_path, &scope, query, &mut legs).await,
     };
     let ranked: Vec<String> = {
@@ -318,14 +306,6 @@ fn keyword_leg(
     }
 }
 
-fn graph_backend(config: &Config) -> String {
-    std::env::var("ENGRAM_GRAPH_BACKEND")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| config.graph.backend.clone())
-}
-
 async fn vector_leg(
     config: &Config,
     tenant: &Tenant,
@@ -414,21 +394,18 @@ fn graph_query_tokens(query: &str) -> Vec<String> {
 async fn native_leg(
     config: &Config,
     config_path: &Path,
-    backend: &str,
     scope: &GraphScope,
     query: &str,
     k: usize,
     legs: &mut HashMap<String, String>,
 ) -> GraphLeg {
-    if engram_config::Graph::is_legacy(backend) {
-        legs.insert(
-            "graph".into(),
-            engram_config::Graph::legacy_message(backend),
-        );
-        return GraphLeg::empty();
-    }
-    let client = match GraphClient::connect(config_path) {
+    let client = match GraphClient::connect(config, config_path) {
         Ok(client) => client,
+        // The hint is the whole message: it names the add-on and what to do.
+        Err(GraphError::AddonUnavailable(hint)) => {
+            legs.insert("graph".into(), hint);
+            return GraphLeg::empty();
+        }
         Err(error) => {
             legs.insert("graph".into(), format!("native: {error}"));
             return GraphLeg::empty();
@@ -516,16 +493,12 @@ async fn fast_graph_leg(
         legs.insert("graph".into(), "fast: no usable query tokens".into());
         return leg;
     }
-    let backend = graph_backend(config);
-    if engram_config::Graph::is_legacy(&backend) {
-        legs.insert(
-            "graph".into(),
-            engram_config::Graph::legacy_message(&backend),
-        );
-        return leg;
-    }
-    let client = match GraphClient::connect(config_path) {
+    let client = match GraphClient::connect(config, config_path) {
         Ok(client) => client,
+        Err(GraphError::AddonUnavailable(hint)) => {
+            legs.insert("graph".into(), hint);
+            return leg;
+        }
         Err(error) => {
             legs.insert("graph".into(), format!("fast: {error}"));
             return leg;
@@ -652,12 +625,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A config still on `native` or `graphiti_compat` must not break recall: the graph
-    /// leg says how to migrate and the keyword leg still answers.
-    #[tokio::test]
-    async fn a_legacy_graph_backend_degrades_with_the_migration_message() {
+    /// Recall over one stored memory under `graph_yaml`; returns the output.
+    async fn recall_with_graph_config(label: &str, graph_yaml: &str, mode: Mode) -> Output {
         let dir = std::env::temp_dir().join(format!(
-            "engram-hybrid-legacy-{}-{:?}",
+            "engram-hybrid-{label}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -671,18 +642,43 @@ mod tests {
         let config_path = dir.join("engram.yaml");
         std::fs::write(
             &config_path,
-            "graph: {backend: native}\nvector_store: {enabled: false}\n",
+            format!("{graph_yaml}\nvector_store: {{enabled: false}}\n"),
         )
         .unwrap();
-        let output = recall_fast(
-            &config_path,
-            &legacy_tenant(),
-            "-test",
-            "qdrant embedding collection",
-            4,
-        )
-        .await
-        .expect("a legacy graph backend must not fail recall");
+        let output = match mode {
+            Mode::Fast => {
+                recall_fast(
+                    &config_path,
+                    &legacy_tenant(),
+                    "-test",
+                    "qdrant embedding collection",
+                    4,
+                )
+                .await
+            }
+            Mode::Full => {
+                recall(
+                    &config_path,
+                    &legacy_tenant(),
+                    "-test",
+                    "qdrant embedding collection",
+                    4,
+                )
+                .await
+            }
+        }
+        .expect("an unavailable graph add-on must not fail recall");
+        std::fs::remove_dir_all(&dir).ok();
+        output
+    }
+
+    /// A config still on `native` or `graphiti_compat` must not break recall: the graph
+    /// leg says what to do and the keyword leg still answers.
+    #[tokio::test]
+    async fn a_legacy_graph_backend_degrades_with_the_migration_message() {
+        // `native` is a Neo4j graph, which `engram-graph-to-sqlite` copies.
+        let output =
+            recall_with_graph_config("legacy-native", "graph: {backend: native}", Mode::Fast).await;
         assert!(
             output.legs["graph"].contains("engram-graph-to-sqlite"),
             "the leg must say how to migrate, got {:?}",
@@ -693,7 +689,79 @@ mod tests {
             output.results.first().map(|hit| hit.file.as_str()),
             Some("reference_qdrant.md")
         );
-        std::fs::remove_dir_all(&dir).ok();
+
+        // A Graphiti graph is not one the copy tool understands: it would leave an
+        // empty SQLite graph. The leg must not recommend it.
+        let output = recall_with_graph_config(
+            "legacy-graphiti",
+            "graph: {backend: graphiti_compat}",
+            Mode::Fast,
+        )
+        .await;
+        let hint = &output.legs["graph"];
+        assert!(hint.contains("not built into this engram"), "got {hint:?}");
+        assert!(!hint.contains("engram-graph-to-sqlite"), "got {hint:?}");
+        assert_eq!(output.legs["keyword"], "ok");
+    }
+
+    /// `addons.graph` selects the graph the same way `graph.backend` did: an add-on this
+    /// build lacks degrades the graph leg, names the add-on, and leaves the rest alone.
+    #[tokio::test]
+    async fn an_addons_graph_selection_degrades_like_a_legacy_backend() {
+        let output =
+            recall_with_graph_config("addons-graphiti", "addons: {graph: graphiti}", Mode::Fast)
+                .await;
+        let hint = &output.legs["graph"];
+        assert!(
+            hint.contains("graph add-on 'graphiti' is not built into this engram"),
+            "the leg must name the add-on, got {hint:?}"
+        );
+        assert!(!hint.contains("engram-graph-to-sqlite"), "got {hint:?}");
+        assert_eq!(output.legs["keyword"], "ok");
+        assert_eq!(
+            output.results.first().map(|hit| hit.file.as_str()),
+            Some("reference_qdrant.md")
+        );
+
+        let output =
+            recall_with_graph_config("addons-unknown", "addons: {graph: kuzu}", Mode::Fast).await;
+        assert_eq!(
+            output.legs["graph"],
+            "unknown graph add-on 'kuzu' (known: sqlite, neo4j, graphiti)"
+        );
+        assert_eq!(output.legs["keyword"], "ok");
+    }
+
+    /// The full (non-hook) recall reports an unavailable add-on exactly as fast recall
+    /// does: the hint is the whole `graph` leg, with no `native: ` prefix, and the
+    /// keyword leg still answers.
+    #[tokio::test]
+    async fn full_recall_reports_an_unavailable_graph_addon_by_its_hint_alone() {
+        for (label, yaml, hint) in [
+            (
+                "full-graphiti",
+                "addons: {graph: graphiti}",
+                "graph add-on 'graphiti' is not built into this engram, so the graph leg is \
+                 off. The existing Graphiti graph is not read, written or changed. To use the \
+                 built-in SQLite graph instead (it starts empty), set addons.graph: sqlite; \
+                 to keep Graphiti, run an engram build that includes the graphiti add-on",
+            ),
+            (
+                "full-unknown",
+                "addons: {graph: kuzu}",
+                "unknown graph add-on 'kuzu' (known: sqlite, neo4j, graphiti)",
+            ),
+        ] {
+            let output = recall_with_graph_config(label, yaml, Mode::Full).await;
+            assert_eq!(output.legs["graph"], hint, "{yaml}");
+            assert_eq!(output.legs["keyword"], "ok", "{yaml}");
+            assert_eq!(output.legs["vector"], "disabled", "{yaml}");
+            assert_eq!(
+                output.results.first().map(|hit| hit.file.as_str()),
+                Some("reference_qdrant.md"),
+                "{yaml}"
+            );
+        }
     }
 
     /// A slow embedding endpoint must not cost the prompt its local results.

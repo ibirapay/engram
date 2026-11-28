@@ -107,15 +107,9 @@ async fn run(args: Args) -> Result<usize, SyncError> {
     if !config.local_enabled {
         return Err("local_enabled is false".into());
     }
-    let backend = std::env::var("ENGRAM_GRAPH_BACKEND")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| config.graph.backend.clone());
-    if engram_config::Graph::is_legacy(&backend) {
-        return Err(engram_config::Graph::legacy_message(&backend).into());
-    }
-    let client = GraphClient::connect(&config_path).map_err(|error| error.to_string())?;
+    // Refuses with the operator hint when the config selects an add-on this binary
+    // does not have, before any model is called.
+    let client = GraphClient::connect(&config, &config_path).map_err(|error| error.to_string())?;
 
     // Everything past here calls models. A native sync needs BOTH an
     // OpenAI-compatible embedding endpoint and a generation endpoint for fact

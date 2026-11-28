@@ -11,6 +11,7 @@ pub mod sqlite;
 
 pub use contract::*;
 
+use engram_config::{Config, GraphSource};
 use engram_tenant::GraphScope;
 use serde::Serialize;
 use thiserror::Error;
@@ -181,22 +182,106 @@ fn keyword_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// What to tell the operator when the selected graph add-on is not in this build.
+///
+/// `raw` is the value as the operator wrote it and `source` is where they wrote it.
+/// The fix named is the one that works from that source: `ENGRAM_GRAPH_BACKEND` beats
+/// `addons.graph`, so under the environment the hint says to unset it (or set it to
+/// `sqlite`) rather than offering a config key the variable would override.
+///
+/// `engram-graph-to-sqlite` copies a native Neo4j graph, so it is advised for Neo4j
+/// only. The legacy `native` spelling under `graph.backend` keeps the 1.5.0 migration
+/// text byte for byte. A Graphiti selection is never pointed at the copy tool, which
+/// would leave an empty SQLite graph beside the Graphiti one.
+fn not_built(addon: GraphAddon, raw: &str, source: GraphSource) -> String {
+    let named = if raw == addon.name() {
+        format!("graph add-on '{raw}'")
+    } else {
+        format!("graph add-on '{raw}' ({})", addon.name())
+    };
+    let switch = match source {
+        GraphSource::Env => "unset ENGRAM_GRAPH_BACKEND or set it to sqlite",
+        _ => "set addons.graph: sqlite",
+    };
+    match addon {
+        GraphAddon::Graphiti => format!(
+            "{named} is not built into this engram, so the graph leg is off. The existing \
+             Graphiti graph is not read, written or changed. To use the built-in SQLite \
+             graph instead (it starts empty), {switch}; to keep Graphiti, run an engram \
+             build that includes the graphiti add-on"
+        ),
+        GraphAddon::Neo4j => match source {
+            GraphSource::GraphBackend if addon.descriptor().aliases.contains(&raw) => {
+                engram_config::Graph::legacy_message(raw)
+            }
+            _ => format!(
+                "{named} is not built into this engram; copy it once with \
+                 `engram-graph-to-sqlite`, then {switch}"
+            ),
+        },
+        _ => format!("{named} is not built into this engram; {switch}"),
+    }
+}
+
 impl GraphClient {
+    /// A SQLite graph file.
     pub fn open(path: &std::path::Path) -> Result<Self, GraphError> {
         Ok(Self {
             backend: Backend::Sqlite(sqlite::SqliteGraph::open(path)?),
         })
     }
 
-    /// The graph file next to the config (`<engram home>/index/graph.db`).
-    pub fn connect(config_path: &std::path::Path) -> Result<Self, GraphError> {
-        Self::open(&engram_paths::graph_db_path(config_path))
+    /// The graph the config selects: `ENGRAM_GRAPH_BACKEND`, then `addons.graph`, then
+    /// `graph.backend`, then `sqlite` (see [`Config::graph_selection`]).
+    ///
+    /// An unknown name, or an add-on this binary was not built with, is
+    /// [`GraphError::AddonUnavailable`] carrying the operator hint. The config itself
+    /// still loads, so recall keeps answering from its other legs.
+    pub fn connect(config: &Config, config_path: &std::path::Path) -> Result<Self, GraphError> {
+        Self::connect_selected(config.graph_selection(), config_path)
     }
 
-    pub fn sqlite_graph(&self) -> &sqlite::SqliteGraph {
-        match &self.backend {
-            Backend::Sqlite(graph) => graph,
+    /// [`GraphClient::connect`] for an already-resolved selection, so tests need no
+    /// process environment.
+    fn connect_selected(
+        selection: engram_config::GraphSelection,
+        config_path: &std::path::Path,
+    ) -> Result<Self, GraphError> {
+        match selection.addon {
+            Ok(addon) if addon.is_compiled() => Self::open_addon(addon, config_path),
+            Ok(addon) => Err(GraphError::AddonUnavailable(not_built(
+                addon,
+                &selection.raw,
+                selection.source,
+            ))),
+            Err(raw) => Err(GraphError::AddonUnavailable(format!(
+                "unknown graph add-on '{raw}' (known: {})",
+                GraphAddon::ALL.map(GraphAddon::name).join(", ")
+            ))),
         }
+    }
+
+    /// Open a specific add-on, whatever the config selects. Private until a caller
+    /// needs to choose a source and a target by flag.
+    fn open_addon(addon: GraphAddon, config_path: &std::path::Path) -> Result<Self, GraphError> {
+        match addon {
+            GraphAddon::Sqlite => Self::open(&engram_paths::graph_db_path(config_path)),
+            other => Err(GraphError::AddonUnavailable(not_built(
+                other,
+                other.name(),
+                GraphSource::Default,
+            ))),
+        }
+    }
+
+    pub fn addon(&self) -> GraphAddon {
+        match &self.backend {
+            Backend::Sqlite(graph) => GraphBackend::addon(graph),
+        }
+    }
+
+    pub fn supports(&self, capability: Capability) -> bool {
+        self.addon().supports(capability)
     }
 
     pub async fn native_facts_for_tokens(
@@ -305,13 +390,6 @@ impl GraphClient {
         )
     }
 
-    /// Every memory file the graph holds for a slug.
-    pub async fn native_memory_files(&self, scope: &GraphScope) -> Result<Vec<String>, GraphError> {
-        match &self.backend {
-            Backend::Sqlite(graph) => graph.memory_files(scope),
-        }
-    }
-
     /// Remove graph data for memories that are no longer in the store.
     pub async fn prune_missing_memories(
         &self,
@@ -319,13 +397,6 @@ impl GraphClient {
         files: &[String],
     ) -> Result<(), GraphError> {
         dispatch!(self, GraphWrite::prune_missing(scope, files))
-    }
-
-    /// Files that already hold a commit marker or facts.
-    pub async fn native_files(&self, scope: &GraphScope) -> Result<Vec<String>, GraphError> {
-        match &self.backend {
-            Backend::Sqlite(graph) => graph.native_files(scope),
-        }
     }
 }
 
@@ -419,9 +490,11 @@ mod tests {
             let current = client
                 .native_memory_is_current(&scope, "a.md", "sha", "space")
                 .await?;
-            let sqlite = client.sqlite_graph();
+            // The facade has no `pending_count` yet; ask the same file through the
+            // trait.
+            let sqlite = sqlite::SqliteGraph::open(&dir.join("graph.db"))?;
             let pending =
-                WriterStatus::pending_count(sqlite, &scope, &strings(&["a.md", "b.md"])).await?;
+                WriterStatus::pending_count(&sqlite, &scope, &strings(&["a.md", "b.md"])).await?;
             Ok::<_, GraphError>((facts, hits, current, pending))
         }
         .await;
@@ -451,6 +524,7 @@ mod tests {
         send_sync::<GraphClient>();
 
         let client = GraphClient::open(std::path::Path::new(":memory:")).expect("open");
+        let sqlite = sqlite::SqliteGraph::open_in_memory().expect("open");
         let scope = scope();
         send(client.native_facts_for_tokens(&scope, &[], 1));
         send(client.native_keyword_files(&scope, "", 1));
@@ -464,8 +538,173 @@ mod tests {
         send(client.mark_native_memory_current(&scope, "f", "s", "p"));
         send(client.prune_missing_memories(&scope, &[]));
         // The provided trait method must be Send too.
-        let sqlite = client.sqlite_graph();
-        send(WriterStatus::pending_count(sqlite, &scope, &[]));
-        send(GraphRead::stats(sqlite, &scope));
+        send(WriterStatus::pending_count(&sqlite, &scope, &[]));
+        send(GraphRead::stats(&sqlite, &scope));
+    }
+
+    /// A config file with `yaml` in a fresh directory: `(dir, config path, config)`.
+    fn config_in_tempdir(
+        yaml: &str,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf, Config), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-graph-select-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("engram.yaml");
+        std::fs::write(&path, yaml)?;
+        let config = Config::load(&path)?;
+        Ok((dir, path, config))
+    }
+
+    fn refusal(result: Result<GraphClient, GraphError>) -> String {
+        match result {
+            Err(GraphError::AddonUnavailable(hint)) => hint,
+            Err(other) => panic!("expected a refusal, got {other}"),
+            Ok(_) => panic!("expected a refusal, got a client"),
+        }
+    }
+
+    #[test]
+    fn an_unbuilt_addon_refuses_with_its_hint() -> TestResult {
+        for (yaml, expect, absent) in [
+            // The legacy `native` spelling keeps the 1.5.0 migration text.
+            (
+                "graph: {backend: native}\n",
+                "graph.backend: native was removed in 1.5.0. Copy the graph once with \
+                 `engram-graph-to-sqlite`, then set graph.backend: sqlite",
+                "",
+            ),
+            // Graphiti is never pointed at the copy tool: it copies only native graphs.
+            (
+                "graph: {backend: graphiti_compat}\n",
+                "graph add-on 'graphiti_compat' (graphiti) is not built into this engram",
+                "engram-graph-to-sqlite",
+            ),
+            (
+                "addons: {graph: graphiti}\n",
+                "graph add-on 'graphiti' is not built into this engram",
+                "engram-graph-to-sqlite",
+            ),
+            // Under `addons.graph` the hint names that key, not `graph.backend`.
+            (
+                "addons: {graph: native}\n",
+                "graph add-on 'native' (neo4j) is not built into this engram; copy it once \
+                 with `engram-graph-to-sqlite`, then set addons.graph: sqlite",
+                "graph.backend",
+            ),
+            (
+                "addons: {graph: neo4j}\n",
+                "graph add-on 'neo4j' is not built into this engram; copy it once with \
+                 `engram-graph-to-sqlite`, then set addons.graph: sqlite",
+                "graph.backend",
+            ),
+            // Graphiti from `graph.backend` or `addons.graph`: the way out is the
+            // config key, and the copy tool is never mentioned.
+            (
+                "addons: {graph: graphiti}\n",
+                "(it starts empty), set addons.graph: sqlite; to keep Graphiti",
+                "ENGRAM_GRAPH_BACKEND",
+            ),
+        ] {
+            let (dir, path, config) = config_in_tempdir(yaml)?;
+            let hint = refusal(GraphClient::connect_selected(
+                config.graph_selection_from(None),
+                &path,
+            ));
+            assert!(hint.contains(expect), "{yaml:?}: {hint:?}");
+            assert!(
+                absent.is_empty() || !hint.contains(absent),
+                "{yaml:?}: {hint:?}"
+            );
+            assert!(
+                !engram_paths::graph_db_path(&path).exists(),
+                "a refusal must not create a graph file"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // The environment override beats `addons.graph`, so its hints name the
+        // variable, never `graph.backend` or an `addons.graph` it would override. This
+        // is a deliberate split from the single `Graph::legacy_message` text.
+        let (dir, path, config) = config_in_tempdir("graph: {backend: sqlite}\n")?;
+        for (env, expect) in [
+            (
+                "native",
+                "graph add-on 'native' (neo4j) is not built into this engram; copy it once \
+                 with `engram-graph-to-sqlite`, then unset ENGRAM_GRAPH_BACKEND or set it to \
+                 sqlite",
+            ),
+            (
+                "neo4j",
+                "graph add-on 'neo4j' is not built into this engram; copy it once with \
+                 `engram-graph-to-sqlite`, then unset ENGRAM_GRAPH_BACKEND or set it to sqlite",
+            ),
+            (
+                "graphiti",
+                "graph add-on 'graphiti' is not built into this engram, so the graph leg is \
+                 off. The existing Graphiti graph is not read, written or changed. To use the \
+                 built-in SQLite graph instead (it starts empty), unset ENGRAM_GRAPH_BACKEND \
+                 or set it to sqlite; to keep Graphiti, run an engram build that includes the \
+                 graphiti add-on",
+            ),
+            (
+                "graphiti_compat",
+                "graph add-on 'graphiti_compat' (graphiti) is not built into this engram, so \
+                 the graph leg is off. The existing Graphiti graph is not read, written or \
+                 changed. To use the built-in SQLite graph instead (it starts empty), unset \
+                 ENGRAM_GRAPH_BACKEND or set it to sqlite; to keep Graphiti, run an engram \
+                 build that includes the graphiti add-on",
+            ),
+        ] {
+            let hint = refusal(GraphClient::connect_selected(
+                config.graph_selection_from(Some(env)),
+                &path,
+            ));
+            assert_eq!(hint, expect, "ENGRAM_GRAPH_BACKEND={env}");
+            assert!(!hint.contains("graph.backend"), "{hint}");
+            assert!(!hint.contains("addons.graph"), "{hint}");
+            assert!(!engram_paths::graph_db_path(&path).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // The graphiti hint says how to keep the current graph untouched.
+        let hint = not_built(
+            GraphAddon::Graphiti,
+            "graphiti_compat",
+            GraphSource::GraphBackend,
+        );
+        assert!(hint.contains("not read, written or changed"), "{hint}");
+        assert!(hint.contains("addons.graph: sqlite"), "{hint}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_selection_names_the_known_addons() -> TestResult {
+        let (dir, path, config) = config_in_tempdir("graph: {backend: sqlite}\n")?;
+        let hint = refusal(GraphClient::connect_selected(
+            config.graph_selection_from(Some("memgraph")),
+            &path,
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            hint,
+            "unknown graph add-on 'memgraph' (known: sqlite, neo4j, graphiti)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_default_selection_opens_the_sqlite_graph_next_to_the_config() -> TestResult {
+        // No `graph` block at all, and a selection pinned by the (absent) environment.
+        let (dir, path, config) = config_in_tempdir("backend: ollama\n")?;
+        let client = GraphClient::connect_selected(config.graph_selection_from(None), &path)?;
+        assert_eq!(client.addon(), GraphAddon::Sqlite);
+        assert!(client.supports(Capability::ScopeSlug));
+        assert!(client.supports(Capability::NativeWrite));
+        assert!(engram_paths::graph_db_path(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
