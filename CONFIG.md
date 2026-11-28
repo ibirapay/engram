@@ -165,21 +165,106 @@ degrades independently.
 ## The graph
 
 ```yaml
-graph:
-  backend: sqlite                # the only backend (the default when the block is absent)
+addons:
+  graph: sqlite                  # sqlite (built in) | neo4j | graphiti (not built in)
 ```
 
 The graph is a SQLite file, `~/.claude/index/graph.db` (override with `ENGRAM_GRAPH_DB`),
 read by the recall hook and the `engram-rust` MCP server and written by
 `engram-native-graph-sync`. Native node identity includes the memory store slug and every
-row carries the tenant.
+row carries the tenant. A config with no `addons:` block and no `graph.backend` uses it,
+and a fresh install's `engram.yaml` says `addons.graph: sqlite` explicitly.
 
-`native` (typed triples in Neo4j) and `graphiti_compat` (Graphiti) were removed in 1.5.0.
-A config that still says one of them loads, but the graph leg and the sync stop and say how
-to migrate; recall keeps answering from the keyword and vector legs. To move an old graph
-across, run `engram-graph-to-sqlite` (read-only on Neo4j; it fails unless memories, facts,
-embedded facts and triples all match) and set `graph.backend: sqlite`. The `neo4j_*` keys
-are read only by that command.
+### Add-ons
+
+An add-on is an optional piece of an engram build, named in a fixed registry inside the
+binary. Today the registry has the graph add-ons `sqlite`, `neo4j` and `graphiti`, and the
+embed add-on `onnx` (the `engram-embed` server). Only `sqlite` and, when built with the
+`embed-onnx` Cargo feature, `onnx` are built into this engram; `neo4j` and `graphiti` are
+listed so the config and the hints can name them.
+
+`engram-app addons list` prints the table (`--json` for scripts: `registry_version`, one row per add-on
+with its `compiled` flag, capabilities and `selected`, and a `config` block, excerpted below). It reads
+the config file and `ENGRAM_GRAPH_BACKEND`, needs no API token, binds nothing, and still
+answers when the config is missing or invalid (the failure is part of the report). The
+table output also says why a selected graph add-on would be refused; both outputs report a
+`graph.backend` that `addons.graph` or the environment is overriding and any key under
+`addons:` this build does not use.
+
+```json
+"config": { "loaded": true, "graph": { "addon": "sqlite", "raw": "sqlite",
+            "source": "addons", "ignored_graph_backend": null }, "unknown_keys": [] }
+```
+
+`source` is `env`, `addons`, `graph_backend` or `default`; `addon` is `null` for a name this
+build does not know.
+
+**Which add-on is selected.** The first of these that is non-empty after trimming:
+
+1. `ENGRAM_GRAPH_BACKEND` (a process override, honoured by every reader and the writer);
+2. `addons.graph`;
+3. `graph.backend`;
+4. `sqlite`.
+
+Names match exactly: no case folding. `native` is the legacy spelling of `neo4j` and
+`graphiti_compat` of `graphiti`, accepted wherever a name is (so `addons.graph: native`
+selects `neo4j`). The Rust binaries, the daemon and Atlas (`bin/engram_addons.py`) all
+apply this rule, and `tests/fixtures/addon_aliases.json` is the table both sides are tested
+against.
+
+**What loads.** `graph.backend` keeps its old vocabulary: exactly `sqlite`, `native` or
+`graphiti_compat`, anything else makes the config fail to load. `neo4j` and `graphiti` are
+valid only under `addons.graph` and in `ENGRAM_GRAPH_BACKEND`. That keeps a config written
+by 2.0 loadable by an engram 1.9.x. `addons.graph` is never a load error: an unknown name
+loads and is refused when the graph is opened (`unknown graph add-on '<x>' (known: sqlite,
+neo4j, graphiti)`), and an unknown key under `addons:` loads and is listed by `addons list`
+as a warning (a mistyped `addons.grph: graphiti` therefore selects the default, so check
+`addons list` after editing). The one load error is a value that is not a string
+(`addons.graph must be a string`). An empty `addons:` is the empty block. An engram 1.9.x
+ignores `addons:` entirely and reads `graph.backend` (default `sqlite`), so during a mixed
+rollout set both keys.
+
+**An add-on that is not built in.** The config still loads. The graph leg of recall is off
+and says why, recall keeps answering from the keyword and vector legs, `engram-native-graph-sync`
+exits non-zero, and the daemon's graph job logs the hint and runs nothing. The hint depends
+on what was selected and where, because the fix is different:
+
+- `graph.backend: native` (the legacy spelling, from the file): the 1.5.0 text, `graph.backend:
+  native was removed in 1.5.0. Copy the graph once with engram-graph-to-sqlite, then set
+  graph.backend: sqlite`.
+- `neo4j` or `native` from `addons.graph`: copy it once with `engram-graph-to-sqlite`, then set
+  `addons.graph: sqlite`.
+- `graphiti` or `graphiti_compat`, from any source: the graphiti add-on is not built into
+  this engram, the existing Graphiti graph is not read, written or changed, `addons.graph:
+  sqlite` switches to the built-in SQLite graph (which starts empty), and keeping Graphiti
+  needs an engram build that includes the graphiti add-on. These hints never recommend
+  `engram-graph-to-sqlite`: it copies only native `Engram*` Neo4j graphs, so on a Graphiti graph
+  it would produce an empty copy.
+- From `ENGRAM_GRAPH_BACKEND` (which beats `addons.graph`, so naming a config key would not
+  help): every hint says to unset `ENGRAM_GRAPH_BACKEND` or set it to `sqlite`.
+
+To move an old Neo4j graph across, run `engram-graph-to-sqlite` (read-only on Neo4j; it fails
+unless memories, facts, embedded facts and triples all match) and set `addons.graph: sqlite`
+(or `graph.backend: sqlite`, the same thing). The `neo4j_*` keys are read only by that
+command.
+
+The Atlas and `engram-app` config editors show the selected value as written (the
+environment is not part of it: they edit the file) and save it where the file keeps it: into
+`addons.graph` when the file already has that key, otherwise into `graph.backend` (a save
+never creates an `addons:` block). They still refuse to save anything but `sqlite`.
+`install.sh` warns about a legacy selection in an existing `engram.yaml` with the same
+wording; it ignores `ENGRAM_GRAPH_BACKEND`, which belongs to the services' environment, not
+the installer's.
+
+**The installer and the Rust build.** `install.sh` builds the Rust binaries before it places
+any file, and a failed build stops the install with nothing changed (`ENGRAM_RUST_BUILD=best-effort`
+warns and keeps the installed binaries; `skip` never runs cargo; a missing `cargo` is only a
+warning). It builds with `--no-default-features`, so `engram-embed` (the `onnx` embed add-on) is
+built and installed only with `--embed-onnx` / `ENGRAM_EMBED_ONNX=yes`, or when
+`~/.claude/rust/engram-embed` is already installed; `--no-embed-onnx` forces it off. Nothing in
+`engram.yaml` selects it: `embed.provider: fastembed` embeds in-process in Python. The
+`embed-onnx` feature needs a prebuilt onnxruntime that wants glibc 2.38 (EL9 has 2.34), so build
+with `cargo build -p engram-app --bins --no-default-features` on such a box.
 
 The writer needs **both** an OpenAI-compatible embedding endpoint (`embed.url`, or
 `llama_cpp.url` as a fallback) and an OpenAI-compatible generation endpoint for fact
@@ -192,8 +277,8 @@ Endpoint URLs must not embed credentials — `https://user:pass@host/v1` is reje
 are published by `/api/v1/status` and the model editor, which would route the password
 around the redaction that `api_key` gets.
 
-`ENGRAM_GRAPH_BACKEND` temporarily overrides the setting for a process and is honoured by the
-reader and the writer alike.
+`ENGRAM_GRAPH_BACKEND` temporarily overrides `addons.graph` and `graph.backend` for a process
+and is honoured by the reader and the writer alike (see "Add-ons" above for the order).
 
 The prompt hook is separate: it always runs in fast mode (local BM25 + vector + one
 graph fact query) under the much shorter

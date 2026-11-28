@@ -1252,6 +1252,27 @@ mod tests {
         serde_json::from_str(include_str!("../../../tests/fixtures/addon_aliases.json")).unwrap()
     }
 
+    /// `install.sh` writes a fresh engram.yaml from the shipped example. It must load,
+    /// and it must select the built-in graph by name rather than by default or by a
+    /// legacy backend (the example used to say `graphiti_compat`).
+    #[test]
+    fn the_shipped_example_selects_sqlite() {
+        let config = from_yaml(include_str!("../../../engram.yaml.example"));
+        assert_eq!(config.addons.graph.as_deref(), Some("sqlite"));
+        assert!(config.addons.unknown.is_empty(), "{:?}", config.addons);
+        assert_eq!(
+            config.graph.backend, "sqlite",
+            "the example sets no graph.backend"
+        );
+        let selection = config.graph_selection_from(None);
+        assert_eq!(selection.addon, Ok(GraphAddon::Sqlite));
+        assert_eq!(selection.source, GraphSource::Addons);
+        // ... and the environment still overrides it.
+        let selection = config.graph_selection_from(Some("graphiti"));
+        assert_eq!(selection.addon, Ok(GraphAddon::Graphiti));
+        assert_eq!(selection.source, GraphSource::Env);
+    }
+
     /// The file every install has today: no `addons:` block, so nothing changes.
     #[test]
     fn no_addons_block_changes_nothing() {

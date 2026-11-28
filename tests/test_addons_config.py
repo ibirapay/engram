@@ -123,6 +123,19 @@ def test_degenerate_configs_resolve_to_the_default():
         check(f"degenerate {cfg!r} source", addons.graph_source(cfg), "default")
 
 
+def test_shipped_example_selects_sqlite():
+    """install.sh writes a fresh engram.yaml from engram.yaml.example: it must select the
+    built-in graph by name, with no legacy graph.backend (it used to say graphiti_compat)."""
+    cfg = yaml.safe_load((ROOT / "engram.yaml.example").read_text())
+    check("example addons.graph", (cfg.get("addons") or {}).get("graph"), "sqlite")
+    check("example sets no graph.backend", "backend" in (cfg.get("graph") or {}), False)
+    check("example raw", addons.graph_raw(cfg), "sqlite")
+    check("example source", addons.graph_source(cfg), "addons")
+    check("example addon", addons.graph_addon(cfg), "sqlite")
+    check("example is not refused", addons.graph_refusal(cfg, {}), None)
+    check("example addons keys", sorted(cfg["addons"]), ["graph"])
+
+
 # ---- the operator hint -------------------------------------------------------
 def test_refusal_wording_is_source_aware():
     def hint(yaml_text, env=None):
@@ -370,6 +383,7 @@ def main():
     test_tables_match_the_fixture()
     test_selection_cases_match_the_fixture()
     test_degenerate_configs_resolve_to_the_default()
+    test_shipped_example_selects_sqlite()
     test_refusal_wording_is_source_aware()
     with tempfile.TemporaryDirectory() as home:
         claude = install(home)

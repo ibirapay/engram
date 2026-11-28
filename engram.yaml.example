@@ -150,15 +150,6 @@ embed:
   query_prefix: ""
   document_prefix: ""
 
-# Graph recall backend.
-#
-# graphiti_compat (the default, including when this whole block is absent) invokes
-# the pinned Graphiti recall path and returns ITS ordering untouched — the outer
-# keyword and vector legs are deliberately disabled so compatibility mode cannot
-# change Graphiti's ranking. It is compatibility, not hybrid fusion.
-#
-# native uses the Rust/Neo4j schema. Node identity includes the memory slug, so
-# switching to it needs a rebuild; it is still the unproven path.
 # ── Languages: what these stores are written in ─────────────────────────────
 # Declare the languages of the memory stores. The FIRST entry is the store's mother
 # tongue; anything after it is a lateral language. Nothing is ever DETECTED — no part
@@ -222,12 +213,41 @@ embed:
 #   # SB_HOST_SUFFIX used by `./install.sh --silverbullet`. Default: home.arpa.
 #   wiki_host_suffix: home.arpa
 
+# ── Add-ons: the optional pieces of an engram build ─────────────────────────
+# `engram-app addons list` (add `--json` for scripts) prints every add-on this build
+# knows, whether it is built in, and which one this file selects. It needs no API token
+# and still answers when this file is missing or invalid.
+#
+# addons.graph picks where the knowledge graph lives:
+#   sqlite    the built-in graph, a local file (<engram home>/index/graph.db, or
+#             ENGRAM_GRAPH_DB): no Neo4j, no JVM. The only graph add-on built into this
+#             engram today.
+#   neo4j     Neo4j / memgraph over Bolt (the old `native` backend). Not built in.
+#   graphiti  the Graphiti knowledge graph (the old `graphiti_compat` backend). Not built in.
+# An add-on that is not built in does not break the config: it loads, the graph leg is
+# switched off with a hint (recall still answers from the keyword and vector legs) and
+# the graph sync refuses to run.
+#
+# Precedence: ENGRAM_GRAPH_BACKEND, then addons.graph, then graph.backend below, then
+# sqlite. Names match exactly (no case folding). `native` and `graphiti_compat` are
+# accepted anywhere as the old spellings of `neo4j` and `graphiti`. A mistyped key under
+# `addons:` does not stop the config loading, and `addons list` warns about it.
+#
+# A fresh install selects sqlite explicitly, so a later build that includes another graph
+# add-on never changes what a new install uses.
+addons:
+  graph: sqlite
+
 graph:
-  backend: graphiti_compat       # graphiti_compat | native | sqlite
-  # sqlite = the native graph in a local file (<engram home>/index/graph.db, or
-  # ENGRAM_GRAPH_DB): no Neo4j, no JVM. Fill it once from an existing native Neo4j graph with
+  # Legacy selector, from before add-ons: sqlite | native | graphiti_compat. Leave it
+  # out; addons.graph above wins whenever it is set. It stays valid so a config written
+  # for an older engram keeps loading (an older engram ignores `addons:` and reads this).
+  #
+  # To move an old Neo4j (`native`) graph to sqlite, run once
   #   engram-graph-to-sqlite                 (read-only on Neo4j; checks every count; safe to re-run)
-  # then set `backend: sqlite`. neo4j_* below are ignored in that mode.
+  # then set addons.graph: sqlite. That tool copies only native Engram* graphs: on a
+  # Graphiti graph it would leave an empty copy, so do not use it for one. The neo4j_*
+  # keys below are read only by that command.
   neo4j_uri: "bolt://127.0.0.1:7687"
   neo4j_database: "neo4j"
   neo4j_user: "neo4j"

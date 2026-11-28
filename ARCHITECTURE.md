@@ -64,8 +64,8 @@ Every LLM/embedding call routes through one module so the same engine runs on an
   to `engram_llm`, so existing callers route through it unchanged.
 
 ## 4. The graph (associative + temporal index)
-- **SQLite**, one local file: `~/.claude/index/graph.db` (`graph.backend: sqlite`, the only
-  backend). Memories, their extracted facts (each with an embedding) and typed triples
+- **SQLite**, one local file: `~/.claude/index/graph.db` (`addons.graph: sqlite`, the default and
+  the only graph add-on built in today; see 4a). Memories, their extracted facts (each with an embedding) and typed triples
   (`subject relation object`, with confidence, tense and status), scoped by tenant and slug.
 - `engram-native-graph-sync` (Rust) is the writer: new or edited `.md` → LLM extraction
   (facts + triples) → embeddings → SQLite, one memory at a time, with a commit marker written
@@ -77,6 +77,47 @@ Every LLM/embedding call routes through one module so the same engine runs on an
   server (`memory_recall`) read it for facts about the prompt's entities; the `.md` store stays
   directly readable for verbatim facts.
 - An older install that still has the Neo4j graph copies it once with `engram-graph-to-sqlite`.
+
+## 4a. Add-ons and the graph seam
+An **add-on** is an optional piece of a build, named in one const registry
+(`crates/engram-addons`, a leaf crate with no engram dependencies). A row says what it is
+(`kind`: `graph` or `embed`), its canonical config name and legacy aliases, which Cargo
+`feature` builds it, whether it is `compiled` in this binary, the `capabilities` it offers
+(`scope:slug`, `fact_lookup`, `file_recall`, `native_write`, `writer_status`, `stats`,
+`neighbors`) and the `contract_version` of its out-of-process JSON contract (0 = none).
+Rows are always present; only `compiled` depends on features, so an add-on that is not built in
+can still be listed and named in a hint. The table is a `const`, not a plugin loader: a new
+add-on is a new row plus its code in the same PR, and the registry is closed at build time.
+
+| kind | name | alias | built in |
+|---|---|---|---|
+| graph | `sqlite` | | always (the default) |
+| graph | `neo4j` | `native` | no |
+| graph | `graphiti` | `graphiti_compat` | no |
+| embed | `onnx` | | with the `embed-onnx` feature (on by default in `engram-app`) |
+
+- **Selection** is `ENGRAM_GRAPH_BACKEND` > `addons.graph` > `graph.backend` > `sqlite`,
+  resolved by `Config::graph_selection` (never fails: an unknown name comes back as data).
+  Python reads the same rule through `bin/engram_addons.py`; a shared fixture
+  (`tests/fixtures/addon_aliases.json`) keeps the two copies equal. See CONFIG.md.
+- **The graph seam** is three traits in `engram-graph` (`GraphRead`, `GraphWrite`,
+  `WriterStatus`) that `SqliteGraph` implements. Callers hold a `GraphClient`, a facade over
+  a private enum, and get one with `GraphClient::connect(&config, config_path)`, the single
+  place the selection is turned into a backend. A phase that adds an add-on adds an enum arm
+  and flips `is_compiled`; no caller changes. For sqlite the facade serves exactly what it served
+  before (fact lookup, keyword and semantic file recall, the sync protocol); `stats` and
+  `neighbors` are in the trait contract and the capability list, with no `GraphClient` caller yet.
+- **Loads, refuses with a hint.** A selected add-on that is unknown or not built in does not
+  make the config unloadable. `connect` returns `GraphError::AddonUnavailable` carrying an
+  operator hint; the graph leg of recall puts it in its leg status and the other legs still
+  answer; the sync exits non-zero; the daemon's graph job logs it and skips. The hint is
+  source-aware (CONFIG.md "An add-on that is not built in"): a Graphiti graph is never
+  pointed at `engram-graph-to-sqlite`, which copies only native `Engram*` graphs.
+- **`engram-app addons list [--json]`** prints the registry, the build's `compiled` flags and
+  the selection, and works with no config and no API token.
+- **Embed.** `engram-embed` is the `onnx` embed add-on, built behind the `embed-onnx` feature
+  (default on in `engram-app`; `install.sh` turns it off unless asked, because the prebuilt
+  onnxruntime needs a newer glibc than EL9 has). Nothing selects it from `engram.yaml`.
 
 ## 4b. The vector index (Qdrant) — OPTIONAL
 A second, independent index over the same `.md` store, for dense semantic search and

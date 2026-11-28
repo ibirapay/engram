@@ -331,7 +331,9 @@ The graph is a SQLite file, `~/.claude/index/graph.db`. The synchronizer records
 triples with confidence, preserves replaced claims as history, and excludes quarantined
 claims from recall. An install that still has the old Neo4j graph copies it once with
 `engram-graph-to-sqlite`, which is read-only on Neo4j and checks that every count matches
-before it reports success; then set `graph.backend: sqlite` (the default).
+before it reports success; then set `addons.graph: sqlite` (the default). `engram-app addons list`
+shows which graph add-on this build contains and which one the config selects; see
+[CONFIG.md](CONFIG.md#the-graph).
 
 See **[ARCHITECTURE.md](ARCHITECTURE.md)** for the full data flow and **[CONFIG.md](CONFIG.md)** for `engram.yaml`.
 
