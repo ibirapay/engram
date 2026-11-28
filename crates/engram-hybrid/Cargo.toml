@@ -4,6 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The Graphiti recall mode (`graphiti.rs`). Forwards to engram-graph's read side. The
+# mode is gated at run time on the add-on registry, so enabling it alone changes no
+# recall until the add-on is selectable.
+graphiti = ["engram-graph/graphiti"]
+
 [dependencies]
 engram-config = { path = "../engram-config" }
 engram-graph = { path = "../engram-graph" }
@@ -20,5 +26,6 @@ serde_json = "1"
 tokio = { version = "1", features = ["process", "time"] }
 
 [dev-dependencies]
+axum = "0.8"
 serde_yaml = "0.9"
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "time"] }

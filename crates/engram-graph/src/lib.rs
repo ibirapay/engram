@@ -296,22 +296,26 @@ impl GraphClient {
     /// [`GraphError::AddonUnavailable`] carrying the operator hint. The config itself
     /// still loads, so recall keeps answering from its other legs.
     pub fn connect(config: &Config, config_path: &std::path::Path) -> Result<Self, GraphError> {
-        Self::connect_selected(config.graph_selection(), config_path)
+        Self::connect_selected(&config.graph_selection(), config, config_path)
     }
 
-    /// [`GraphClient::connect`] for an already-resolved selection, so tests need no
-    /// process environment.
-    fn connect_selected(
-        selection: engram_config::GraphSelection,
+    /// [`GraphClient::connect`] for an already-resolved selection.
+    ///
+    /// A caller that resolved the selection to decide something (a capability gate, a
+    /// recall mode) connects with that same value instead of reading the environment a
+    /// second time; tests need no process environment.
+    pub fn connect_selected(
+        selection: &engram_config::GraphSelection,
+        config: &Config,
         config_path: &std::path::Path,
     ) -> Result<Self, GraphError> {
-        if let Some(hint) = selection_refusal(&selection) {
+        if let Some(hint) = selection_refusal(selection) {
             return Err(GraphError::AddonUnavailable(hint));
         }
         // `selection_refusal` is the one source of the operator text and refuses every
         // unknown name, so reaching here means the selection is a known, built add-on.
-        match selection.addon {
-            Ok(addon) => Self::open_addon(addon, config_path),
+        match &selection.addon {
+            Ok(addon) => Self::open_addon(*addon, config, config_path),
             Err(raw) => unreachable!(
                 "selection_refusal refuses the unknown graph add-on '{raw}' before this match"
             ),
@@ -320,9 +324,23 @@ impl GraphClient {
 
     /// Open a specific add-on, whatever the config selects. Private until a caller
     /// needs to choose a source and a target by flag.
-    fn open_addon(addon: GraphAddon, config_path: &std::path::Path) -> Result<Self, GraphError> {
+    fn open_addon(
+        addon: GraphAddon,
+        config: &Config,
+        config_path: &std::path::Path,
+    ) -> Result<Self, GraphError> {
+        // `config` is read by the Graphiti arm only.
+        #[cfg(not(feature = "graphiti"))]
+        let _ = config;
         match addon {
             GraphAddon::Sqlite => Self::open(&engram_paths::graph_db_path(config_path)),
+            #[cfg(feature = "graphiti")]
+            GraphAddon::Graphiti => Ok(Self {
+                backend: Backend::Graphiti(graphiti::GraphitiGraph::open(
+                    config,
+                    &engram_paths::graph_dir(),
+                )?),
+            }),
             other => Err(GraphError::AddonUnavailable(not_built(
                 other,
                 other.name(),
@@ -671,7 +689,8 @@ mod tests {
         ] {
             let (dir, path, config) = config_in_tempdir(yaml)?;
             let hint = refusal(GraphClient::connect_selected(
-                config.graph_selection_from(None),
+                &config.graph_selection_from(None),
+                &config,
                 &path,
             ));
             assert!(hint.contains(expect), "{yaml:?}: {hint:?}");
@@ -719,7 +738,8 @@ mod tests {
             ),
         ] {
             let hint = refusal(GraphClient::connect_selected(
-                config.graph_selection_from(Some(env)),
+                &config.graph_selection_from(Some(env)),
+                &config,
                 &path,
             ));
             assert_eq!(hint, expect, "ENGRAM_GRAPH_BACKEND={env}");
@@ -743,7 +763,8 @@ mod tests {
     fn an_unknown_selection_names_the_known_addons() -> TestResult {
         let (dir, path, config) = config_in_tempdir("graph: {backend: sqlite}\n")?;
         let hint = refusal(GraphClient::connect_selected(
-            config.graph_selection_from(Some("memgraph")),
+            &config.graph_selection_from(Some("memgraph")),
+            &config,
             &path,
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -762,7 +783,8 @@ mod tests {
     fn the_legacy_graph_backend_hints_are_exact() -> TestResult {
         let (dir, path, config) = config_in_tempdir("graph: {backend: native}\n")?;
         let hint = refusal(GraphClient::connect_selected(
-            config.graph_selection_from(None),
+            &config.graph_selection_from(None),
+            &config,
             &path,
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -775,7 +797,8 @@ mod tests {
 
         let (dir, path, config) = config_in_tempdir("graph: {backend: graphiti_compat}\n")?;
         let hint = refusal(GraphClient::connect_selected(
-            config.graph_selection_from(None),
+            &config.graph_selection_from(None),
+            &config,
             &path,
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -795,7 +818,8 @@ mod tests {
     fn the_default_selection_opens_the_sqlite_graph_next_to_the_config() -> TestResult {
         // No `graph` block at all, and a selection pinned by the (absent) environment.
         let (dir, path, config) = config_in_tempdir("backend: ollama\n")?;
-        let client = GraphClient::connect_selected(config.graph_selection_from(None), &path)?;
+        let client =
+            GraphClient::connect_selected(&config.graph_selection_from(None), &config, &path)?;
         assert_eq!(client.addon(), GraphAddon::Sqlite);
         assert!(client.supports(Capability::ScopeSlug));
         assert!(client.supports(Capability::NativeWrite));

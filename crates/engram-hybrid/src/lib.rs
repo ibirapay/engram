@@ -1,10 +1,15 @@
 //! Recall orchestration: the keyword, vector and graph legs, and their fusion.
 //!
 //! The graph leg reads the SQLite native graph (the `sqlite` graph add-on); the keyword
-//! leg reads the persistent keyword index; the vector leg reads Qdrant.
+//! leg reads the persistent keyword index; the vector leg reads Qdrant. With the
+//! `graphiti` feature the Graphiti add-on can replace the fusion with its own ranking
+//! (see [`graphiti`]).
+
+#[cfg(feature = "graphiti")]
+mod graphiti;
 
 use engram_config::Config;
-use engram_graph::{GraphClient, GraphError};
+use engram_graph::{Capability, GraphAddon, GraphClient, GraphError};
 use engram_models::OpenAiCompatibleClient;
 use engram_retrieval::index::KeywordIndex;
 use engram_retrieval::{bm25, rrf, rrf_weighted};
@@ -128,6 +133,31 @@ async fn recall_with_config(
     recall_with_backend(config, config_path, tenant, slug, query, k, Mode::Full).await
 }
 
+/// Everything a recall reads from the process rather than from its arguments: the
+/// graph selection (`ENGRAM_GRAPH_BACKEND`), the operator's store pin and, with the
+/// `graphiti` feature, where the add-on's interpreter and script are.
+///
+/// Resolved once per recall and passed down, so a test builds one with temp paths
+/// instead of setting process-global variables (`set_var` is unsafe in edition 2024,
+/// and every test would race on it).
+struct RecallEnv {
+    selection: engram_config::GraphSelection,
+    pinned_slug: Option<String>,
+    #[cfg(feature = "graphiti")]
+    graphiti: graphiti::GraphitiPaths,
+}
+
+impl RecallEnv {
+    fn from_process(config: &Config) -> Self {
+        Self {
+            selection: config.graph_selection(),
+            pinned_slug: engram_paths::pinned_slug(),
+            #[cfg(feature = "graphiti")]
+            graphiti: graphiti::GraphitiPaths::resolve(),
+        }
+    }
+}
+
 async fn recall_with_backend(
     config: Config,
     config_path: &Path,
@@ -136,6 +166,21 @@ async fn recall_with_backend(
     query: &str,
     k: usize,
     mode: Mode,
+) -> Result<Output, String> {
+    let env = RecallEnv::from_process(&config);
+    recall_with_backend_in(config, config_path, tenant, slug, query, k, mode, &env).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recall_with_backend_in(
+    config: Config,
+    config_path: &Path,
+    tenant: &Tenant,
+    slug: &str,
+    query: &str,
+    k: usize,
+    mode: Mode,
+    env: &RecallEnv,
 ) -> Result<Output, String> {
     // Authorise before reading anything. `graph_scope` refuses a slug this
     // tenant does not own, which is the one place operator input (`--slug`)
@@ -156,8 +201,20 @@ async fn recall_with_backend(
         )
     })?;
     let mut legs = HashMap::new();
-    let keyword = keyword_leg(config_path, &store, slug, query, k * 2, &mut legs)?;
-    let vector = {
+    // The Graphiti add-on returns its own ordering, so the local legs are suppressed
+    // and the fusion is skipped. The registry is the one gate: `is_compiled()` stays
+    // false until the add-on is selectable, and the body is absent without the feature.
+    let graphiti_mode = graphiti_mode(mode, &env.selection);
+    let keyword = if graphiti_mode {
+        legs.insert("keyword".into(), GRAPHITI_LEG_DISABLED.into());
+        Vec::new()
+    } else {
+        keyword_leg(config_path, &store, slug, query, k * 2, &mut legs)?
+    };
+    let vector = if graphiti_mode {
+        legs.insert("vector".into(), GRAPHITI_LEG_DISABLED.into());
+        Vec::new()
+    } else {
         // In fast mode the vector leg gets its OWN, tighter deadline.
         //
         // The hook wraps this entire call in `recall.inject.timeout_ms`, so a
@@ -174,12 +231,34 @@ async fn recall_with_backend(
             .then(|| Duration::from_millis(config.recall.inject.timeout_ms.max(250) * 2 / 5));
         vector_leg(&config, tenant, query, slug, k * 2, &mut legs, leg_budget).await
     };
-    let graph_limit = k * 2;
+    let graph_limit = if graphiti_mode { k } else { k * 2 };
     let graph = match mode {
-        Mode::Full => native_leg(&config, config_path, &scope, query, graph_limit, &mut legs).await,
-        Mode::Fast => fast_graph_leg(&config, config_path, &scope, query, &mut legs).await,
+        Mode::Full => {
+            full_graph_leg(
+                &config,
+                config_path,
+                env,
+                graphiti_mode,
+                &scope,
+                query,
+                graph_limit,
+                &mut legs,
+            )
+            .await
+        }
+        Mode::Fast => fast_graph_leg(&config, config_path, env, &scope, query, &mut legs).await,
     };
-    let ranked: Vec<String> = {
+    // Fail closed. In this mode the ordering IS the product; a failed leg that fell
+    // through to an empty ranking would look like "no matches".
+    if graphiti_mode && !graphiti_leg_succeeded(&legs) {
+        return Err(format!(
+            "Graphiti recall is unavailable: {}",
+            legs.get("graph").map(String::as_str).unwrap_or("unknown")
+        ));
+    }
+    let ranked: Vec<String> = if graphiti_mode {
+        graph.files.clone()
+    } else {
         // Weights and the RRF constant come from config; they were hardcoded to
         // equal weighting and 60.0 while engram.yaml documented both. The order
         // of the rankings below must match the weight lookup.
@@ -373,6 +452,58 @@ async fn vector_leg(
     }
 }
 
+/// `legs["keyword"]` and `legs["vector"]` in Graphiti mode.
+const GRAPHITI_LEG_DISABLED: &str = "disabled: the graphiti add-on returns Graphiti's own ordering";
+
+/// `legs["graph"]` when the Graphiti leg answered.
+const GRAPHITI_LEG_OK: &str = "graphiti";
+
+/// Whether this recall is the Graphiti add-on's: full recall, Graphiti selected, and
+/// this binary has it. `is_compiled()` rather than `cfg!` keeps the add-on registry the
+/// one gate; the feature only decides whether the code below exists.
+#[cfg(feature = "graphiti")]
+fn graphiti_mode(mode: Mode, selection: &engram_config::GraphSelection) -> bool {
+    mode == Mode::Full
+        && selection.addon == Ok(GraphAddon::Graphiti)
+        && GraphAddon::Graphiti.is_compiled()
+}
+
+#[cfg(not(feature = "graphiti"))]
+fn graphiti_mode(_mode: Mode, _selection: &engram_config::GraphSelection) -> bool {
+    false
+}
+
+fn graphiti_leg_succeeded(legs: &HashMap<String, String>) -> bool {
+    legs.get("graph").map(String::as_str) == Some(GRAPHITI_LEG_OK)
+}
+
+/// Whether a read that scopes by tenant only may serve this scope. Tenanted, the
+/// group IS the isolation boundary. Untenanted, the legacy graph is ONE group built
+/// from the pinned store, so any other store would be handed another project's facts.
+fn tenant_scope_allows(config: &Config, pinned: Option<&str>, scope: &GraphScope) -> bool {
+    config.tenancy_enabled() || pinned == Some(scope.slug())
+}
+
+/// Why the fast fact read must not run for `addon`, or `None`. Only an add-on that
+/// scopes by tenant alone (no `scope:slug`) can leak across stores, so only it is
+/// guarded; the caller has already checked that the add-on is built in.
+fn fast_scope_refusal(
+    addon: GraphAddon,
+    config: &Config,
+    pinned: Option<&str>,
+    scope: &GraphScope,
+) -> Option<String> {
+    (!addon.supports(Capability::ScopeSlug) && !tenant_scope_allows(config, pinned, scope)).then(
+        || {
+            format!(
+                "fast: the {} add-on scopes by tenant only; untenanted, its facts serve only \
+                 the pinned store",
+                addon.name()
+            )
+        },
+    )
+}
+
 /// Entity-ish words for the graph lookup: 4+ chars, case-insensitively deduped.
 /// The cap is generous on purpose: at 6, prose prompts spent it on filler words
 /// ("that", "when") and the real entity further in was never looked up. Every
@@ -391,15 +522,39 @@ fn graph_query_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
-async fn native_leg(
+/// The full-recall graph leg: the Graphiti child in Graphiti mode, the selected
+/// add-on's native reads otherwise.
+#[allow(clippy::too_many_arguments)]
+async fn full_graph_leg(
     config: &Config,
     config_path: &Path,
+    env: &RecallEnv,
+    graphiti_mode: bool,
     scope: &GraphScope,
     query: &str,
     k: usize,
     legs: &mut HashMap<String, String>,
 ) -> GraphLeg {
-    let client = match GraphClient::connect(config, config_path) {
+    #[cfg(feature = "graphiti")]
+    if graphiti_mode {
+        return graphiti::recall_leg(config, config_path, scope, &env.graphiti, query, k, legs)
+            .await;
+    }
+    // Without the feature `graphiti_mode` is always false.
+    let _ = graphiti_mode;
+    native_leg(config, config_path, env, scope, query, k, legs).await
+}
+
+async fn native_leg(
+    config: &Config,
+    config_path: &Path,
+    env: &RecallEnv,
+    scope: &GraphScope,
+    query: &str,
+    k: usize,
+    legs: &mut HashMap<String, String>,
+) -> GraphLeg {
+    let client = match GraphClient::connect_selected(&env.selection, config, config_path) {
         Ok(client) => client,
         // The hint is the whole message: it names the add-on and what to do.
         Err(GraphError::AddonUnavailable(hint)) => {
@@ -479,10 +634,11 @@ async fn native_leg(
 }
 
 /// One graph query for facts about the query's tokens, no ranking, no child
-/// process: one fact query against the SQLite graph.
+/// process: one fact query against the selected add-on's graph.
 async fn fast_graph_leg(
     config: &Config,
     config_path: &Path,
+    env: &RecallEnv,
     scope: &GraphScope,
     query: &str,
     legs: &mut HashMap<String, String>,
@@ -493,7 +649,17 @@ async fn fast_graph_leg(
         legs.insert("graph".into(), "fast: no usable query tokens".into());
         return leg;
     }
-    let client = match GraphClient::connect(config, config_path) {
+    // Before connecting: a refused read opens no transport and reads no password. An
+    // add-on this build lacks falls through, so `connect_selected` still says how to
+    // get it.
+    if let Ok(addon) = &env.selection.addon
+        && addon.is_compiled()
+        && let Some(why) = fast_scope_refusal(*addon, config, env.pinned_slug.as_deref(), scope)
+    {
+        legs.insert("graph".into(), why);
+        return leg;
+    }
+    let client = match GraphClient::connect_selected(&env.selection, config, config_path) {
         Ok(client) => client,
         Err(GraphError::AddonUnavailable(hint)) => {
             legs.insert("graph".into(), hint);
@@ -504,8 +670,22 @@ async fn fast_graph_leg(
             return leg;
         }
     };
+    fast_facts(&client, scope, &tokens, config, legs, &mut leg).await;
+    leg
+}
+
+/// The fast path's one fact query, on whatever client the caller holds (so a test can
+/// hand it a Graphiti client over a fake Cypher endpoint).
+async fn fast_facts(
+    client: &GraphClient,
+    scope: &GraphScope,
+    tokens: &[String],
+    config: &Config,
+    legs: &mut HashMap<String, String>,
+    leg: &mut GraphLeg,
+) {
     let facts = client
-        .native_facts_for_tokens(scope, &tokens, config.recall.inject.max_facts.max(1))
+        .native_facts_for_tokens(scope, tokens, config.recall.inject.max_facts.max(1))
         .await;
     match facts {
         Ok(mut facts) => {
@@ -518,7 +698,6 @@ async fn fast_graph_leg(
             legs.insert("graph".into(), format!("fast: {error}"));
         }
     }
-    leg
 }
 
 async fn embed_query(config: &Config, query: &str) -> Result<Vec<f32>, String> {
@@ -762,6 +941,151 @@ mod tests {
                 "{yaml}"
             );
         }
+    }
+
+    /// A `RecallEnv` over an explicit selection: no process environment, no pin, and
+    /// (with the feature) Graphiti paths that do not exist, so a test that wrongly
+    /// reached the add-on fails loudly instead of touching the host.
+    fn recall_env(graph_yaml: &str, pinned: Option<&str>) -> RecallEnv {
+        RecallEnv {
+            selection: config(graph_yaml).graph_selection_from(None),
+            pinned_slug: pinned.map(str::to_string),
+            #[cfg(feature = "graphiti")]
+            graphiti: graphiti::GraphitiPaths {
+                python: PathBuf::from("/nonexistent/engram-test/venv/bin/python"),
+                script: PathBuf::from("/nonexistent/engram-test/memory_graph_recall.py"),
+            },
+        }
+    }
+
+    /// Recall over one stored memory, with the environment handed in.
+    async fn recall_in(label: &str, yaml: &str, env: &RecallEnv, mode: Mode) -> Output {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-hybrid-env-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let store = dir.join("projects/-test/memory");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join("reference_qdrant.md"),
+            "---\nname: qdrant-notes\ndescription: the vector store\n---\nQdrant holds the embedding collection.\n",
+        )
+        .unwrap();
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(
+            &config_path,
+            format!("{yaml}\nvector_store: {{enabled: false}}\n"),
+        )
+        .unwrap();
+        let output = recall_with_backend_in(
+            config(&format!("{yaml}\nvector_store: {{enabled: false}}\n")),
+            &config_path,
+            &legacy_tenant(),
+            "-test",
+            "qdrant embedding collection",
+            4,
+            mode,
+            env,
+        )
+        .await
+        .expect("recall over an unavailable graph add-on must not fail");
+        std::fs::remove_dir_all(&dir).ok();
+        output
+    }
+
+    /// The graph selection is the environment's, not re-read from the process: a
+    /// `RecallEnv` that says `kuzu` wins over a config that says `sqlite`.
+    #[tokio::test]
+    async fn the_graph_selection_comes_from_the_recall_env() {
+        let env = recall_env("addons: {graph: kuzu}\n", None);
+        for mode in [Mode::Fast, Mode::Full] {
+            let output = recall_in("seam", "graph: {backend: sqlite}", &env, mode).await;
+            assert_eq!(
+                output.legs["graph"],
+                "unknown graph add-on 'kuzu' (known: sqlite, neo4j, graphiti)"
+            );
+            assert_eq!(output.legs["keyword"], "ok");
+        }
+    }
+
+    #[test]
+    fn tenant_scope_allows_only_tenanted_or_pinned() {
+        let untenanted = config("backend: ollama\n");
+        let tenanted = config("tenants:\n  work:\n    slugs: ['-test']\n    vault: /vaults/work\n");
+        let scope = GraphScope::unchecked("canonical", "-test");
+
+        // untenanted: only the pinned store
+        assert!(!tenant_scope_allows(&untenanted, None, &scope));
+        assert!(!tenant_scope_allows(&untenanted, Some("-other"), &scope));
+        assert!(tenant_scope_allows(&untenanted, Some("-test"), &scope));
+        // tenanted: the group is the boundary, pinned or not
+        assert!(tenant_scope_allows(&tenanted, None, &scope));
+        assert!(tenant_scope_allows(&tenanted, Some("-other"), &scope));
+    }
+
+    /// The fail-closed check keys on the exact success marker, so a leg that recorded
+    /// any reason (or nothing) fails the recall.
+    #[test]
+    fn only_the_exact_marker_counts_as_a_successful_graphiti_leg() {
+        let legs = |value: Option<&str>| {
+            let mut legs = HashMap::new();
+            if let Some(value) = value {
+                legs.insert("graph".to_string(), value.to_string());
+            }
+            legs
+        };
+        assert!(graphiti_leg_succeeded(&legs(Some("graphiti"))));
+        assert!(!graphiti_leg_succeeded(&legs(Some(
+            "graphiti: timed out after 300ms"
+        ))));
+        assert!(!graphiti_leg_succeeded(&legs(Some("ok"))));
+        assert!(!graphiti_leg_succeeded(&legs(None)));
+    }
+
+    /// Only an add-on that scopes by tenant alone is guarded, and the refusal names it.
+    #[test]
+    fn the_tenant_only_guard_applies_to_graphiti_and_not_to_sqlite() {
+        let untenanted = config("backend: ollama\n");
+        let tenanted = config("tenants:\n  work:\n    slugs: ['-test']\n    vault: /vaults/work\n");
+        let scope = GraphScope::unchecked("canonical", "-test");
+
+        assert_eq!(
+            fast_scope_refusal(GraphAddon::Graphiti, &untenanted, Some("-other"), &scope),
+            Some(
+                "fast: the graphiti add-on scopes by tenant only; untenanted, its facts serve \
+                 only the pinned store"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            fast_scope_refusal(GraphAddon::Graphiti, &untenanted, None, &scope),
+            fast_scope_refusal(GraphAddon::Graphiti, &untenanted, Some("-other"), &scope),
+        );
+        assert_eq!(
+            fast_scope_refusal(GraphAddon::Graphiti, &untenanted, Some("-test"), &scope),
+            None
+        );
+        assert_eq!(
+            fast_scope_refusal(GraphAddon::Graphiti, &tenanted, None, &scope),
+            None
+        );
+        // sqlite scopes by slug as well, so the pin is irrelevant to it
+        assert_eq!(
+            fast_scope_refusal(GraphAddon::Sqlite, &untenanted, None, &scope),
+            None
+        );
+    }
+
+    /// Without the feature there is no Graphiti mode, whatever is selected.
+    #[tokio::test]
+    #[cfg(not(feature = "graphiti"))]
+    async fn without_the_feature_a_graphiti_selection_never_enters_the_mode() {
+        let env = recall_env("addons: {graph: graphiti}\n", None);
+        assert!(!graphiti_mode(Mode::Full, &env.selection));
+        let output = recall_in("nofeat", "addons: {graph: graphiti}", &env, Mode::Full).await;
+        assert!(output.legs["graph"].contains("not built into this engram"));
+        assert_eq!(output.legs["keyword"], "ok");
     }
 
     /// A slow embedding endpoint must not cost the prompt its local results.
@@ -1161,6 +1485,205 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// The Graphiti mode's seams, which need the feature (the leg itself is tested in
+/// `graphiti.rs`). Nothing here reaches a graphiti selection through `recall`,
+/// `recall_fast` or `GraphClient::connect`: those read HOME, `NEO4J_*` and `.env`.
+#[cfg(all(test, feature = "graphiti"))]
+mod graphiti_mode_tests {
+    use super::*;
+    use axum::extract::State;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use engram_graph::graphiti::GraphitiGraph;
+    use engram_graph::neo4j::CypherHttp;
+    use std::sync::{Arc, Mutex};
+
+    type Seen = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+    fn config(yaml: &str) -> Config {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    /// A fake Neo4j transaction endpoint on `127.0.0.1:0` answering every statement
+    /// with `reply`. It never touches a real database.
+    async fn fake_cypher(reply: serde_json::Value) -> (CypherHttp, Seen) {
+        #[derive(Clone)]
+        struct Fake {
+            seen: Seen,
+            reply: serde_json::Value,
+        }
+        async fn handle(
+            State(fake): State<Fake>,
+            Json(body): Json<serde_json::Value>,
+        ) -> Json<serde_json::Value> {
+            let statement = &body["statements"][0];
+            fake.seen.lock().unwrap().push((
+                statement["statement"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                statement["parameters"].clone(),
+            ));
+            Json(fake.reply)
+        }
+        let seen: Seen = Arc::default();
+        let app = Router::new()
+            .route("/db/neo4j/tx/commit", post(handle))
+            .with_state(Fake {
+                seen: seen.clone(),
+                reply,
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/db/neo4j/tx/commit",
+            listener.local_addr().unwrap()
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let cypher =
+            CypherHttp::new(url, "u".into(), "p".into(), Some(Duration::from_secs(5))).unwrap();
+        (cypher, seen)
+    }
+
+    fn client(cypher: CypherHttp) -> GraphClient {
+        GraphitiGraph::with_transport(cypher, PathBuf::from("/nonexistent/state")).into()
+    }
+
+    fn tokens(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    /// The fast fact query runs on the Graphiti client: it asks the Cypher endpoint
+    /// for the tokens in the tenant's group, then sorts and dedups what comes back.
+    #[tokio::test]
+    async fn fast_facts_on_graphiti_ask_the_cypher_endpoint() {
+        let (cypher, seen) = fake_cypher(serde_json::json!({
+            "results": [{"columns": ["fact"], "data": [
+                {"row": ["unbound runs on gateway"], "meta": []},
+                {"row": ["adguard forwards to unbound"], "meta": []},
+                {"row": ["unbound runs on gateway"], "meta": []}
+            ]}],
+            "errors": []
+        }))
+        .await;
+        let client = client(cypher);
+        let scope = GraphScope::unchecked("homelab", "-root");
+        let mut legs = HashMap::new();
+        let mut leg = GraphLeg::empty();
+        fast_facts(
+            &client,
+            &scope,
+            &tokens(&["unbound", "gateway"]),
+            &config("recall: {inject: {max_facts: 5}}\n"),
+            &mut legs,
+            &mut leg,
+        )
+        .await;
+
+        assert_eq!(legs["graph"], "fast facts");
+        assert_eq!(
+            leg.loose_facts,
+            vec!["adguard forwards to unbound", "unbound runs on gateway"]
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one fact query, nothing else");
+        let (statement, parameters) = &seen[0];
+        assert!(statement.contains("$tenant"), "{statement}");
+        assert!(!statement.contains("$slug"), "{statement}");
+        assert_eq!(
+            *parameters,
+            serde_json::json!({"names": ["unbound", "gateway"], "lim": 5, "tenant": "homelab"})
+        );
+    }
+
+    /// A database error is a visible `fast:` leg, not an empty "ok".
+    #[tokio::test]
+    async fn a_fast_fact_error_is_reported_in_the_leg() {
+        let (cypher, _) = fake_cypher(serde_json::json!({
+            "results": [],
+            "errors": [{"code": "Neo.ClientError.Statement.SyntaxError", "message": "boom"}]
+        }))
+        .await;
+        let client = client(cypher);
+        let scope = GraphScope::unchecked("homelab", "-root");
+        let mut legs = HashMap::new();
+        let mut leg = GraphLeg::empty();
+        fast_facts(
+            &client,
+            &scope,
+            &tokens(&["unbound"]),
+            &config("backend: ollama\n"),
+            &mut legs,
+            &mut leg,
+        )
+        .await;
+        assert!(legs["graph"].starts_with("fast: "), "{:?}", legs["graph"]);
+        assert!(legs["graph"].contains("boom"), "{:?}", legs["graph"]);
+        assert!(leg.loose_facts.is_empty());
+    }
+
+    /// The mode is gated on the registry, not on the feature: while the add-on is not
+    /// selectable (`is_compiled()` false) a Graphiti selection takes the not-built
+    /// path, the local legs run and the (nonexistent) interpreter is never touched.
+    /// The end-to-end mode tests arrive with the registry row.
+    #[tokio::test]
+    async fn the_mode_waits_for_the_registry() {
+        let selection = config("addons: {graph: graphiti}\n").graph_selection_from(None);
+        assert_eq!(
+            graphiti_mode(Mode::Full, &selection),
+            GraphAddon::Graphiti.is_compiled()
+        );
+        assert!(!graphiti_mode(Mode::Fast, &selection), "fast has no mode");
+        let other = config("addons: {graph: sqlite}\n").graph_selection_from(None);
+        assert!(!graphiti_mode(Mode::Full, &other));
+        if GraphAddon::Graphiti.is_compiled() {
+            return;
+        }
+        let env = RecallEnv {
+            selection,
+            pinned_slug: None,
+            graphiti: graphiti::GraphitiPaths {
+                python: PathBuf::from("/nonexistent/engram-test/venv/bin/python"),
+                script: PathBuf::from("/nonexistent/engram-test/memory_graph_recall.py"),
+            },
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "engram-hybrid-mode-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let store = dir.join("projects/-test/memory");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join("reference_qdrant.md"),
+            "---\nname: qdrant-notes\ndescription: the vector store\n---\nQdrant holds the embedding collection.\n",
+        )
+        .unwrap();
+        let config_path = dir.join("engram.yaml");
+        let yaml = "addons: {graph: graphiti}\nvector_store: {enabled: false}\n";
+        std::fs::write(&config_path, yaml).unwrap();
+        let tenant = Tenant::resolve(&config("backend: ollama\n"), None).unwrap();
+        let output = recall_with_backend_in(
+            config(yaml),
+            &config_path,
+            &tenant,
+            "-test",
+            "qdrant embedding collection",
+            4,
+            Mode::Full,
+            &env,
+        )
+        .await
+        .expect("an unbuilt add-on degrades; it does not fail the recall");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            output.legs["graph"].contains("not built into this engram"),
+            "{:?}",
+            output.legs["graph"]
+        );
+        assert_eq!(output.legs["keyword"], "ok");
     }
 }
 

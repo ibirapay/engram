@@ -624,6 +624,7 @@ dependencies = [
 name = "engram-hybrid"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "engram-config",
  "engram-graph",
  "engram-models",

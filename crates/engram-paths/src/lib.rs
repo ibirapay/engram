@@ -45,6 +45,22 @@ pub fn graph_dir() -> PathBuf {
     engram_home().join("graph")
 }
 
+/// The interpreter that runs the Graphiti add-on's Python (`memory_graph_recall.py`
+/// and the writer): `ENGRAM_GRAPH_PYTHON` when non-empty, else the add-on venv at
+/// `<graph dir>/venv/bin/python`. There is deliberately no `python3` fallback: the
+/// add-on's packages live in that venv and nowhere else.
+pub fn graph_python() -> PathBuf {
+    graph_python_in(non_empty_env("ENGRAM_GRAPH_PYTHON"), &graph_dir())
+}
+
+/// [`graph_python`] with the override and the graph directory passed in.
+fn graph_python_in(override_: Option<String>, graph_dir: &Path) -> PathBuf {
+    match override_ {
+        Some(python) => PathBuf::from(python),
+        None => graph_dir.join("venv/bin/python"),
+    }
+}
+
 /// The vector directory — the Qdrant-side venv and helpers.
 pub fn vector_dir() -> PathBuf {
     if let Some(dir) = non_empty_env("ENGRAM_VECTOR") {
@@ -475,12 +491,41 @@ mod tests {
             "ENGRAM_BIN",
             "ENGRAM_CONFIG",
             "ENGRAM_GRAPH",
+            "ENGRAM_GRAPH_PYTHON",
             "ENGRAM_VECTOR",
             "CLAUDE_MEMORY_SLUG",
         ] {
             unsafe { std::env::remove_var(key) };
         }
         unsafe { std::env::set_var("HOME", "/home/tester") };
+    }
+
+    #[test]
+    fn the_graph_interpreter_is_the_override_or_the_add_on_venv() {
+        let dir = Path::new("/opt/engram/graph");
+        assert_eq!(
+            graph_python_in(None, dir),
+            PathBuf::from("/opt/engram/graph/venv/bin/python")
+        );
+        assert_eq!(
+            graph_python_in(Some("/srv/py/bin/python".into()), dir),
+            PathBuf::from("/srv/py/bin/python")
+        );
+
+        let _g = env_lock();
+        clear();
+        assert_eq!(
+            graph_python(),
+            PathBuf::from("/home/tester/.claude/graph/venv/bin/python")
+        );
+        unsafe { std::env::set_var("ENGRAM_GRAPH", "/opt/g") };
+        assert_eq!(graph_python(), PathBuf::from("/opt/g/venv/bin/python"));
+        // an empty override is no override
+        unsafe { std::env::set_var("ENGRAM_GRAPH_PYTHON", "  ") };
+        assert_eq!(graph_python(), PathBuf::from("/opt/g/venv/bin/python"));
+        unsafe { std::env::set_var("ENGRAM_GRAPH_PYTHON", "/x/python") };
+        assert_eq!(graph_python(), PathBuf::from("/x/python"));
+        clear();
     }
 
     #[test]
