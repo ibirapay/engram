@@ -116,6 +116,32 @@ def test_selection_cases_match_the_fixture():
         check(f"{name}: no env mapping reads no override", addons.graph_source(cfg) == "env", False)
 
 
+def test_unloadable_cases_match_the_fixture():
+    """Rust refuses to load these (`addons: sqlite`, `addons: {graph: 3}`): Python must
+    report the same as an error, not read them as unset. Same rows as the Rust test."""
+    cases = FIXTURE["unloadable_cases"]
+    assert len(cases) >= 20, len(cases)
+    for case in cases:
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        name = case["name"]
+        error = addons.config_error(cfg)
+        check(f"{name}: config_error is reported", bool(error), True)
+        refusal = addons.graph_refusal(cfg, {})
+        check(f"{name}: graph_refusal refuses", bool(refusal) and "does not load" in refusal, True)
+        # ... even when the environment names sqlite: Rust cannot load the file anyway.
+        check(f"{name}: env sqlite does not rescue it",
+              bool(addons.graph_refusal(cfg, {"ENGRAM_GRAPH_BACKEND": "sqlite"})), True)
+    # Every selection row loads in Rust, so none is an error here.
+    for case in FIXTURE["selection_cases"]:
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        check(f"{case['name']}: loads", addons.config_error(cfg), None)
+    for cfg in ({}, None, {"addons": None}, {"addons": {}}, {"addons": {"graph": None}},
+                {"addons": {"graph": "sqlite", "wiki": 3}}, {"graph": {}}, {"graph": None},
+                {"graph": {"backend": "native"}}, {"graph": {"backend": "graphiti_compat"}},
+                {"addons": {"graph": "neo4j"}, "graph": {"backend": "sqlite"}}):
+        check(f"valid {cfg!r}", addons.config_error(cfg), None)
+
+
 def test_degenerate_configs_resolve_to_the_default():
     for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"graph": 7}},
                 {"graph": None}, {"graph": "x"}, {"graph": {}}, {"graph": {"backend": None}}):
@@ -273,6 +299,15 @@ def test_daemon_task_graph_refuses_a_non_sqlite_selection(claude):
     check("unknown returns False", result, False)
     assert "unknown graph add-on 'kuzu'" in text, text
 
+    # A config Rust refuses to load (addons: sqlite, addons: {graph: 3}) is an error, not
+    # "unset": the sqlite sync must not run.
+    for body in ("addons: sqlite\n", "addons:\n  graph: 3\n", "addons: [graph]\n"):
+        result, text = task("backend: ollama\n" + body)
+        check(f"{body.strip()!r} returns False", result, False)
+        assert "engram.yaml does not load" in text and "addons" in text, text
+    result, text = task("backend: ollama\naddons: sqlite\n", env="sqlite")
+    check("malformed addons is not rescued by env sqlite", result, False)
+
     check("nothing was run", ran, [])
 
 
@@ -359,6 +394,37 @@ def test_atlas_reads_and_writes_the_selection_where_the_config_keeps_it(claude):
               (saved.get("addons") or {}).get("graph") in (None, ""), True)
 
 
+def test_atlas_shows_a_malformed_addons_block_as_an_error(claude):
+    """The Rust API is down (the Python fallback answers) and the file has an addons block
+    Rust refuses to load: the editor response carries the error and saving is refused."""
+    atlas = load_atlas(claude, "atlas_api_malformed_test")
+
+    def rust_down(*a, **k):
+        raise OSError("rust api down")
+    atlas._rust_json = rust_down
+    base_cfg = "backend: llama_cpp\nllama_cpp: {url: 'http://ai/v1', model: q}\n"
+    patch = {"config": {"backend": "llama_cpp",
+                        "llama_cpp": {"url": "http://ai/v1", "model": "q", "timeout_seconds": 600},
+                        "embed": {"provider": "", "url": "", "model": "", "dim": 8},
+                        "graph": {"backend": "sqlite"}}}
+    for body in ("addons: sqlite\n", "addons: {graph: 3}\n"):
+        write_config(claude, base_cfg + body)
+        shown = atlas.atlas_config()
+        assert shown.get("error") and "addons" in shown["error"], (body, shown.get("error"))
+        before = (claude / "engram.yaml").read_text()
+        for call, args in ((atlas.atlas_config_validate, (patch,)),
+                           (atlas.atlas_config_save, (dict(patch, revision=shown["revision"]),))):
+            try:
+                call(*args)
+            except Exception as error:   # HTTPException is a plain Exception in the stub
+                assert "does not load" in str(error), error
+            else:
+                FAILURES.append(f"{body.strip()!r}: {call.__name__} accepted a config Rust cannot load")
+        check(f"{body.strip()!r}: the file was not rewritten", (claude / "engram.yaml").read_text(), before)
+    write_config(claude, base_cfg + "addons: {graph: sqlite}\n")
+    check("a valid config shows no error", "error" in atlas.atlas_config(), False)
+
+
 def test_atlas_falls_back_when_the_installed_bin_predates_the_module(home):
     claude = install(home, with_addons=False)
     sys.modules.pop("engram_addons", None)
@@ -382,6 +448,7 @@ def test_atlas_falls_back_when_the_installed_bin_predates_the_module(home):
 def main():
     test_tables_match_the_fixture()
     test_selection_cases_match_the_fixture()
+    test_unloadable_cases_match_the_fixture()
     test_degenerate_configs_resolve_to_the_default()
     test_shipped_example_selects_sqlite()
     test_refusal_wording_is_source_aware()
@@ -391,6 +458,7 @@ def main():
         test_daemon_honours_addons_graph(claude)
         test_daemon_task_graph_refuses_a_non_sqlite_selection(claude)
         test_atlas_reads_and_writes_the_selection_where_the_config_keeps_it(claude)
+        test_atlas_shows_a_malformed_addons_block_as_an_error(claude)
         # Last: it removes engram_addons.py from the installed copy.
         test_atlas_falls_back_when_the_installed_bin_predates_the_module(home)
     if FAILURES:

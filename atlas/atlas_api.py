@@ -384,6 +384,11 @@ def _config_path() -> Path:
     return base.memory_ai.CONFIG_PATH
 
 
+def _addons_error(cfg: dict) -> str:
+    """Why Rust refuses to load this config's `addons:` block ("" when it loads)."""
+    return (_addons.config_error(cfg) if _addons and hasattr(_addons, "config_error") else None) or ""
+
+
 def _config_revision() -> str:
     try:
         return hashlib.sha256(_config_path().read_bytes()).hexdigest()[:16]
@@ -793,8 +798,13 @@ def atlas_config():
     except (OSError, ValueError, urllib.error.URLError):
         pass
     cfg = base.memory_ai.load()
-    return {"path": str(_config_path()), "revision": _config_revision(), "config": _redact(cfg),
-            "editable": _editable_config(cfg), "readOnly": False}
+    result = {"path": str(_config_path()), "revision": _config_revision(), "config": _redact(cfg),
+              "editable": _editable_config(cfg), "readOnly": False}
+    error = _addons_error(cfg)
+    if error:
+        # Rust cannot load this file; show why instead of an editor that looks healthy.
+        result["error"] = error
+    return result
 
 
 @app.post("/api/atlas/config/validate")
@@ -803,7 +813,10 @@ def atlas_config_validate(payload: dict = Body(...)):
         return _atlas_config_result(_rust_json("/api/v1/config/editor/validate", payload, "POST"))
     except (OSError, ValueError, urllib.error.URLError):
         pass
-    editable, reindex = _validate_config_patch(payload.get("config", {}), base.memory_ai.load())
+    current = base.memory_ai.load()
+    if _addons_error(current):
+        raise HTTPException(400, "engram.yaml does not load: %s; fix it by hand first" % _addons_error(current))
+    editable, reindex = _validate_config_patch(payload.get("config", {}), current)
     return {"valid": True, "config": editable, "requiresReindex": reindex}
 
 
@@ -815,7 +828,10 @@ def atlas_config_save(payload: dict = Body(...)):
         pass
     if payload.get("revision") != _config_revision():
         raise HTTPException(409, "configuration changed on disk; reload before saving")
-    editable, reindex = _validate_config_patch(payload.get("config", {}), base.memory_ai.load())
+    current = base.memory_ai.load()
+    if _addons_error(current):
+        raise HTTPException(400, "engram.yaml does not load: %s; fix it by hand first" % _addons_error(current))
+    editable, reindex = _validate_config_patch(payload.get("config", {}), current)
     backup = _write_config(editable)
     return {"ok": True, "revision": _config_revision(), "backup": backup,
             "requiresReindex": reindex, "restartRequired": True}

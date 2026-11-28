@@ -311,6 +311,9 @@ def task_health():
     except Exception as e:
         h = {"error": str(e)}
     h["graph"] = graph_backend()
+    graph_error = engram_addons.config_error(cfg())
+    if graph_error:
+        h["graph_error"] = graph_error
     if _vector_enabled():
         h["qdrant"] = _qdrant_up()
     log(f"health: {json.dumps(h)}")
@@ -321,12 +324,14 @@ def _graph_sync_limit() -> int:
 
 
 def task_graph():
-    backend = graph_backend()
-    if backend != "sqlite":
-        # Source-aware, the same wording as the Rust graph leg (engram_addons.graph_refusal):
-        # `native` keeps the copy-tool advice; a Graphiti graph is left untouched and is
-        # never pointed at engram-graph-to-sqlite, which would copy nothing from it.
-        log("graph: %s" % engram_addons.graph_refusal(cfg(), os.environ))
+    # Source-aware, the same wording as the Rust graph leg (engram_addons.graph_refusal):
+    # `native` keeps the copy-tool advice; a Graphiti graph is left untouched and is
+    # never pointed at engram-graph-to-sqlite, which would copy nothing from it. A
+    # malformed `addons:` block (which Rust refuses to load) is refused the same way
+    # instead of reading as "unset" and running the sqlite sync.
+    refusal = engram_addons.graph_refusal(cfg(), os.environ)
+    if refusal:
+        log("graph: %s" % refusal)
         return False
     # --limit: daemon.graph_sync_limit, 0 (the default since 1.9.0) = every pending memory. The
     # native sync commits per memory, so a run cut short costs only the memory in flight. A

@@ -134,6 +134,70 @@ build_rust(){
   return "$rc"
 }
 
+# read_graph_selection <engram.yaml> — which graph add-on the config selects, as the engine
+# itself resolves it (design §1.6/§9: there is NO shell parser for the selection). Sets
+#   GSEL_STATE   loaded | error        (error: the engine refuses to load the file)
+#   GSEL_ADDON   canonical add-on name, empty for a name this engram does not know
+#   GSEL_RAW     the value as written, trimmed (aliases NOT resolved)
+#   GSEL_SOURCE  addons | graph_backend | default   (env is never reported: see below)
+#   GSEL_ERROR   why the file does not load (GSEL_STATE=error)
+#   GSEL_VIA     what answered: engram-app | engram_addons.py
+# and returns 1 when nothing could answer (the caller then says so; it never guesses).
+#
+# The installer builds Rust BEFORE placing files, so the answer comes from the freshly
+# built binary: `engram-app addons list --json --config <cfg>`. Only when that binary is
+# not available (cargo missing, ENGRAM_RUST_BUILD=skip, a failed best-effort build) does
+# bin/engram_addons.py answer, the Python helper the daemon and Atlas use, which
+# implements the same precedence, aliases and refusals (a shared fixture pins the two
+# together). It needs PyYAML. ENGRAM_GRAPH_BACKEND is dropped from the environment on
+# purpose: the installer's environment is not the service's.
+read_graph_selection(){
+  local cfg="$1" app="${RUST_OUT:-}/engram-app" out=""
+  GSEL_STATE=""; GSEL_ADDON=""; GSEL_RAW=""; GSEL_SOURCE=""; GSEL_ERROR=""; GSEL_VIA=""
+  [[ -f "$cfg" ]] || return 1
+  if [[ "${RUST_BUILT:-0}" == 1 && -x "$app" ]]; then
+    if out="$(env -u ENGRAM_GRAPH_BACKEND "$app" addons list --json --config "$cfg" 2>/dev/null \
+        | python3 -c 'import json, sys
+c = json.load(sys.stdin)["config"]
+g = c.get("graph") or {}
+one = lambda v: " ".join(str(v or "").split())
+print("loaded" if c["loaded"] else "error")
+print(one(g.get("addon")))
+print(one(g.get("raw")))
+print(one(g.get("source")))
+print(one(c.get("error")))' 2>/dev/null)" && [[ -n "$out" ]]; then
+      GSEL_VIA="engram-app"
+    fi
+  fi
+  if [[ -z "$GSEL_VIA" ]]; then
+    if out="$(python3 -c 'import sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons as a
+cfg = yaml.safe_load(open(sys.argv[2])) or {}
+one = lambda v: " ".join(str(v or "").split())
+err = a.config_error(cfg)
+print("error" if err else "loaded")
+print(one(a.graph_addon(cfg)))
+print(one(a.graph_raw(cfg)))
+print(one(a.graph_source(cfg)))
+print(one(err))' "$REPO/bin" "$cfg" 2>/dev/null)" && [[ -n "$out" ]]; then
+      GSEL_VIA="engram_addons.py"
+    fi
+  fi
+  [[ -n "$GSEL_VIA" ]] || return 1
+  {
+    IFS= read -r GSEL_STATE; IFS= read -r GSEL_ADDON; IFS= read -r GSEL_RAW
+    IFS= read -r GSEL_SOURCE; IFS= read -r GSEL_ERROR
+  } <<<"$out"
+  return 0
+}
+
+# graph_selection_key — the config key the selection was read from, for a message.
+graph_selection_key(){
+  case "$GSEL_SOURCE" in
+    addons) printf 'addons.graph';;
+    *)      printf 'graph.backend';;
+  esac
+}
+
 # warn_legacy_graph_backend <engram.yaml> — the graph is a SQLite file by default. An
 # install that still selects `native` or `graphiti_compat` keeps loading, but its graph
 # leg and its sync refuse to run. The advice depends on WHICH graph it holds:
@@ -141,42 +205,77 @@ build_rust(){
 #   * graphiti / graphiti_compat: that tool copies only native Engram* graphs and would
 #     leave an EMPTY copy of a Graphiti graph, so it is never advised. The add-on is not
 #     built into this engram and the Graphiti graph is left untouched.
-# The selection is NOT parsed here when it can be avoided: the installed
-# engram_addons.graph_refusal (the code the daemon and Atlas use, same precedence,
-# aliases and wording as the Rust graph leg) reads the parsed YAML. ENGRAM_GRAPH_BACKEND
-# is ignored on purpose ({}): the installer's environment is not the service's. Only when
-# PyYAML or engram_addons is unavailable (or the YAML does not parse) does the awk
-# fallback below run; it is a best-effort reader of `addons.graph` / `graph.backend`.
+# The selection comes from read_graph_selection (the built engram-app, else
+# engram_addons.py), never from a shell parser. If neither can answer, say so.
 warn_legacy_graph_backend(){
-  local cfg="$1" sel key val msg
+  local cfg="$1" key
   [[ -f "$cfg" ]] || return 0
-  if msg="$(python3 -c 'import sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons
-r = engram_addons.graph_refusal(yaml.safe_load(open(sys.argv[2])) or {}, {})
-r and print(r)' "$CLAUDE" "$cfg" 2>/dev/null)"; then
-    [[ -n "$msg" ]] && warn "engram.yaml: $msg"
+  if ! read_graph_selection "$cfg"; then
+    warn "could not read the graph selection from $cfg (no usable engram-app build, and engram_addons.py needs PyYAML)"
+    warn "  -> check addons.graph / graph.backend by hand: anything but sqlite needs an engram build with that add-on"
     return 0
   fi
-  sel="$(awk '
-    function clean(v) { sub(/[[:space:]]*#.*/, "", v); gsub(/["'"'"'[:space:]]/, "", v); return v }
-    /^[^ \t#]/ { blk = ""; if ($0 ~ /^graph:/) blk = "graph"; else if ($0 ~ /^addons:/) blk = "addons" }
-    blk == "graph" && /^graph:[ \t]*\{/ && match($0, /backend:[ \t]*[^,} \t]+/) { gb = clean(substr($0, RSTART + 8, RLENGTH - 8)) }
-    blk == "addons" && /^addons:[ \t]*\{/ && match($0, /graph:[ \t]*[^,} \t]+/) { ag = clean(substr($0, RSTART + 6, RLENGTH - 6)) }
-    blk == "graph" && /^[ \t]+backend:/ { v = $0; sub(/^[ \t]+backend:/, "", v); gb = clean(v) }
-    blk == "addons" && /^[ \t]+graph:/ { v = $0; sub(/^[ \t]+graph:/, "", v); ag = clean(v) }
-    END { if (ag != "") print "addons.graph " ag; else if (gb != "") print "graph.backend " gb }
-  ' "$cfg" 2>/dev/null)"
-  key="${sel%% *}"; val="${sel#* }"
-  case "$val" in
-    native|neo4j)
-      warn "engram.yaml still has $key: $val (removed in 1.5.0)"
-      warn "  -> run: $CLAUDE/rust/engram-graph-to-sqlite   then set $key: sqlite";;
-    graphiti|graphiti_compat)
-      warn "engram.yaml has $key: $val, but the graphiti graph add-on is not built into this engram,"
+  if [[ "$GSEL_STATE" == error ]]; then
+    warn "engram.yaml does not load: $GSEL_ERROR"
+    warn "  -> fix it: until it loads the graph leg and the graph sync are off"
+    return 0
+  fi
+  key="$(graph_selection_key)"
+  if [[ -z "$GSEL_ADDON" ]]; then
+    warn "engram.yaml: unknown graph add-on '$GSEL_RAW' ($key; known: sqlite, neo4j, graphiti)"
+    return 0
+  fi
+  case "$GSEL_ADDON" in
+    neo4j)
+      if [[ "$GSEL_SOURCE" == graph_backend ]]; then
+        # the legacy graph.backend spelling: the 1.5.0 removal text
+        warn "engram.yaml still has $key: $GSEL_RAW (removed in 1.5.0)"
+        warn "  -> run: $CLAUDE/rust/engram-graph-to-sqlite   then set $key: sqlite"
+      else
+        # addons.graph is a 2.0 key; the neo4j add-on is just not built in (same wording as
+        # the Rust hint / engram_addons.graph_refusal)
+        local named="graph add-on '$GSEL_RAW'"
+        [[ "$GSEL_RAW" == "$GSEL_ADDON" ]] || named="graph add-on '$GSEL_RAW' ($GSEL_ADDON)"
+        warn "engram.yaml: $named is not built into this engram; copy it once with \`engram-graph-to-sqlite\`, then set $key: sqlite"
+        warn "  -> the tool is $CLAUDE/rust/engram-graph-to-sqlite"
+      fi;;
+    graphiti)
+      warn "engram.yaml has $key: $GSEL_RAW, but the graphiti graph add-on is not built into this engram,"
       warn "  so the graph leg and the graph sync are off. Your Graphiti graph is not read, written or changed."
-      warn "  -> to use the built-in SQLite graph instead (it starts empty), set $key: sqlite;"
+      warn "  -> to use the built-in SQLite graph instead (it starts empty), set addons.graph: sqlite;"
       warn "     to keep Graphiti, install an engram build that includes the graphiti add-on";;
   esac
   return 0
+}
+
+# note_addons_block_absent <engram.yaml> — engram.yaml.example now has a top-level
+# `addons:` block (addons.graph: sqlite). That block must NEVER be copied blindly: when
+# the operator's file has none, their graph selection comes from graph.backend, and an
+# `addons.graph` they add overrides it. Copying `addons.graph: sqlite` onto a box whose
+# graph.backend is native/graphiti_compat would silently switch it to the empty built-in
+# SQLite graph. So say where the selection comes from and what adding the key does.
+note_addons_block_absent(){
+  local cfg="$1" now resolved=0
+  # The caller's "no addons: block" is a line match; the resolved source is the
+  # authority. A config that selects through addons in another YAML spelling
+  # ("addons": {...}, `addons :`) already has the block, so say nothing.
+  if read_graph_selection "$cfg" && [[ "$GSEL_STATE" == loaded ]]; then
+    [[ "$GSEL_SOURCE" == addons ]] && return 0
+    resolved=1
+  fi
+  warn "engram.yaml has no addons: block (the shipped example has one) — do not copy it blindly."
+  if [[ "$resolved" == 1 ]]; then
+    case "$GSEL_SOURCE" in
+      graph_backend) now="your graph selection comes from graph.backend: $GSEL_RAW";;
+      *)             now="you select no graph, so the built-in default applies: $GSEL_RAW";;
+    esac
+    warn "  $now (resolved by $GSEL_VIA)."
+  else
+    warn "  your graph selection comes from graph.backend (or the sqlite default); it could not be resolved here."
+  fi
+  warn "  -> addons.graph overrides graph.backend. Add it only with the value you want, e.g. addons: {graph: <value>};"
+  warn "     do not add addons.graph: sqlite on a box whose graph.backend is native or graphiti_compat unless you"
+  warn "     mean to switch to the (empty) built-in SQLite graph. Leaving the block out changes nothing."
 }
 
 # compose_up <dir> <container> <label> — actually START a dependency instead of just
@@ -848,14 +947,19 @@ if [[ -f "$CLAUDE/engram.yaml" ]]; then
   # UPDATE aid: surface top-level config keys that exist in the shipped example but
   # NOT in the user's config, so they can opt into new features after an update.
   # (Non-destructive — we never edit their file; missing keys fall back to code defaults.)
-  NEWKEYS=""
+  # `addons` is deliberately NOT in the generic "copy the blocks you want" list: copying
+  # the example's addons.graph would override the operator's graph.backend (see
+  # note_addons_block_absent).
+  NEWKEYS=""; ADDONS_ABSENT=0
   for k in $(grep -oE '^[a-z_]+:' "$REPO/engram.yaml.example" | tr -d ':' | sort -u); do
-    grep -qE "^${k}:" "$CLAUDE/engram.yaml" || NEWKEYS="$NEWKEYS $k"
+    grep -qE "^${k}:" "$CLAUDE/engram.yaml" && continue
+    if [[ "$k" == addons ]]; then ADDONS_ABSENT=1; else NEWKEYS="$NEWKEYS $k"; fi
   done
   if [[ -n "$NEWKEYS" ]]; then
     warn "new config keys available since your engram.yaml was written:${NEWKEYS}"
     warn "  -> compare $REPO/engram.yaml.example and add the blocks you want (e.g. auto_curate, telegram)."
   fi
+  [[ "$ADDONS_ABSENT" == 1 ]] && note_addons_block_absent "$CLAUDE/engram.yaml"
   # The graph is a SQLite file (the default). An install that still selects `native` or
   # `graphiti_compat` keeps loading, but its graph leg and its sync refuse to run; what to
   # do about it depends on which graph it holds (see warn_legacy_graph_backend).

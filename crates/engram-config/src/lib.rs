@@ -1439,6 +1439,25 @@ mod tests {
         }
     }
 
+    /// The malformed `addons:` shapes the Python helper must report too: the same rows
+    /// (tests/fixtures/addon_aliases.json `unloadable_cases`) are read by
+    /// tests/test_addons_config.py against `engram_addons.config_error`.
+    #[test]
+    fn the_shared_unloadable_cases_do_not_load() {
+        let fixture = alias_fixture();
+        let cases = fixture["unloadable_cases"].as_array().unwrap();
+        assert!(cases.len() >= 20, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let yaml = case["yaml"].as_str().unwrap();
+            // Either serde refuses the shape or `validate()` refuses the value.
+            let loaded = serde_yaml::from_str::<Config>(yaml)
+                .map_err(|e| e.to_string())
+                .and_then(|config| config.validate().map_err(|e| e.to_string()));
+            assert!(loaded.is_err(), "{name}: {yaml:?} must not load");
+        }
+    }
+
     #[test]
     fn addons_graph_round_trips_and_wins_over_graph_backend() {
         let config = from_yaml("addons: {graph: graphiti}\ngraph: {backend: native}\n");

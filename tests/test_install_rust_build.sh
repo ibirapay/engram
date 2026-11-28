@@ -15,8 +15,13 @@
 #      engram-graph-to-sqlite, a Graphiti graph is NEVER pointed at it (the tool copies
 #      only native graphs and would leave an empty SQLite copy of a Graphiti one).
 #
+#   5. the graph selection is read from the freshly built `engram-app addons list --json`
+#      (else bin/engram_addons.py), never by a shell parser; engram.yaml.example's addons:
+#      block is never advised blindly to a config that lacks one.
+#
 # cargo is a stub on PATH and CARGO_TARGET_DIR is a temp dir, so nothing real is built and
-# no target/ of this checkout is read or written. HOME and ENGRAM_CLAUDE_HOME are sandboxed.
+# no target/ of this checkout is written (a built target/release/engram-app is only RUN,
+# read-only, as one more reader of the selection table). HOME and ENGRAM_CLAUDE_HOME are sandboxed.
 set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 fails=0
@@ -51,7 +56,8 @@ chmod 755 "$BIN/cargo"
 # ── 1. helpers, extracted from install.sh ─────────────────────────────────────
 say()  { :; }
 warn() { printf 'warning: %s\n' "$*"; }
-for fn in embed_wants_onnx rust_features build_rust warn_legacy_graph_backend; do
+for fn in embed_wants_onnx rust_features build_rust read_graph_selection graph_selection_key \
+          warn_legacy_graph_backend note_addons_block_absent; do
     eval "$(awk "/^$fn\\(\\)\\{/,/^\\}/" "$REPO/install.sh")"
     declare -F "$fn" >/dev/null || { bad "$fn not found in install.sh"; exit 1; }
 done
@@ -189,61 +195,170 @@ help="$("$REPO/install.sh" --help)"
     && ok "--help documents --embed-onnx, --no-embed-onnx and ENGRAM_RUST_BUILD" || bad "--help lacks the new options"
 
 # ── 3. the legacy graph-backend warning splits by value (R-D9) ────────────────
+# The selection is NEVER parsed in shell (design §1.6/§9). install.sh reads it from the
+# freshly built `engram-app addons list --json`, and only without that binary from
+# bin/engram_addons.py. The same table runs against both readers (and the real binary
+# when this checkout has one built; that is read-only, nothing is built here).
+! grep -q 'blk == "graph"\|blk == "addons"' "$REPO/install.sh" \
+    && ok "install.sh carries no awk/shell parser of addons.graph / graph.backend" \
+    || bad "install.sh still parses the graph selection in awk"
+
 CY="$T/cfg.yaml"
-# The selection is read by the installed engram_addons.graph_refusal (placed in $CLAUDE
-# before this warning runs); the awk fallback is exercised separately below.
-mkdir -p "$CLAUDE"; cp "$REPO/bin/engram_addons.py" "$CLAUDE/engram_addons.py"
-warn_for() {   # warn_for <yaml text> -> the warning output
-    printf '%s\n' "$1" > "$CY"; warn_legacy_graph_backend "$CY"
+mkdir -p "$CLAUDE"
+RUST_BUILT=0; RUST_OUT="$T/no-such-release"
+warn_for() {   # warn_for <yaml text> -> the warning output (a clean ENGRAM_GRAPH_BACKEND is ignored)
+    printf '%s\n' "$1" > "$CY"; ENGRAM_GRAPH_BACKEND="${WARN_ENV:-}" warn_legacy_graph_backend "$CY"
 }
-out="$(warn_for $'backend: ollama\ngraph:\n  backend: native\n')"
-[[ "$out" == *"graph.backend: native"* && "$out" == *"engram-graph-to-sqlite"* && "$out" == *"set graph.backend: sqlite"* ]] \
-    && ok "native keeps the copy-tool advice" || bad "native warning: $out"
-for v in graphiti_compat graphiti; do
-    out="$(warn_for $'graph:\n  backend: '"$v"$'\n')"
-    [[ "$out" == *"not built into this engram"* && "$out" == *"not read, written or changed"* && "$out" == *"set addons.graph: sqlite"* ]] \
-        && ok "$v: says the add-on is not built and the graph is untouched" || bad "$v warning: $out"
-    [[ "$out" != *engram-graph-to-sqlite* ]] && ok "$v: never recommends engram-graph-to-sqlite" || bad "$v warning recommends the copy tool: $out"
-done
-out="$(warn_for $'graph: {backend: graphiti_compat}\n')"
-[[ "$out" == *"not built into this engram"* && "$out" != *engram-graph-to-sqlite* ]] \
-    && ok "flow-style graph.backend is split the same way" || bad "flow-style warning: $out"
-out="$(warn_for $'graph:\n  backend: "native"  # old\n')"
-[[ "$out" == *engram-graph-to-sqlite* ]] && ok "a quoted value with a comment is read" || bad "quoted/comment: $out"
-out="$(warn_for $'graph:\n  backend: sqlite\n')"; [[ -z "$out" ]] && ok "sqlite: no warning" || bad "sqlite warned: $out"
-out="$(warn_for $'backend: ollama\n')";          [[ -z "$out" ]] && ok "no graph block: no warning" || bad "no graph block warned: $out"
-out="$(warn_for $'graph:\n  backend: graphiti_compat\naddons:\n  graph: sqlite\n')"
-[[ -z "$out" ]] && ok "addons.graph: sqlite beats a legacy graph.backend (no warning)" || bad "addons.graph sqlite still warned: $out"
-out="$(warn_for $'graph:\n  backend: native\naddons:\n  graph: graphiti\n')"
-[[ "$out" == *"graph add-on 'graphiti'"* && "$out" == *"set addons.graph: sqlite"* && "$out" != *engram-graph-to-sqlite* ]] \
-    && ok "addons.graph: graphiti beats graph.backend and names addons.graph" || bad "addons.graph graphiti: $out"
-out="$(warn_for $'addons:\n  graph: neo4j\n')"
-[[ "$out" == *engram-graph-to-sqlite* && "$out" == *"set addons.graph: sqlite"* ]] \
-    && ok "addons.graph: neo4j keeps the copy-tool advice" || bad "addons.graph neo4j: $out"
 
-# a quoted flow-style addons.graph over a legacy native graph.backend: the Graphiti
-# selection wins, so the copy tool must NOT be advised (the D9 hazard)
-out="$(warn_for $'graph:\n  backend: native\naddons: {graph: "graphiti"}\n')"
-[[ "$out" == *"not built into this engram"* && "$out" != *engram-graph-to-sqlite* ]] \
-    && ok "quoted flow-style addons.graph: graphiti over graph.backend: native" || bad "quoted flow addons.graph: $out"
-out="$(warn_for $'graph: {backend: "native"}\n')"
-[[ "$out" == *engram-graph-to-sqlite* ]] && ok "quoted flow-style graph.backend: native is warned" || bad "quoted flow graph.backend: $out"
-out="$(warn_for $'graph:\n  backend: native\naddons: {graph: sqlite}\n')"
-[[ -z "$out" ]] && ok "flow-style addons.graph: sqlite beats native (no warning)" || bad "flow sqlite warned: $out"
-out="$(warn_for $'graph:\n  backend: bogus\n')"
-[[ "$out" == *"unknown graph add-on 'bogus'"* ]] && ok "an unknown graph value is reported by the shared selection code" || bad "unknown value: $out"
+# The stub engram-app prints the JSON shape of `addons list --json` (`config.loaded`,
+# `.error`, `.graph.{addon,raw,source}`), resolved by engram_addons from --config. It
+# records its own use and, like the real binary, ignores nothing about the environment: a
+# ENGRAM_GRAPH_BACKEND that reached it would show up as source "env" and fail the table.
+STUBAPP="$T/stubapp"; mkdir -p "$STUBAPP"
+cat > "$STUBAPP/engram-app" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "${STUBAPP_LOG:?}"
+[[ "$1 $2 $3" == "addons list --json" && "$4" == --config ]] || exit 2
+exec python3 -c 'import json, os, sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons as a
+cfg = yaml.safe_load(open(sys.argv[2])) or {}
+err = a.config_error(cfg)
+env = os.environ
+addon = a.graph_addon(cfg, env)
+print(json.dumps({"config": {"path": sys.argv[2], "loaded": not err, "error": err,
+    "graph": None if err else {"addon": addon, "raw": a.graph_raw(cfg, env),
+                                "source": a.graph_source(cfg, env), "ignored_graph_backend": None}}}))' \
+  "$STUB_REPO/bin" "$5"
+STUB
+chmod 755 "$STUBAPP/engram-app"
+export STUB_REPO="$REPO" STUBAPP_LOG="$T/stubapp.log"
 
-# awk fallback (no engram_addons / PyYAML): same split, including quoted flow-style values
-SAVE_CLAUDE="$CLAUDE"; export CLAUDE="$T/no-engine"; mkdir -p "$CLAUDE"
-out="$(warn_for $'graph:\n  backend: native\naddons: {graph: "graphiti"}\n')"
-[[ "$out" == *"not built into this engram"* && "$out" != *engram-graph-to-sqlite* ]] \
-    && ok "fallback: quoted flow-style addons.graph: graphiti wins" || bad "fallback quoted flow: $out"
-out="$(warn_for $'graph: {backend: "native"}\n')"
-[[ "$out" == *engram-graph-to-sqlite* ]] && ok "fallback: quoted flow-style graph.backend: native" || bad "fallback quoted native: $out"
+selection_table() {   # selection_table <label> <expected GSEL_VIA>
+    local label="$1" via="$2" stub="${3:-}" v
+    : > "$STUBAPP_LOG"
+    local out
+    out="$(warn_for $'backend: ollama\ngraph:\n  backend: native\n')"
+    [[ "$out" == *"graph.backend: native"* && "$out" == *"engram-graph-to-sqlite"* && "$out" == *"set graph.backend: sqlite"* ]] \
+        && ok "$label: native keeps the copy-tool advice" || bad "$label: native warning: $out"
+    # graphiti_compat is the one Graphiti spelling graph.backend still accepts; `graphiti`
+    # is an addons.graph name (under graph.backend the engine refuses to load the file)
+    for v in $'graph:\n  backend: graphiti_compat\n' $'addons:\n  graph: graphiti\n' $'addons:\n  graph: graphiti_compat\n'; do
+        out="$(warn_for "$v")"
+        [[ "$out" == *"not built into this engram"* && "$out" == *"not read, written or changed"* && "$out" == *"set addons.graph: sqlite"* ]] \
+            && ok "$label: ${v//$'\n'/ } says the add-on is not built and the graph is untouched" || bad "$label: ${v//$'\n'/ } warning: $out"
+        [[ "$out" != *engram-graph-to-sqlite* ]] && ok "$label: ${v//$'\n'/ } never recommends engram-graph-to-sqlite" || bad "$label: ${v//$'\n'/ } recommends the copy tool: $out"
+    done
+    out="$(warn_for $'graph: {backend: graphiti_compat}\n')"
+    [[ "$out" == *"not built into this engram"* && "$out" != *engram-graph-to-sqlite* ]] \
+        && ok "$label: flow-style graph.backend is split the same way" || bad "$label: flow-style warning: $out"
+    out="$(warn_for $'graph:\n  backend: native  # old\n')"
+    [[ "$out" == *engram-graph-to-sqlite* ]] && ok "$label: a trailing comment is read" || bad "$label: comment: $out"
+    out="$(warn_for $'graph:\n  backend: sqlite\n')"; [[ -z "$out" ]] && ok "$label: sqlite: no warning" || bad "$label: sqlite warned: $out"
+    out="$(warn_for $'backend: ollama\n')";          [[ -z "$out" ]] && ok "$label: no graph block: no warning" || bad "$label: no graph block warned: $out"
+    # graph.backend-only, and the env override is the SERVICE's, not the installer's
+    out="$(WARN_ENV=graphiti warn_for $'graph:\n  backend: sqlite\n')"
+    [[ -z "$out" ]] && ok "$label: the installer's ENGRAM_GRAPH_BACKEND is ignored (sqlite config, no warning)" || bad "$label: env leaked in: $out"
+    out="$(WARN_ENV=sqlite warn_for $'graph:\n  backend: native\n')"
+    [[ "$out" == *"graph.backend: native"* && "$out" == *engram-graph-to-sqlite* ]] \
+        && ok "$label: the installer's ENGRAM_GRAPH_BACKEND does not hide a native config" || bad "$label: env hid the config: $out"
+    out="$(WARN_ENV=neo4j warn_for $'addons: {graph: graphiti}\n')"
+    [[ "$out" == *"graph add-on"* || "$out" == *"addons.graph: graphiti"* ]] && [[ "$out" != *engram-graph-to-sqlite* && "$out" != *ENGRAM_GRAPH_BACKEND* ]] \
+        && ok "$label: env neo4j does not turn a graphiti config into a copy-tool hint" || bad "$label: env override: $out"
+    # addons.graph: block, quoted flow, over a legacy graph.backend
+    out="$(warn_for $'graph:\n  backend: graphiti_compat\naddons:\n  graph: sqlite\n')"
+    [[ -z "$out" ]] && ok "$label: block addons.graph: sqlite beats a legacy graph.backend (no warning)" || bad "$label: addons.graph sqlite still warned: $out"
+    out="$(warn_for $'graph:\n  backend: native\naddons:\n  graph: graphiti\n')"
+    [[ "$out" == *"addons.graph: graphiti"* && "$out" == *"set addons.graph: sqlite"* && "$out" != *engram-graph-to-sqlite* ]] \
+        && ok "$label: block addons.graph: graphiti beats graph.backend and names addons.graph" || bad "$label: addons.graph graphiti: $out"
+    out="$(warn_for $'addons:\n  graph: neo4j\n')"
+    [[ "$out" == *"graph add-on 'neo4j'"* && "$out" == *engram-graph-to-sqlite* && "$out" == *"set addons.graph: sqlite"* ]] \
+        && ok "$label: addons.graph: neo4j keeps the copy-tool advice" || bad "$label: addons.graph neo4j: $out"
+    [[ "$out" == *"graph add-on 'neo4j' is not built into this engram; copy it once with \`engram-graph-to-sqlite\`, then set addons.graph: sqlite"* \
+        && "$out" != *"removed in 1.5.0"* && "$out" != *"still has"* ]] \
+        && ok "$label: addons.graph: neo4j uses the exact not-built wording (not the 1.5.0 text)" || bad "$label: addons.graph neo4j wording: $out"
+    out="$(warn_for $'graph:\n  backend: native\naddons: {graph: "graphiti"}\n')"
+    [[ "$out" == *"not built into this engram"* && "$out" == *"addons.graph: graphiti"* && "$out" != *engram-graph-to-sqlite* ]] \
+        && ok "$label: quoted flow-style addons: {graph: \"graphiti\"} over graph.backend: native (the D9 hazard)" || bad "$label: quoted flow addons.graph: $out"
+    out="$(warn_for $'addons: {graph: "native"}\n')"
+    [[ "$out" == *"graph add-on 'native' (neo4j)"* && "$out" == *engram-graph-to-sqlite* ]] \
+        && ok "$label: quoted flow-style addons.graph: native is warned" || bad "$label: quoted flow native: $out"
+    [[ "$out" == *"graph add-on 'native' (neo4j) is not built into this engram; copy it once with \`engram-graph-to-sqlite\`, then set addons.graph: sqlite"* \
+        && "$out" != *"removed in 1.5.0"* && "$out" != *"graph.backend"* ]] \
+        && ok "$label: addons.graph: native uses the exact not-built wording" || bad "$label: addons.graph native wording: $out"
+    out="$(warn_for $'graph:\n  backend: native\naddons: {graph: sqlite}\n')"
+    [[ -z "$out" ]] && ok "$label: flow-style addons.graph: sqlite beats native (no warning)" || bad "$label: flow sqlite warned: $out"
+    out="$(warn_for $'addons: {graph: kuzu}\n')"
+    [[ "$out" == *"unknown graph add-on 'kuzu'"* && "$out" == *"addons.graph"* ]] \
+        && ok "$label: an unknown addons.graph value is reported" || bad "$label: unknown value: $out"
+    out="$(warn_for $'graph: {backend: bogus}\n')"
+    [[ -n "$out" && "$out" != *engram-graph-to-sqlite* ]] \
+        && ok "$label: an unusable graph.backend is reported, not advised away" || bad "$label: bogus value: $out"
+    # a malformed addons block does not load (Rust refuses it): an error, never "sqlite"
+    for y in $'addons: sqlite\n' $'addons: {graph: 3}\n'; do
+        out="$(warn_for "$y")"
+        [[ "$out" == *"engram.yaml does not load"* && "$out" == *addons* ]] \
+            && ok "$label: ${y%$'\n'} is reported as an unloadable config" || bad "$label: malformed addons ${y%$'\n'}: $out"
+    done
+    # which reader answered
+    printf '%s\n' $'graph: {backend: native}' > "$CY"; read_graph_selection "$CY"
+    [[ "$GSEL_VIA" == "$via" ]] && ok "$label: answered by $via" || bad "$label: answered by '$GSEL_VIA', expected $via"
+    if [[ "$stub" == stub ]]; then
+        [[ -s "${STUBAPP_LOG}" ]] && ok "$label: the built binary was asked (addons list --json --config)" || bad "$label: the binary was never called"
+        grep -q -- '^addons list --json --config ' "$STUBAPP_LOG" && ok "$label: exact invocation" || bad "$label: invocation: $(head -1 "$STUBAPP_LOG")"
+    fi
+}
+
+# a) no built binary (cargo missing / ENGRAM_RUST_BUILD=skip): bin/engram_addons.py answers
+RUST_BUILT=0; RUST_OUT="$STUBAPP"
+selection_table "python fallback" engram_addons.py
+# b) the freshly built binary answers; the python helper is not consulted
+RUST_BUILT=1; RUST_OUT="$STUBAPP"
+selection_table "built binary" engram-app stub
+# c) the real binary of this checkout, when one is built (read-only; never built here)
+REALAPP="$REPO/target/release/engram-app"
+if [[ -x "$REALAPP" ]] && "$REALAPP" addons list --json --config "$CY" >/dev/null 2>&1; then
+    mkdir -p "$T/realapp"; cp "$REALAPP" "$T/realapp/engram-app"
+    RUST_BUILT=1; RUST_OUT="$T/realapp"
+    selection_table "real engram-app" engram-app
+else
+    ok "real engram-app not built in this checkout (skipped)"
+fi
+
+# an engram-app that cannot answer (a stale or broken file) falls back to the helper,
+# and is not used when this run did not build it
+mkdir -p "$T/badapp"; printf 'BUILT\n' > "$T/badapp/engram-app"; chmod 755 "$T/badapp/engram-app"
+RUST_BUILT=1; RUST_OUT="$T/badapp"
 out="$(warn_for $'graph:\n  backend: graphiti_compat\n')"
 [[ "$out" == *"not built into this engram"* && "$out" != *engram-graph-to-sqlite* ]] \
-    && ok "fallback: graphiti_compat never gets the copy tool" || bad "fallback graphiti_compat: $out"
-export CLAUDE="$SAVE_CLAUDE"
+    && ok "an engram-app that cannot answer falls back to engram_addons.py" || bad "broken engram-app fallback: $out"
+RUST_BUILT=0; RUST_OUT="$STUBAPP"; : > "$STUBAPP_LOG"
+warn_for $'graph:\n  backend: native\n' >/dev/null
+[[ ! -s "$STUBAPP_LOG" ]] && ok "an engram-app this run did not build (RUST_BUILT=0) is never run" || bad "ran a stale engram-app"
+
+# no reader at all: say so, never guess
+SAVE_REPO="$REPO"; REPO="$T/no-repo"; mkdir -p "$REPO"; RUST_BUILT=0
+out="$(warn_for $'graph:\n  backend: native\n')"
+[[ "$out" == *"could not read the graph selection"* && "$out" != *engram-graph-to-sqlite* ]] \
+    && ok "no binary and no helper: says it could not read the selection" || bad "no reader: $out"
+REPO="$SAVE_REPO"; RUST_BUILT=0; RUST_OUT="$T/no-such-release"
+
+# ── 3b. engram.yaml.example's addons: block is never advised blindly (NEWKEYS) ──
+addons_note() { printf '%s\n' "$1" > "$CY"; note_addons_block_absent "$CY"; }
+out="$(addons_note $'backend: ollama\ngraph:\n  backend: native\n')"
+[[ "$out" == *"no addons: block"* && "$out" == *"comes from graph.backend: native"* && "$out" == *"addons.graph overrides graph.backend"* \
+   && "$out" == *"do not add addons.graph: sqlite"* ]] \
+    && ok "no addons block, native: names graph.backend: native and warns that addons.graph overrides it" || bad "addons note (native): $out"
+out="$(addons_note $'graph: {backend: graphiti_compat}\n')"
+[[ "$out" == *"comes from graph.backend: graphiti_compat"* && "$out" == *"native or graphiti_compat"* ]] \
+    && ok "no addons block, graphiti_compat: states the resolved value" || bad "addons note (graphiti_compat): $out"
+out="$(addons_note $'backend: ollama\n')"
+[[ "$out" == *"built-in default applies: sqlite"* ]] \
+    && ok "no addons block, no graph key: says the sqlite default applies" || bad "addons note (default): $out"
+[[ "$out" == *"Leaving the block out changes nothing"* ]] && ok "the note says leaving the block out is safe" || bad "no safe-to-skip line: $out"
+# the caller's line match misses other YAML spellings of the key; the resolved source decides
+for spelled in $'"addons": {graph: graphiti}\ngraph: {backend: native}\n' $'addons : {graph: graphiti}\ngraph: {backend: native}\n'; do
+  out="$(addons_note "$spelled")"
+  [[ -z "$out" ]] && ok "addons selected via another key spelling: no absent note" || bad "absent note for a config that selects via addons ($(head -c 30 <<<"$spelled")): $out"
+done
 
 # the same warning, end to end through the installer's engram.yaml-exists branch
 mkdir -p "$T/leg/home/.claude"; printf 'backend: claude\ngraph:\n  backend: graphiti_compat\n' > "$T/leg/home/.claude/engram.yaml"
@@ -253,6 +368,18 @@ grep -q 'engram-graph-to-sqlite' "$T/leg/out" && bad "install.sh recommends engr
 mkdir -p "$T/nat/home/.claude"; printf 'backend: claude\ngraph:\n  backend: native\n' > "$T/nat/home/.claude/engram.yaml"
 run_install nat ENGRAM_RUST_BUILD=skip --
 grep -q 'engram-graph-to-sqlite' "$T/nat/out" && ok "install.sh keeps the copy-tool advice for a native graph" || bad "no native advice: $(grep -i warn "$T/nat/out")"
+
+# end to end: an engram.yaml without addons: gets the specific note, and `addons` is not
+# in the generic "copy the blocks you want" key list
+mkdir -p "$T/nk/home/.claude"; printf 'backend: claude\ngraph:\n  backend: native\n' > "$T/nk/home/.claude/engram.yaml"
+run_install nk ENGRAM_RUST_BUILD=skip --
+grep -q 'no addons: block' "$T/nk/out" && ok "install.sh prints the addons-absent note" || bad "no addons note: $(grep -i warn "$T/nk/out")"
+grep -q 'comes from graph.backend: native' "$T/nk/out" && ok "install.sh states the resolved graph.backend" || bad "no resolved value: $(grep -i warn "$T/nk/out")"
+keys="$(grep 'new config keys available' "$T/nk/out")"
+[[ -n "$keys" && "$keys" != *addons* ]] && ok "addons is excluded from the generic new-keys list" || bad "new-keys line: $keys"
+mkdir -p "$T/nk2/home/.claude"; printf 'backend: claude\naddons: {graph: sqlite}\n' > "$T/nk2/home/.claude/engram.yaml"
+run_install nk2 ENGRAM_RUST_BUILD=skip --
+grep -q 'no addons: block' "$T/nk2/out" && bad "a config that has addons: still got the absent note" || ok "a config with an addons: block gets no absent note"
 
 echo "── test_install_rust_build: $([[ $fails -eq 0 ]] && echo PASS || echo "FAIL ($fails)") ──"
 exit $((fails > 0))

@@ -138,6 +138,7 @@ button, select { cursor: pointer; }
 .focus-banner button { margin-left: 6px; padding: 3px 7px; color: var(--accent); border: 0; background: transparent; text-decoration: underline; }
 .notice { min-height: 37px; display: flex; align-items: center; gap: 8px; padding: 8px 13px; color: #f6d88c; background: #2d2615; border-bottom: 1px solid #5a4820; font-size: 11px; }
 .notice-info { color: #b9ddf9; background: #152536; border: 1px solid #29445d; border-radius: 8px; }
+.notice-danger { color: #ffb4ab; background: #2d1717; border: 1px solid #6b2b2b; border-radius: 8px; }
 .inspector-content { padding: 18px; }
 .inspector-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .inspector-head h2 { margin: 4px 0 0; font-size: 19px; line-height: 1.25; letter-spacing: -.02em; }

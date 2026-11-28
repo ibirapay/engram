@@ -264,12 +264,13 @@ impl GraphClient {
         if let Some(hint) = selection_refusal(&selection) {
             return Err(GraphError::AddonUnavailable(hint));
         }
-        // No refusal means the selection is a known, built add-on.
+        // `selection_refusal` is the one source of the operator text and refuses every
+        // unknown name, so reaching here means the selection is a known, built add-on.
         match selection.addon {
             Ok(addon) => Self::open_addon(addon, config_path),
-            Err(raw) => Err(GraphError::AddonUnavailable(format!(
-                "unknown graph add-on '{raw}'"
-            ))),
+            Err(raw) => unreachable!(
+                "selection_refusal refuses the unknown graph add-on '{raw}' before this match"
+            ),
         }
     }
 
@@ -704,6 +705,43 @@ mod tests {
             hint,
             "unknown graph add-on 'memgraph' (known: sqlite, neo4j, graphiti)"
         );
+        Ok(())
+    }
+
+    /// Exact hints for the two legacy `graph.backend` spellings, no substring matching:
+    /// `native` is byte-identical to `Graph::legacy_message` (and to the 1.5.0 text, kept
+    /// as a literal so a change to both sides cannot pass), `graphiti_compat` is the
+    /// Graphiti hint and never mentions the copy tool.
+    #[test]
+    fn the_legacy_graph_backend_hints_are_exact() -> TestResult {
+        let (dir, path, config) = config_in_tempdir("graph: {backend: native}\n")?;
+        let hint = refusal(GraphClient::connect_selected(
+            config.graph_selection_from(None),
+            &path,
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(hint, engram_config::Graph::legacy_message("native"));
+        assert_eq!(
+            hint,
+            "graph.backend: native was removed in 1.5.0. Copy the graph once with \
+             `engram-graph-to-sqlite`, then set graph.backend: sqlite"
+        );
+
+        let (dir, path, config) = config_in_tempdir("graph: {backend: graphiti_compat}\n")?;
+        let hint = refusal(GraphClient::connect_selected(
+            config.graph_selection_from(None),
+            &path,
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            hint,
+            "graph add-on 'graphiti_compat' (graphiti) is not built into this engram, so \
+             the graph leg is off. The existing Graphiti graph is not read, written or \
+             changed. To use the built-in SQLite graph instead (it starts empty), set \
+             addons.graph: sqlite; to keep Graphiti, run an engram build that includes the \
+             graphiti add-on"
+        );
+        assert!(!hint.contains("engram-graph-to-sqlite"), "{hint}");
         Ok(())
     }
 

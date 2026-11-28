@@ -59,6 +59,48 @@ def _resolve(cfg, env=None):
     return raw, (SOURCE_DEFAULT if raw == "sqlite" else SOURCE_GRAPH_BACKEND)
 
 
+GRAPH_BACKEND_VALUES = ("sqlite", "native", "graphiti_compat")
+
+
+def config_error(cfg):
+    """Why Rust would refuse to load this config's graph selection keys, or None.
+
+    Rust types `addons:` strictly: it must be a mapping (or empty/null), and
+    `addons.graph` a string (or null). `addons: sqlite` and `addons: {graph: 3}` do not
+    load there, so nothing Rust runs would honour the file. `graph:` must be a mapping
+    (or null) and, when present, `graph.backend` a string that `Config::validate` accepts: exactly
+    one of sqlite, native, graphiti_compat (no trimming, no case folding; `neo4j` is
+    valid only under `addons.graph`). Treating any of these as "unset" here would let the
+    Python daemon sync a SQLite graph on a config the rest of engram rejects. The
+    `unloadable_cases` rows of tests/fixtures/addon_aliases.json pin both sides to the
+    same table.
+    """
+    if not isinstance(cfg, dict):
+        return None
+    if cfg.get("addons") is not None:
+        addons = cfg["addons"]
+        if not isinstance(addons, dict):
+            return "addons must be a mapping such as `addons: {graph: sqlite}`, not %s" % (
+                type(addons).__name__)
+        if addons.get("graph") is not None and not isinstance(addons["graph"], str):
+            return "addons.graph must be a string (a graph add-on name), not %s" % (
+                type(addons["graph"]).__name__)
+    if cfg.get("graph") is not None:
+        graph = cfg["graph"]
+        if not isinstance(graph, dict):
+            return "graph must be a mapping such as `graph: {backend: sqlite}`, not %s" % (
+                type(graph).__name__)
+        if "backend" in graph:
+            backend = graph["backend"]
+            if not isinstance(backend, str):
+                return "graph.backend must be a string (one of %s), not %s" % (
+                    ", ".join(GRAPH_BACKEND_VALUES), type(backend).__name__)
+            if backend not in GRAPH_BACKEND_VALUES:
+                return "graph.backend must be one of %s, not '%s'" % (
+                    ", ".join(GRAPH_BACKEND_VALUES), backend)
+    return None
+
+
 def graph_raw(cfg: dict, env=None) -> str:
     """The selected graph value as written, trimmed (aliases NOT resolved)."""
     return _resolve(cfg, env)[0]
@@ -87,8 +129,9 @@ def _legacy_native_message(raw: str) -> str:
 
 
 def graph_refusal(cfg: dict, env=None):
-    """Why the graph leg cannot run on this selection, or None for sqlite.
+    """Why the graph leg cannot run on this config, or None for sqlite.
 
+    A config whose `addons:` block Rust refuses to load (config_error) is refused first.
     The Python side builds no add-on, so anything but sqlite is refused. The wording
     mirrors crates/engram-graph `not_built` (the Rust hint) and is source-aware:
 
@@ -100,6 +143,10 @@ def graph_refusal(cfg: dict, env=None):
     * under ENGRAM_GRAPH_BACKEND (which beats addons.graph) every hint says to unset
       the variable or set it to sqlite, never a config key the variable would override.
     """
+    error = config_error(cfg)
+    if error:
+        # Rust cannot load this file at all, whatever ENGRAM_GRAPH_BACKEND says.
+        return "engram.yaml does not load: %s. Fix it; the graph leg is off until then" % error
     raw, source = _resolve(cfg, env)
     addon = canonical_graph_addon(raw)
     if addon == "sqlite":
