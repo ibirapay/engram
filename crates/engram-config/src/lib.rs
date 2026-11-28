@@ -11,7 +11,8 @@
 mod secret;
 pub use secret::Secret;
 
-use serde::{Deserialize, Serialize};
+use engram_addons::GraphAddon;
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
 use thiserror::Error;
@@ -61,6 +62,10 @@ pub struct Config {
     pub vector_store: VectorStore,
     #[serde(default)]
     pub graph: Graph,
+    /// Which optional pieces this install selects. Absent on every config written
+    /// before 2.0; see [`Addons`].
+    #[serde(default, skip_serializing_if = "Addons::is_empty")]
+    pub addons: Addons,
     #[serde(default)]
     pub recall: Recall,
     /// The languages the stores under this config are written in.
@@ -86,6 +91,80 @@ pub struct Config {
     /// every error message that lists tenants are deterministically ordered.
     #[serde(default)]
     pub tenants: BTreeMap<String, TenantConfig>,
+}
+
+/// The `addons:` block of `engram.yaml`.
+///
+/// Nothing under `addons:` can make a config unloadable: a graph add-on this binary
+/// does not know loads and is reported by [`Config::graph_selection`], and keys it
+/// does not know are kept in [`Addons::unknown`]. That is what lets a config written
+/// by a later 2.x still load here, and is why this type has a hand-written
+/// `Deserialize` (a derive would drop the unknown names, and `deny_unknown_fields`
+/// would turn them into a failed load for recall, the hook and the MCP server).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Addons {
+    /// `sqlite`, `neo4j` or `graphiti`; the legacy spellings `native` and
+    /// `graphiti_compat` are accepted as aliases. Not checked at load time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph: Option<String>,
+    /// Keys under `addons:` this binary does not know, sorted. Reported, never fatal.
+    #[serde(skip)]
+    pub unknown: Vec<String>,
+}
+
+impl Addons {
+    /// True when the block holds nothing: absent, `{}` or null.
+    pub fn is_empty(&self) -> bool {
+        self.graph.is_none() && self.unknown.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for Addons {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        // `addons:` with nothing after it is null, which is the empty block.
+        let Some(mut map) =
+            Option::<BTreeMap<String, serde_yaml::Value>>::deserialize(deserializer)?
+        else {
+            return Ok(Self::default());
+        };
+        // A null `graph` means unset; any other non-string is a type error, like
+        // every other typed key.
+        let graph = match map.remove("graph") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(serde_yaml::Value::String(value)) => Some(value),
+            Some(_) => return Err(D::Error::custom("addons.graph must be a string")),
+        };
+        Ok(Self {
+            graph,
+            unknown: map.into_keys().collect(),
+        })
+    }
+}
+
+/// Where [`Config::graph_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphSource {
+    /// `ENGRAM_GRAPH_BACKEND`.
+    Env,
+    /// `addons.graph`.
+    Addons,
+    /// `graph.backend`, when it names something other than the default.
+    GraphBackend,
+    /// Nothing selected anything. `graph.backend: sqlite` lands here too: it is the
+    /// field's default, so it cannot be told from an absent `graph:` block.
+    Default,
+}
+
+/// The graph add-on a config (plus the environment) selects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphSelection {
+    /// `Err(raw)` is a name this binary does not know.
+    pub addon: Result<GraphAddon, String>,
+    /// The value as written, trimmed. `native` stays `native` here even though it
+    /// resolves to `neo4j`, so a refusal can repeat the operator's own spelling.
+    pub raw: String,
+    pub source: GraphSource,
 }
 
 /// One agent identity: which memory stores it owns, and which vault it reads.
@@ -207,6 +286,11 @@ pub struct VectorRecall {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Graph {
     /// `sqlite` (the default): the graph is a local file, `<engram home>/index/graph.db`.
+    ///
+    /// This key keeps its 1.9.x vocabulary (`sqlite`, `native`, `graphiti_compat`) so
+    /// a config written by 2.0 still loads on older binaries. The 2.0 names `neo4j`
+    /// and `graphiti` are valid only under `addons.graph` and in
+    /// `ENGRAM_GRAPH_BACKEND`; readers go through [`Config::graph_selection`].
     ///
     /// `native` (Neo4j) and `graphiti_compat` (Graphiti) were removed in 1.5.0. They
     /// still LOAD, because `validate()` runs on every load and `engram-graph-to-sqlite`
@@ -545,6 +629,40 @@ impl Config {
         }
         config.validate()?;
         Ok(config)
+    }
+
+    /// The graph add-on this install selects, reading `ENGRAM_GRAPH_BACKEND`.
+    pub fn graph_selection(&self) -> GraphSelection {
+        self.graph_selection_from(std::env::var("ENGRAM_GRAPH_BACKEND").ok().as_deref())
+    }
+
+    /// [`Config::graph_selection`] with the environment value passed in, so tests need
+    /// no process environment.
+    ///
+    /// Precedence: `env` (non-empty after trimming), then `addons.graph` (likewise),
+    /// then `graph.backend`, then `sqlite`. `native` resolves to `neo4j` and
+    /// `graphiti_compat` to `graphiti` wherever they appear; matching is exact after
+    /// trimming, with no case folding. This never fails: an unknown name comes back as
+    /// `addon: Err(raw)`.
+    pub fn graph_selection_from(&self, env: Option<&str>) -> GraphSelection {
+        let present = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        };
+        let (raw, source) = if let Some(raw) = env.and_then(present) {
+            (raw, GraphSource::Env)
+        } else if let Some(raw) = self.addons.graph.as_deref().and_then(present) {
+            (raw, GraphSource::Addons)
+        } else if let Some(raw) = present(&self.graph.backend).filter(|raw| raw != "sqlite") {
+            (raw, GraphSource::GraphBackend)
+        } else {
+            (GraphAddon::DEFAULT.name().to_string(), GraphSource::Default)
+        };
+        GraphSelection {
+            addon: GraphAddon::parse(&raw).ok_or_else(|| raw.clone()),
+            raw,
+            source,
+        }
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1113,6 +1231,206 @@ mod tests {
         assert!(config.recall.inject.enabled);
         assert_eq!(config.recall.inject.timeout_ms, 2500);
         assert_eq!(config.recall.inject.k, 4);
+    }
+
+    fn from_yaml(yaml: &str) -> Config {
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        config.validate().expect("the config must load");
+        config
+    }
+
+    fn source_name(source: GraphSource) -> &'static str {
+        match source {
+            GraphSource::Env => "env",
+            GraphSource::Addons => "addons",
+            GraphSource::GraphBackend => "graph_backend",
+            GraphSource::Default => "default",
+        }
+    }
+
+    fn alias_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../tests/fixtures/addon_aliases.json")).unwrap()
+    }
+
+    /// The file every install has today: no `addons:` block, so nothing changes.
+    #[test]
+    fn no_addons_block_changes_nothing() {
+        let config = from_yaml("backend: ollama\n");
+        assert!(config.addons.is_empty());
+        assert_eq!(config.addons, Addons::default());
+        let selection = config.graph_selection_from(None);
+        assert_eq!(selection.addon, Ok(GraphAddon::Sqlite));
+        assert_eq!(selection.raw, "sqlite");
+        assert_eq!(selection.source, GraphSource::Default);
+        for rendered in [
+            serde_json::to_string(&config).unwrap(),
+            serde_yaml::to_string(&config).unwrap(),
+        ] {
+            assert!(
+                !rendered.contains("addons"),
+                "unexpected addons in {rendered}"
+            );
+        }
+        assert_eq!(config.graph.backend, "sqlite", "graph.backend is untouched");
+    }
+
+    /// The precedence rule and the alias table are pinned by one fixture that the
+    /// Python helper reads too.
+    #[test]
+    fn selection_cases_match_the_shared_fixture() {
+        let fixture = alias_fixture();
+        let cases = fixture["selection_cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.graph_selection_from(case["env"].as_str());
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                selection.addon.as_ref().ok().map(|addon| addon.name()),
+                case["expected_addon"].as_str(),
+                "{name}"
+            );
+            if let Err(raw) = &selection.addon {
+                assert_eq!(raw, &selection.raw, "{name}");
+            }
+            assert_eq!(
+                source_name(selection.source),
+                case["expected_source"].as_str().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Every name the fixture rejects must stay unresolved through the config path
+    /// (an empty or blank value is "unset" and falls through instead).
+    #[test]
+    fn rejected_spellings_never_select_an_addon() {
+        for spelling in alias_fixture()["rejected_spellings"].as_array().unwrap() {
+            let spelling = spelling.as_str().unwrap();
+            let config = from_yaml(&format!(
+                "backend: ollama\naddons: {{graph: {}}}\n",
+                serde_json::to_string(spelling).unwrap()
+            ));
+            let selection = config.graph_selection_from(None);
+            if spelling.trim().is_empty() {
+                assert_eq!(selection.source, GraphSource::Default, "{spelling:?}");
+                assert_eq!(selection.addon, Ok(GraphAddon::Sqlite), "{spelling:?}");
+            } else {
+                assert_eq!(selection.addon, Err(spelling.to_string()), "{spelling:?}");
+            }
+        }
+    }
+
+    /// `graph.backend` keeps its 1.9.x vocabulary, so a 2.0-written config still loads
+    /// on 1.9.x and `pre-2.0-local`. The new names live under `addons.graph`.
+    #[test]
+    fn graph_backend_still_rejects_names_outside_the_1_9_vocabulary() {
+        for new in ["graphiti", "neo4j", "Native", "kuzu", ""] {
+            let config: Config =
+                serde_yaml::from_str(&format!("backend: ollama\ngraph: {{backend: '{new}'}}\n"))
+                    .unwrap();
+            assert!(
+                config.validate().is_err(),
+                "graph.backend: {new:?} must not load"
+            );
+        }
+        for old in ["sqlite", "native", "graphiti_compat"] {
+            from_yaml(&format!("backend: ollama\ngraph: {{backend: {old}}}\n"));
+        }
+        // ...and the same names are fine under addons.graph.
+        for new in ["graphiti", "neo4j", "sqlite"] {
+            from_yaml(&format!("backend: ollama\naddons: {{graph: {new}}}\n"));
+        }
+    }
+
+    #[test]
+    fn an_unknown_addons_graph_value_loads_and_is_reported() {
+        let config = from_yaml("backend: ollama\naddons: {graph: kuzu}\n");
+        assert_eq!(config.addons.graph.as_deref(), Some("kuzu"));
+        let selection = config.graph_selection_from(None);
+        assert_eq!(selection.addon, Err("kuzu".to_string()));
+        assert_eq!(selection.source, GraphSource::Addons);
+        // an unknown environment value is just as non-fatal
+        let selection = config.graph_selection_from(Some("memgraph"));
+        assert_eq!(selection.addon, Err("memgraph".to_string()));
+        assert_eq!(selection.source, GraphSource::Env);
+    }
+
+    #[test]
+    fn unknown_keys_under_addons_load_and_are_listed() {
+        let config = from_yaml(
+            "backend: ollama\naddons: {wiki: auto, graph: neo4j, llm: {a: 1}, grph: graphiti}\n",
+        );
+        assert_eq!(config.addons.graph.as_deref(), Some("neo4j"));
+        assert_eq!(config.addons.unknown, ["grph", "llm", "wiki"]);
+        assert!(!config.addons.is_empty());
+        // a misspelt key selects nothing
+        assert_eq!(
+            config.graph_selection_from(None).addon,
+            Ok(GraphAddon::Neo4j)
+        );
+        let misspelt = from_yaml("backend: ollama\naddons: {grph: graphiti}\n");
+        assert_eq!(misspelt.addons.graph, None);
+        assert_eq!(misspelt.addons.unknown, ["grph"]);
+        assert_eq!(
+            misspelt.graph_selection_from(None).source,
+            GraphSource::Default
+        );
+    }
+
+    #[test]
+    fn an_empty_or_null_addons_block_is_the_default() {
+        for yaml in [
+            "backend: ollama\naddons:\n",
+            "backend: ollama\naddons: {}\n",
+            "backend: ollama\naddons: ~\n",
+            "backend: ollama\naddons: {graph: null}\n",
+            "backend: ollama\n",
+        ] {
+            let config = from_yaml(yaml);
+            assert_eq!(config.addons, Addons::default(), "{yaml:?}");
+            assert_eq!(
+                config.graph_selection_from(None).addon,
+                Ok(GraphAddon::Sqlite),
+                "{yaml:?}"
+            );
+        }
+    }
+
+    /// `addons.graph` is typed like every other key: a non-string is a parse error,
+    /// not a silent default.
+    #[test]
+    fn a_non_string_addons_graph_is_a_type_error() {
+        for yaml in [
+            "addons: {graph: 3}\n",
+            "addons: {graph: [sqlite]}\n",
+            "addons: sqlite\n",
+        ] {
+            assert!(
+                serde_yaml::from_str::<Config>(yaml).is_err(),
+                "{yaml:?} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn addons_graph_round_trips_and_wins_over_graph_backend() {
+        let config = from_yaml("addons: {graph: graphiti}\ngraph: {backend: native}\n");
+        let rendered = serde_yaml::to_string(&config).unwrap();
+        let again: Config = serde_yaml::from_str(&rendered).unwrap();
+        assert_eq!(again.addons, config.addons);
+        assert_eq!(
+            config.graph.backend, "native",
+            "the legacy key is kept as written"
+        );
+        let selection = config.graph_selection_from(None);
+        assert_eq!(selection.addon, Ok(GraphAddon::Graphiti));
+        assert_eq!(selection.source, GraphSource::Addons);
     }
 
     #[test]

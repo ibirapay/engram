@@ -592,6 +592,7 @@ dependencies = [
 name = "engram-config"
 version = "0.1.0"
 dependencies = [
+ "engram-addons",
  "engram-paths",
  "serde",
  "serde_json",

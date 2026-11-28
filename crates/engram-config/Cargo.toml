@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+engram-addons = { path = "../engram-addons" }
 engram-paths = { path = "../engram-paths" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
