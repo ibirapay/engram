@@ -1,0 +1,17 @@
+[package]
+name = "engram-addons"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Set only by the crate that builds the add-on (engram-app forwards embed-onnx).
+# Phase 3 adds graphiti, phase 7 adds neo4j.
+embed-onnx = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

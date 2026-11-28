@@ -1,0 +1,352 @@
+//! The add-on registry: a closed, in-tree, const table of the optional pieces an
+//! engram build can contain (graph backends, the embed server, ...).
+//!
+//! Rows are always present; only `compiled` depends on Cargo features, so an add-on
+//! that is not built in stays listable (the refusal hint and `engram-app addons list`
+//! need that). The crate is a leaf: it has no engram dependencies, and a Cargo
+//! feature declared here is forwarded only by the crate that implements the add-on.
+//!
+//! `tests/fixtures/addon_aliases.json` pins the graph names, the legacy aliases and
+//! the selection precedence; `bin/engram_addons.py` is its Python twin.
+
+use serde::{Serialize, Serializer};
+
+pub mod embed;
+pub mod graph;
+
+pub use graph::{GRAPH_CONTRACT_VERSION, GraphAddon};
+
+/// Schema version of `engram-app addons list --json`.
+pub const REGISTRY_VERSION: u32 = 1;
+
+/// What kind of piece an add-on is. Later phases add wiki, vector, llm and agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddonKind {
+    Graph,
+    Embed,
+}
+
+impl AddonKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            AddonKind::Graph => "graph",
+            AddonKind::Embed => "embed",
+        }
+    }
+}
+
+/// A named thing an add-on can do. The strings are part of the `addons list --json`
+/// output, so they are fixed by `name()` and nowhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Capability {
+    /// Isolates by (tenant, slug).
+    ScopeSlug,
+    /// `GraphRead::facts_for_tokens`, the per-prompt fast path.
+    FactLookup,
+    /// `GraphRead::keyword_files` and `semantic_files`.
+    FileRecall,
+    /// The Rust sync protocol (`GraphWrite`).
+    NativeWrite,
+    /// The `WriterStatus` trait.
+    WriterStatus,
+    /// `GraphRead::stats`.
+    Stats,
+    /// `GraphRead::neighbors`.
+    Neighbors,
+}
+
+impl Capability {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Capability::ScopeSlug => "scope:slug",
+            Capability::FactLookup => "fact_lookup",
+            Capability::FileRecall => "file_recall",
+            Capability::NativeWrite => "native_write",
+            Capability::WriterStatus => "writer_status",
+            Capability::Stats => "stats",
+            Capability::Neighbors => "neighbors",
+        }
+    }
+}
+
+impl Serialize for Capability {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+/// A long-running dependency an add-on needs, and the config key that locates it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Service {
+    pub name: &'static str,
+    pub config_key: &'static str,
+}
+
+/// Something the installer must provide for an add-on. The variant set is owned by
+/// the phase that first has a row using it; no phase-2 row does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InstallDep {
+    /// A uv-managed venv built from a requirements FILE (no package pins in Rust).
+    UvVenv {
+        dir: &'static str,
+        requirements: &'static str,
+    },
+    Compose {
+        file: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct AddonDescriptor {
+    pub kind: AddonKind,
+    /// The canonical config value.
+    pub name: &'static str,
+    pub summary: &'static str,
+    /// The kind's out-of-process JSON contract version; 0 = none.
+    pub contract_version: u32,
+    pub capabilities: &'static [Capability],
+    pub services: &'static [Service],
+    pub install_deps: &'static [InstallDep],
+    /// The Cargo feature that builds it; `None` = always built, or not buildable yet.
+    pub feature: Option<&'static str>,
+    pub compiled: bool,
+    /// Legacy config spellings that resolve to this row.
+    pub aliases: &'static [&'static str],
+}
+
+impl AddonDescriptor {
+    pub fn supports(&self, capability: Capability) -> bool {
+        self.capabilities.contains(&capability)
+    }
+}
+
+/// Every add-on this crate knows, in a fixed order.
+pub static ADDONS: &[AddonDescriptor] =
+    &[graph::SQLITE, graph::NEO4J, graph::GRAPHITI, embed::ONNX];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../tests/fixtures/addon_aliases.json")).unwrap()
+    }
+
+    #[test]
+    fn ids_are_unique() {
+        let mut ids = BTreeSet::new();
+        for row in ADDONS {
+            assert!(
+                ids.insert((row.kind.name(), row.name)),
+                "duplicate add-on {}/{}",
+                row.kind.name(),
+                row.name
+            );
+        }
+        // within one kind a name and an alias never collide either
+        let mut spellings = BTreeSet::new();
+        for row in ADDONS {
+            for spelling in std::iter::once(&row.name).chain(row.aliases) {
+                assert!(
+                    spellings.insert((row.kind.name(), *spelling)),
+                    "{}/{spelling} is spelt by two rows",
+                    row.kind.name()
+                );
+            }
+        }
+        assert_eq!(ids.len(), ADDONS.len());
+    }
+
+    /// Driven by the table the Python twin reads.
+    #[test]
+    fn aliases_resolve_and_never_shadow_a_canonical_name() {
+        let table = fixture();
+        let names: Vec<&str> = table["graph_addons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let ours: Vec<&str> = GraphAddon::ALL.iter().map(|a| a.name()).collect();
+        assert_eq!(
+            ours, names,
+            "registry and fixture list the same graph add-ons"
+        );
+
+        let aliases = table["graph_aliases"].as_object().unwrap();
+        let registry_aliases: BTreeSet<&str> = GraphAddon::ALL
+            .iter()
+            .flat_map(|a| a.descriptor().aliases.iter().copied())
+            .collect();
+        let fixture_aliases: BTreeSet<&str> = aliases.keys().map(String::as_str).collect();
+        assert_eq!(registry_aliases, fixture_aliases);
+
+        for (alias, canonical) in aliases {
+            let canonical = canonical.as_str().unwrap();
+            assert!(
+                !names.contains(&alias.as_str()),
+                "alias {alias} shadows a canonical name"
+            );
+            let resolved = GraphAddon::parse(alias).expect(alias);
+            assert_eq!(resolved.name(), canonical, "{alias}");
+            assert!(
+                resolved.descriptor().aliases.contains(&alias.as_str()),
+                "{alias} is declared by the row it resolves to"
+            );
+        }
+        for name in &names {
+            assert_eq!(GraphAddon::parse(name).unwrap().name(), *name);
+        }
+
+        // matching trims and is otherwise exact: no case folding, no near-misses
+        for rejected in table["rejected_spellings"].as_array().unwrap() {
+            let rejected = rejected.as_str().unwrap();
+            assert_eq!(GraphAddon::parse(rejected), None, "{rejected:?}");
+        }
+        for case in table["selection_cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let raw = case["expected_raw"].as_str().unwrap();
+            let expected = case["expected_addon"].as_str();
+            assert_eq!(
+                GraphAddon::parse(raw).map(GraphAddon::name),
+                expected,
+                "{name}: raw {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_names_are_stable_strings() {
+        let expected = [
+            (Capability::ScopeSlug, "scope:slug"),
+            (Capability::FactLookup, "fact_lookup"),
+            (Capability::FileRecall, "file_recall"),
+            (Capability::NativeWrite, "native_write"),
+            (Capability::WriterStatus, "writer_status"),
+            (Capability::Stats, "stats"),
+            (Capability::Neighbors, "neighbors"),
+        ];
+        for (capability, name) in expected {
+            assert_eq!(capability.name(), name);
+            assert_eq!(
+                serde_json::to_value(capability).unwrap(),
+                serde_json::Value::String(name.to_string())
+            );
+        }
+        assert_eq!(AddonKind::Graph.name(), "graph");
+        assert_eq!(AddonKind::Embed.name(), "embed");
+        assert_eq!(
+            serde_json::to_value(AddonKind::Embed).unwrap(),
+            serde_json::json!("embed")
+        );
+    }
+
+    #[test]
+    fn each_compiled_graph_row_declares_scope_slug() {
+        let mut compiled = 0;
+        for addon in GraphAddon::ALL {
+            let row = addon.descriptor();
+            assert_eq!(row.compiled, addon.is_compiled(), "{}", row.name);
+            if row.compiled {
+                compiled += 1;
+                assert!(row.supports(Capability::ScopeSlug), "{}", row.name);
+            }
+        }
+        assert!(compiled >= 1, "sqlite is always built");
+        assert!(GraphAddon::DEFAULT.is_compiled());
+        assert_eq!(GraphAddon::DEFAULT, GraphAddon::Sqlite);
+        let sqlite = GraphAddon::Sqlite.descriptor();
+        assert_eq!(
+            sqlite.capabilities,
+            [
+                Capability::ScopeSlug,
+                Capability::FactLookup,
+                Capability::FileRecall,
+                Capability::NativeWrite,
+                Capability::WriterStatus,
+                Capability::Stats,
+                Capability::Neighbors,
+            ]
+        );
+        assert!(GraphAddon::Sqlite.supports(Capability::Stats));
+        assert!(!GraphAddon::Graphiti.supports(Capability::Stats));
+    }
+
+    /// Compared with `cfg!`, never a literal: `cargo test -p engram-graph` builds the
+    /// registry without the feature.
+    #[test]
+    fn embed_onnx_tracks_the_cargo_feature() {
+        assert_eq!(embed::ONNX.compiled, cfg!(feature = "embed-onnx"));
+        assert_eq!(embed::ONNX.feature, Some("embed-onnx"));
+        assert_eq!(embed::ONNX.kind, AddonKind::Embed);
+        assert_eq!(embed::ONNX.contract_version, 0);
+    }
+
+    #[test]
+    fn unbuilt_rows_advertise_no_feature_and_no_capabilities() {
+        for row in ADDONS {
+            assert!(row.services.is_empty(), "{}", row.name);
+            assert!(row.install_deps.is_empty(), "{}", row.name);
+            if row.kind == AddonKind::Graph {
+                assert_eq!(row.contract_version, GRAPH_CONTRACT_VERSION, "{}", row.name);
+                if !row.compiled {
+                    assert_eq!(row.feature, None, "{}", row.name);
+                    assert!(row.capabilities.is_empty(), "{}", row.name);
+                }
+            }
+        }
+        assert!(embed::ONNX.capabilities.is_empty());
+        for addon in [GraphAddon::Neo4j, GraphAddon::Graphiti] {
+            assert!(!addon.is_compiled());
+            assert!(!addon.descriptor().compiled);
+        }
+    }
+
+    #[test]
+    fn the_registry_serialises_with_the_documented_shape() {
+        let rows = serde_json::to_value(ADDONS).unwrap();
+        let sqlite = &rows[0];
+        assert_eq!(sqlite["kind"], "graph");
+        assert_eq!(sqlite["name"], "sqlite");
+        assert_eq!(sqlite["compiled"], true);
+        assert_eq!(sqlite["feature"], serde_json::Value::Null);
+        assert_eq!(sqlite["contract_version"], 1);
+        assert_eq!(sqlite["aliases"], serde_json::json!([]));
+        assert_eq!(
+            sqlite["capabilities"],
+            serde_json::json!([
+                "scope:slug",
+                "fact_lookup",
+                "file_recall",
+                "native_write",
+                "writer_status",
+                "stats",
+                "neighbors"
+            ])
+        );
+        assert_eq!(rows[1]["aliases"], serde_json::json!(["native"]));
+        assert_eq!(rows[2]["aliases"], serde_json::json!(["graphiti_compat"]));
+        assert_eq!(rows[3]["kind"], "embed");
+        assert_eq!(rows[3]["feature"], "embed-onnx");
+        assert_eq!(REGISTRY_VERSION, 1);
+    }
+
+    #[test]
+    fn install_deps_serialise_with_a_type_tag() {
+        let dep = InstallDep::UvVenv {
+            dir: "graph/venv",
+            requirements: "graph/requirements.txt",
+        };
+        assert_eq!(
+            serde_json::to_value(dep).unwrap(),
+            serde_json::json!({"type": "uv_venv", "dir": "graph/venv", "requirements": "graph/requirements.txt"})
+        );
+        assert_eq!(
+            serde_json::to_value(InstallDep::Compose { file: "c.yml" }).unwrap(),
+            serde_json::json!({"type": "compose", "file": "c.yml"})
+        );
+    }
+}
