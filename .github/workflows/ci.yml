@@ -15,19 +15,64 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust workspace
+    name: Rust workspace (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Default features: builds engram-embed (fastembed / onnxruntime).
+          - name: default features
+            features: ""
+          # The slim build: no fastembed, so ort's build script never runs.
+          - name: no default features
+            features: "--no-default-features"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
       # --locked: a CI run that silently updates Cargo.lock is not testing the
       # dependency set the branch actually ships.
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked ${{ matrix.features }} -- -D warnings
+      - run: cargo test --workspace --locked ${{ matrix.features }}
+      # Positive check for the "default on" half of the gate: if `default =
+      # ["embed-onnx"]` were dropped, the default leg above would still pass while
+      # silently skipping engram-embed (install.sh skips a missing binary).
+      - name: The default build ships engram-embed
+        if: matrix.features == ''
+        run: |
+          set -euo pipefail
+          cargo build -p engram-app --bins --locked
+          test -x target/debug/engram-embed
+          test -x target/debug/engram-mcp
+      # Negative checks for the feature gate, run once, on the feature-off leg.
+      - name: engram-embed requires embed-onnx
+        if: matrix.features != ''
+        run: |
+          set -uo pipefail
+          if cargo build -p engram-app --bin engram-embed --no-default-features --locked 2> embed.err; then
+            echo "::error::engram-embed built without the embed-onnx feature"; exit 1
+          fi
+          grep -q 'requires the features: `embed-onnx`' embed.err || { cat embed.err; echo "::error::expected a required-features error"; exit 1; }
+      - name: No fastembed or ort in the feature-off tree
+        if: matrix.features != ''
+        run: |
+          set -uo pipefail
+          if cargo tree -p engram-app --no-default-features --locked --prefix none | grep -E '^(fastembed|ort) '; then
+            echo "::error::fastembed/ort leaked into the no-default-features dependency tree"; exit 1
+          fi
+      - name: The feature-off build skips engram-embed
+        if: matrix.features != ''
+        run: |
+          set -euo pipefail
+          cargo build -p engram-app --bins --no-default-features --locked
+          test ! -e target/debug/engram-embed
+          test -x target/debug/engram-mcp
 
   python:
     name: Python and shell
@@ -61,6 +106,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the shipped binaries
         run: cargo build --release --locked -p engram-app --bins
+      - name: Assert all ten shipped binaries were built
+        run: |
+          set -euo pipefail
+          for b in engram-app engram-embed engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall-hook engram-recall engram-wiki-index; do
+            test -x "target/release/$b" || { echo "::error::target/release/$b was not built"; exit 1; }
+          done
       - name: Assert no baked-in root paths or slugs
         run: |
           set -euo pipefail

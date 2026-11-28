@@ -22,6 +22,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+// The registry's `compiled` flag for the ONNX embed add-on must equal the Cargo
+// feature this crate was built with. `embed-onnx` forwards to engram-addons, so
+// the two only diverge if someone enables `engram-addons/embed-onnx` directly
+// (`--features engram-addons/embed-onnx`); that now fails to compile instead of
+// reporting an add-on this build does not contain.
+const _: () = assert!(engram_addons::embed::ONNX.compiled == cfg!(feature = "embed-onnx"));
+
 #[derive(Parser)]
 struct Args {
     /// Path to engram.yaml. Resolved via engram-paths when omitted, so this binary
