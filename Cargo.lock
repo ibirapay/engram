@@ -606,6 +606,7 @@ dependencies = [
 name = "engram-graph"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "engram-addons",
  "engram-config",
