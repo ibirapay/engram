@@ -110,12 +110,12 @@ function Empty({title, detail}) {
   return <div className="empty"><CircleDot size={28}/><strong>{title}</strong><span>{detail}</span></div>;
 }
 
-function Navigation({view, setView, open, setOpen, wikiUrl}) {
+function Navigation({view, setView, open, setOpen, wikiUrl, wikiOff}) {
   return <aside className={`navigation ${open ? "nav-open" : ""}`}>
     <div className="brand"><div className="brand-mark"><BrainCircuit size={23}/></div><div><strong>Engram</strong><span>Memory Atlas</span></div></div>
     <nav aria-label="Primary navigation">
-      {NAV.map(([id, label, Icon]) => {
-        // "Wiki" opens the selected tenant's SilverBullet vault in a new tab — a
+      {NAV.filter(([id]) => !(id === "wiki" && wikiOff)).map(([id, label, Icon]) => {
+        // "Wiki" is absent where addons.wiki is off for every tenant. Otherwise it opens the selected tenant's SilverBullet vault in a new tab — a
         // different origin with its own login, so a link, never an embed. With no
         // resolvable tenant (scope=all / untenanted) it falls back to the Tenants view.
         if (id === "wiki") {
@@ -701,20 +701,22 @@ function TenantsPage() {
   if (!data) return <Spinner label="Loading tenants…"/>;
   if (!data.enabled) return <div className="page-content"><span className="eyebrow">Tenants</span><h2>Identity boundaries</h2><Empty title="Tenancy not configured" detail="This install runs untenanted — every memory store shares one collection and Graphiti's 'canonical' group. Add a tenants: block to engram.yaml to partition identities."/></div>;
   return <div className="page-content tenant-page">
-    <div className="section-heading"><div><span className="eyebrow">Tenants</span><h3>{data.tenants.length} configured · wiki suffix {data.suffix}</h3></div><button className="action-button" onClick={load}><RefreshCw size={15}/>Refresh</button></div>
+    <div className="section-heading"><div><span className="eyebrow">Tenants</span><h3>{data.tenants.length} configured{data.wiki?.effective === false ? "" : ` · wiki suffix ${data.suffix}`}</h3></div><button className="action-button" onClick={load}><RefreshCw size={15}/>Refresh</button></div>
     <Notice tone="info">A tenant is one agent's world: the memory stores it owns, the vault it reads, and the Qdrant collections and Graphiti group it writes. Shown read-only — edit the tenants: block in engram.yaml to change it.</Notice>
+    {data.wiki && <Notice tone={data.wiki.problem ? "warning" : "info"}>Wiki add-on: {data.wiki.raw ? `addons.wiki is ${data.wiki.raw}` : "state unknown"}, {data.wiki.effective ? "on for the tenants marked on below" : "off for every tenant"}. Shown read-only — set addons.wiki in engram.yaml; it is on only for a tenant that declares a vault.{data.wiki.problem ? ` ${data.wiki.problem}.` : ""}</Notice>}
     <div className="tenant-grid">{data.tenants.map(tenant => <article className="tenant-card" key={tenant.name}>
       <div className="section-heading"><div><span className="eyebrow">{tenant.graph_group}</span><h3>{tenant.label}</h3></div><Badge>{tenant.count} {tenant.count === 1 ? "memory" : "memories"}</Badge></div>
       <dl className="metadata">
         <div><dt>Vault</dt><dd className="llm-mono">{tenant.vault || "—"}</dd></div>
         <div><dt>Memory collection</dt><dd className="llm-mono">{tenant.memory_collection}</dd></div>
-        <div><dt>Wiki collection</dt><dd className="llm-mono">{tenant.wiki_collection}</dd></div>
+        <div><dt>Wiki collection</dt><dd className="llm-mono">{tenant.wiki === false ? "off" : tenant.wiki_collection}</dd></div>
+        {tenant.wiki !== undefined && <div><dt>Wiki</dt><dd>{tenant.wiki ? "on" : "off"}</dd></div>}
         <div><dt>Graph group</dt><dd className="llm-mono">{tenant.graph_group}</dd></div>
         <div><dt>Agent subtree</dt><dd className="llm-mono">{tenant.agent_subtree}</dd></div>
         <div><dt>Section facts</dt><dd>{tenant.extract_facts ? "extracted" : "off"}</dd></div>
       </dl>
       <div className="tenant-slugs"><span>Stores<Hint text={HINTS.slug} label="Store"/></span>{tenant.slugs.length ? tenant.slugs.map(slug => <Badge key={slug} tone="neutral">{slug}</Badge>) : <em>none</em>}</div>
-      <a className="action-button" href={tenant.wiki_url} target="_blank" rel="noopener noreferrer"><ExternalLink size={15}/>Open wiki</a>
+      {tenant.wiki_url && <a className="action-button" href={tenant.wiki_url} target="_blank" rel="noopener noreferrer"><ExternalLink size={15}/>Open wiki</a>}
     </article>)}</div>
   </div>;
 }
@@ -748,7 +750,7 @@ function App() {
   // unowned slug leaves it null (Navigation then routes "Wiki" to the Tenants view).
   const wikiUrl = useMemo(() => (tenants?.tenants || []).find(tenant => (tenant.slugs || []).includes(url.project))?.wiki_url || null, [tenants, url.project]);
   return <div className="app-shell">
-    <Navigation view={url.view} setView={url.setView} open={navOpen} setOpen={setNavOpen} wikiUrl={wikiUrl}/>{navOpen && <button className="nav-scrim" onClick={() => setNavOpen(false)} aria-label="Close navigation"/>}
+    <Navigation view={url.view} setView={url.setView} open={navOpen} setOpen={setNavOpen} wikiUrl={wikiUrl} wikiOff={tenants?.wiki?.effective === false}/>{navOpen && <button className="nav-scrim" onClick={() => setNavOpen(false)} aria-label="Close navigation"/>}
     <main className="workspace"><WorkspaceHeader view={url.view} project={url.project} setProject={value => {url.setProject(value); setSelected(null);}} projects={projects} coverage={snapshot?.coverage} setNavOpen={setNavOpen}/>
       {error && <div className="fatal-state"><Notice>{error}</Notice><button onClick={load}><RefreshCw size={16}/>Retry</button></div>}
       {!snapshot && !error && <Spinner/>}

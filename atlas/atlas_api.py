@@ -709,11 +709,38 @@ def atlas_llm(limit: int = Query(300, ge=1, le=2000),
             "captured": "generation calls (python: engram_llm + graphiti)"}
 
 
+def _wiki_helper() -> bool:
+    """Whether the installed engram_addons.py knows the wiki add-on. One that predates
+    it is the old-helper case: the wiki then counts as on wherever a tenant has a vault,
+    which is what Atlas showed before the add-on existed."""
+    return bool(_addons) and all(
+        hasattr(_addons, name) for name in ("wiki_on", "wiki_mode", "wiki_raw", "wiki_problem"))
+
+
+def _wiki_tenant_on(cfg: dict, name: str, has_vault: bool) -> bool:
+    """Whether the wiki is on for one tenant (addons.wiki and the tenant's vault)."""
+    return bool(_addons.wiki_on(cfg, name)) if _wiki_helper() else has_vault
+
+
+def _wiki_report(cfg: dict, effective: bool) -> dict:
+    """The install-wide `wiki` block of /api/atlas/tenants. `mode` is auto | true | false,
+    or null for a value that is not a mode (and with an old helper); `raw` is the
+    canonical word or the trimmed text; `effective` is whether the wiki is on for at
+    least one tenant, as the caller counted it; `problem` is why the wiki cannot do what
+    the config asks, or null."""
+    if not _wiki_helper():
+        return {"mode": None, "raw": None, "effective": effective, "problem": None}
+    return {"mode": _addons.wiki_mode(cfg), "raw": _addons.wiki_raw(cfg),
+            "effective": effective, "problem": _addons.wiki_problem(cfg)}
+
+
 @app.get("/api/atlas/tenants")
 def atlas_tenants():
     """The configured tenants and, for each, the memory stores (slugs) it owns,
-    its Qdrant collections, Graphiti group, vault, memory count, and the URL of
-    its SilverBullet vault (wiki-<name>.<suffix>). Read-only. Degrades to an
+    its Qdrant collections, Graphiti group, vault, memory count, whether the wiki
+    add-on is on for it (`wiki`) and, only then, the URL of its SilverBullet vault
+    (wiki-<name>.<suffix>; null otherwise). The install-wide `wiki` block carries
+    the mode. Read-only: `addons.wiki` is shown, never edited, here. Degrades to an
     untenanted payload if the tenant module is absent or no tenants are defined —
     atlas is fully usable untenanted."""
     try:
@@ -722,7 +749,8 @@ def atlas_tenants():
         cfg = {}
     suffix = _wiki_suffix(cfg)
     if _tenant is None or not _tenant.tenancy_enabled(cfg):
-        return {"enabled": False, "legacy": True, "suffix": suffix, "tenants": []}
+        return {"enabled": False, "legacy": True, "suffix": suffix, "tenants": [],
+                "wiki": _wiki_report(cfg, False)}
     counts = {project_dir.name: len(_memory_files(project_dir))
               for project_dir in _project_dirs()}
     out = []
@@ -730,6 +758,7 @@ def atlas_tenants():
         for name in _tenant.names(cfg):
             t = _tenant.resolve(cfg, name)
             slugs = [str(s) for s in t.slugs]
+            wiki_on = _wiki_tenant_on(cfg, name, bool(t.vault))
             out.append({
                 "name": name,
                 "label": t.label,
@@ -741,12 +770,15 @@ def atlas_tenants():
                 "wiki_collection": t.wiki_collection,
                 "graph_group": t.graph_group,
                 "count": sum(counts.get(s, 0) for s in slugs),
-                "wiki_url": f"https://wiki-{name}.{suffix}",
+                "wiki": wiki_on,
+                "wiki_url": f"https://wiki-{name}.{suffix}" if wiki_on else None,
             })
     except Exception as exc:
         return {"enabled": True, "legacy": False, "suffix": suffix,
-                "tenants": out, "warning": str(exc)[:180]}
-    return {"enabled": True, "legacy": False, "suffix": suffix, "tenants": out}
+                "tenants": out, "warning": str(exc)[:180],
+                "wiki": _wiki_report(cfg, any(row["wiki"] for row in out))}
+    return {"enabled": True, "legacy": False, "suffix": suffix, "tenants": out,
+            "wiki": _wiki_report(cfg, any(row["wiki"] for row in out))}
 
 
 def _synced_files_cached(slugs: list[str]) -> tuple[dict, str]:
