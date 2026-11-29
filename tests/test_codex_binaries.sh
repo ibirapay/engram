@@ -6,7 +6,8 @@
 #      tenant owning the enclosing store; without the flag it refuses to start.
 #   2. engram-mcp tools/list annotates every recall tool readOnlyHint=true — Codex's
 #      `writes` approval mode keys on it (see engram_codex.py) — and a tenant with a
-#      vault also lists the wiki tools, of which only wiki_write is not read-only.
+#      vault also lists the wiki tools, of which only wiki_write is not read-only, unless
+#      addons.wiki is false.
 #   3. engram-recall-hook accepts --nearest-store and --interactive-only: the
 #      first resolves the enclosing store's tenant from the payload cwd, the
 #      second injects nothing into a `codex exec` transcript.
@@ -91,6 +92,28 @@ wro="$(printf '%s' "$wtools" | jq '[.result.tools[] | select(.annotations.readOn
 wnot="$(printf '%s' "$wtools" | jq -r '[.result.tools[] | select(.annotations.readOnlyHint != true) | .name] | join(",")')"
 if [[ "$wn" == 5 && "$wro" == 4 && "$wnot" == wiki_write ]]; then ok "a vaulted tenant lists five tools; only wiki_write is not read-only"
 else bad "vaulted tenant tools/list: $wn tools, $wro read-only, not read-only: $wnot ($(cat "$T/err"))"; fi
+
+# 2c. The same vaulted tenant with `addons.wiki: false` lists only the recall tools: the wiki
+# tools exist where the wiki is on, and `true` with a vault lists all five.
+for mode in false true; do
+  cat > "$T/engram-vault-$mode.yaml" <<YAML
+vector_store:
+  enabled: false
+addons:
+  wiki: $mode
+tenants:
+  team-a:
+    slugs: ['${PROJ//\//-}']
+    vault: $VAULT
+YAML
+  mtools="$(printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+    | (cd "$SUB" && timeout 20 "$MCP" --config "$T/engram-vault-$mode.yaml" --nearest-store 2>"$T/err") | jq -c .)"
+  mn="$(printf '%s' "$mtools" | jq '.result.tools | length')"
+  mw="$(printf '%s' "$mtools" | jq '[.result.tools[] | select(.name | startswith("wiki_"))] | length')"
+  if [[ "$mode" == false && "$mn" == "$n" && "$mw" == 0 ]]; then ok "addons.wiki: false with a vault lists no wiki tool ($mn tools)"
+  elif [[ "$mode" == true && "$mn" == 5 && "$mw" == 3 ]]; then ok "addons.wiki: true with a vault lists the three wiki tools"
+  else bad "addons.wiki: $mode with a vault: $mn tools, $mw wiki tools ($(cat "$T/err"))"; fi
+done
 
 # 3. recall hook.
 prompt='what do you remember about the deployment pipeline please'

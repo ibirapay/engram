@@ -14,6 +14,14 @@
 #                                writer, its uv venv, Neo4j (docker compose) and the engram-graph
 #                                MCP server. Same as ENGRAM_GRAPH_ADDON)
 #   --vector | --no-vector      (build the Qdrant vector venv + register the MCP server)
+#   --silverbullet | --no-silverbullet
+#                               (a SilverBullet editor per vault; needs the wiki add-on ON: a
+#                                tenant with a `vault:` and addons.wiki auto or true. While it is
+#                                off this exits 2 and places nothing. The installer never removes
+#                                a vault, a wiki collection, a running editor, silverbullet.env, a
+#                                Traefik route or an installed engram-wiki-index when the wiki is
+#                                switched off; a fresh install with the wiki off does not install
+#                                engram-wiki-index)
 #   --hermes | --no-hermes      (also register the MCP servers with hermes; default: auto)
 #   --opencode | --no-opencode  (recall plugin + MCP server for opencode; default: auto)
 #   --codex | --no-codex        (also wire the Codex CLI: MCP, recall hook, AGENTS.md; default: auto)
@@ -253,6 +261,77 @@ print(("1" if rows[0].get("compiled") else "0") if rows else "")' "$name" 2>/dev
       GSEL_VIA="engram-app"
       { IFS= read -r GSEL_FEATURE; IFS= read -r GSEL_COMPILED; } <<<"$out"
     fi
+  fi
+  return 0
+}
+
+# read_wiki_selection <engram.yaml> — what `addons.wiki` says, from the same two authorities
+# as read_graph_selection and in the same order: the built `engram-app addons list --json`
+# (its `config.wiki` block), else bin/engram_addons.py (PyYAML). There is NO shell parser.
+# A FRESH install has no config: the mode is `auto`, no tenant declares a vault, so the wiki
+# is off. Sets
+#   WSEL_STATE    loaded | error      (error: the engine refuses to load the file; wiki off)
+#   WSEL_MODE     auto | true | false, empty for a value that is not a mode
+#   WSEL_RAW      the canonical word when the value is a mode, else its trimmed text
+#                 (the same text whichever authority answers; `yes` is reported as `true`)
+#   WSEL_SOURCE   addons | default
+#   WSEL_ON       1 when the wiki is on for at least one tenant, else 0
+#   WSEL_TENANTS  the tenants it is on for, sorted, space separated
+#   WSEL_PROBLEM  why the wiki cannot do what addons.wiki asks (a value that is not a mode,
+#                 `true` with no vault), else empty
+#   WSEL_ERROR    why the file does not load (WSEL_STATE=error)
+#   WSEL_VIA      what answered: engram-app | engram_addons.py | none (a fresh install)
+# and returns 1 when nothing could answer for an existing config (WSEL_VIA is then empty,
+# WSEL_ON 0: the caller says so and never guesses).
+read_wiki_selection(){
+  local cfg="$1" app="${RUST_OUT:-}/engram-app" out=""
+  WSEL_STATE="loaded"; WSEL_MODE="auto"; WSEL_RAW="auto"; WSEL_SOURCE="default"; WSEL_ON=0
+  WSEL_TENANTS=""; WSEL_PROBLEM=""; WSEL_ERROR=""; WSEL_VIA=""
+  if [[ ! -f "$cfg" ]]; then WSEL_VIA="none"; return 0; fi
+  WSEL_MODE=""; WSEL_RAW=""; WSEL_SOURCE=""
+  if [[ "${RUST_BUILT:-0}" == 1 && -x "$app" ]]; then
+    if out="$(env -u ENGRAM_GRAPH_BACKEND "$app" addons list --json --config "$cfg" 2>/dev/null \
+        | python3 -c 'import json, sys
+c = json.load(sys.stdin)["config"]
+w = c.get("wiki") or {}
+one = lambda v: " ".join(str(v or "").split())
+print("loaded" if c["loaded"] else "error")
+print(one(w.get("mode")))
+print(one(w.get("raw")))
+print(one(w.get("source")))
+print("1" if w.get("effective") else "0")
+print(one(" ".join(sorted(n for n, on in (w.get("tenants") or {}).items() if on))))
+print(one(w.get("problem")))
+print(one(c.get("error")))' 2>/dev/null)" && [[ -n "$out" ]]; then
+      WSEL_VIA="engram-app"
+    fi
+  fi
+  if [[ -z "$WSEL_VIA" ]]; then
+    if out="$(python3 -c 'import sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons as a
+cfg = yaml.safe_load(open(sys.argv[2])) or {}
+one = lambda v: " ".join(str(v or "").split())
+err = a.config_error(cfg)
+tenants = a.wiki_tenants(cfg)
+print("error" if err else "loaded")
+print(one(a.wiki_mode(cfg)))
+print(one(a.wiki_raw(cfg)))
+print(one(a.wiki_source(cfg)))
+print("1" if tenants else "0")
+print(one(" ".join(tenants)))
+print(one(a.wiki_problem(cfg)))
+print(one(err))' "$REPO/bin" "$cfg" 2>/dev/null)" && [[ -n "$out" ]]; then
+      WSEL_VIA="engram_addons.py"
+    fi
+  fi
+  if [[ -z "$WSEL_VIA" ]]; then WSEL_STATE=""; return 1; fi
+  {
+    IFS= read -r WSEL_STATE; IFS= read -r WSEL_MODE; IFS= read -r WSEL_RAW
+    IFS= read -r WSEL_SOURCE; IFS= read -r WSEL_ON; IFS= read -r WSEL_TENANTS
+    IFS= read -r WSEL_PROBLEM; IFS= read -r WSEL_ERROR
+  } <<<"$out"
+  if [[ "$WSEL_STATE" == error ]]; then
+    # a config that does not load serves no wiki, whatever the file says
+    WSEL_MODE=""; WSEL_RAW=""; WSEL_SOURCE=""; WSEL_ON=0; WSEL_TENANTS=""; WSEL_PROBLEM=""
   fi
   return 0
 }
@@ -697,6 +776,54 @@ graph_preflight(){
   return 0
 }
 
+# wiki_why_off — one phrase for why the wiki is off, for a message (WSEL_* must be read).
+wiki_why_off(){
+  if [[ "$WSEL_VIA" == none ]]; then
+    printf 'there is no engram.yaml yet, so no tenant declares a vault'
+  elif [[ "$WSEL_STATE" == error ]]; then
+    printf 'engram.yaml does not load: %s' "$WSEL_ERROR"
+  elif [[ -n "$WSEL_PROBLEM" ]]; then
+    printf '%s' "$WSEL_PROBLEM"
+  elif [[ "$WSEL_MODE" == false ]]; then
+    printf 'addons.wiki is false'
+  else
+    printf 'no tenant declares a vault'
+  fi
+}
+
+# wiki_preflight — runs after graph_preflight and before any file is placed. Reads
+# addons.wiki (read_wiki_selection) and:
+#   * --silverbullet with the wiki off exits 2: nothing was placed (a SilverBullet editor
+#     for a wiki the engine will not serve is the footprint of a switched-off add-on);
+#   * a problem (an unknown value, `true` with no vault) is a warning, never a stop;
+#   * an existing config nobody could read is a warning; --silverbullet then goes on (it
+#     is not known to be off) and the wiki is treated as unknown by the copy step.
+# Nothing here, or anywhere the wiki is concerned, deletes a vault, a collection, a running
+# editor, silverbullet.env, a Traefik route file or an installed engram-wiki-index.
+wiki_preflight(){
+  if ! read_wiki_selection "$CLAUDE/engram.yaml"; then
+    warn "could not read addons.wiki from $CLAUDE/engram.yaml (no usable engram-app build, and engram_addons.py needs PyYAML)"
+    warn "  -> the wiki is not known to be on or off; an installed engram-wiki-index is refreshed, a missing one is installed"
+    return 0
+  fi
+  [[ -n "$WSEL_PROBLEM" ]] && warn "engram.yaml: $WSEL_PROBLEM"
+  if [[ "$WANT_SILVERBULLET" == yes && "$WSEL_ON" != 1 ]]; then
+    echo "[engram] error: --silverbullet, but the wiki add-on is off ($(wiki_why_off)). Nothing was installed or changed." >&2
+    echo "  Give a tenant a \`vault:\` and leave addons.wiki at auto or true, or drop the flag." >&2
+    exit 2
+  fi
+  return 0
+}
+
+# wiki_binary_wanted — 0 when engram-wiki-index should be copied into $CLAUDE/rust: the wiki
+# is on for a tenant, or a copy is already installed (refreshed so it never lags the other
+# binaries; never deleted), or nobody could say whether the wiki is on. A fresh install with
+# the wiki off does not get it: the binary refuses while off (exit 4), so it would only be
+# dead weight, and the daemon's wiki task needs it only when the wiki is on.
+wiki_binary_wanted(){
+  [[ "$WSEL_ON" == 1 || -z "$WSEL_VIA" || -e "$CLAUDE/rust/engram-wiki-index" ]]
+}
+
 # install_graphiti_files — the add-on's scripts, prompt and pins into $CLAUDE/graph. Runs
 # BEFORE the Rust binaries are copied: a new binary refuses a recall reply that lacks the
 # `contract` key, while an old binary ignores it, so an install aborted after this point
@@ -905,6 +1032,11 @@ fi
 GRAPH_SELECTED=""; GRAPHITI_APPLY=1
 graph_preflight
 
+# ---- wiki add-on preflight (still BEFORE any file is placed) ----
+# --silverbullet with the wiki off is refused here (exit 2, nothing placed).
+WSEL_VIA=""; WSEL_ON=0
+wiki_preflight
+
 # ---- engram.env preflight (still BEFORE any file is placed) ----
 # The installer sources an existing engram.env further down (under `set -e`), and
 # memory_lib.sh sources it on every save. An assignment to a name bash owns (UID, EUID, PPID,
@@ -1066,20 +1198,13 @@ provision_silverbullet(){
   [[ -f "$compose" ]] || { warn "missing $compose"; return; }
   mkdir -p "$(dirname "$envf")"; touch "$envf"; chmod 600 "$envf"
 
-  # Which tenants have a vault? Ask the config, same resolver the rest uses.
+  # Which tenants does the wiki serve? The preflight already asked the engine (the built
+  # engram-app, else engram_addons.py): a tenant with a vault while addons.wiki is not
+  # false. If that could not be read then (PyYAML was not installed yet), ask once more.
   local tenants
-  tenants="$(python3 - "$CLAUDE/engram.yaml" <<'PYT' 2>/dev/null || true
-import sys
-try:
-    import yaml; cfg = yaml.safe_load(open(sys.argv[1])) or {}
-except Exception:
-    sys.exit(0)
-for name, entry in (cfg.get("tenants") or {}).items():
-    if str((entry or {}).get("vault") or "").strip():
-        print(name)
-PYT
-)"
-  [[ -n "$tenants" ]] || { warn "no tenant has a 'vault:' configured — nothing to serve"; return; }
+  [[ -n "$WSEL_VIA" ]] || read_wiki_selection "$CLAUDE/engram.yaml" || true
+  tenants="$WSEL_TENANTS"
+  [[ -n "$tenants" ]] || { warn "the wiki is on for no tenant (no 'vault:' configured, or it is unreadable) — nothing to serve"; return; }
 
   # One SB_USER per tenant, generated once and preserved. Service name wiki-<t>.
   #
@@ -1362,6 +1487,8 @@ if [[ "$RUST_BUILT" == 1 ]]; then
     # engram-embed only when THIS run built it: a target/release/engram-embed left by an
     # earlier default-feature build is stale. An already-installed copy is never deleted.
     [[ "$rust_bin" == engram-embed && "$EMBED_BUILT" != 1 ]] && continue
+    # engram-wiki-index only where the wiki is on, or a copy is already there (see wiki_binary_wanted)
+    [[ "$rust_bin" == engram-wiki-index ]] && ! wiki_binary_wanted && continue
     [[ -x "$RUST_OUT/$rust_bin" ]] && install -m 0755 "$RUST_OUT/$rust_bin" "$CLAUDE/rust/$rust_bin"
   done
   # Binaries retired with the Graphiti graph (1.5.0): drop copies left by older installs.
@@ -1714,6 +1841,10 @@ esac
 [[ "$WANT_WEB_AUTH" == "yes" ]] && provision_web_auth
 [[ "$WANT_SILVERBULLET" == "yes" ]] && provision_silverbullet
 
+# The wiki add-on, as the preflight read it (nothing was placed or removed on its account).
+if [[ -z "$WSEL_VIA" ]]; then say "wiki: not read (see the warning above)"
+elif [[ "$WSEL_ON" == 1 ]]; then say "wiki: on for $(wc -w <<<"$WSEL_TENANTS" | tr -d ' ') tenant(s): $WSEL_TENANTS"
+else say "wiki: off ($(wiki_why_off))"; fi
 say "done. Restart Claude Code so it loads the new commands + MCP server."
 say "To run engram AUTONOMOUSLY (unattended harvest/graduate/curate + Telegram approvals),"
 say "see AUTONOMY.md — set the backend, the auto_* flags in engram.yaml, and the Telegram token in $HOME/.config/engram/daemon.env."
