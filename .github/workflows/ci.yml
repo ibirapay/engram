@@ -27,6 +27,13 @@ jobs:
           # The slim build: no fastembed, so ort's build script never runs.
           - name: no default features
             features: "--no-default-features"
+          # The Graphiti add-on (`addons.graph: graphiti`) is a Cargo feature, off by
+          # default. These legs build, lint and test the workspace with it on; the
+          # feature-off legs above keep proving the default build is unchanged.
+          - name: graphiti
+            features: "--no-default-features --features engram-app/graphiti"
+          - name: default + graphiti
+            features: "--features engram-app/graphiti"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,7 +51,7 @@ jobs:
       # ["embed-onnx"]` were dropped, the default leg above would still pass while
       # silently skipping engram-embed (install.sh skips a missing binary).
       - name: The default build ships engram-embed
-        if: matrix.features == ''
+        if: matrix.name == 'default features'
         run: |
           set -euo pipefail
           cargo build -p engram-app --bins --locked
@@ -52,7 +59,7 @@ jobs:
           test -x target/debug/engram-mcp
       # Negative checks for the feature gate, run once, on the feature-off leg.
       - name: engram-embed requires embed-onnx
-        if: matrix.features != ''
+        if: matrix.name == 'no default features'
         run: |
           set -uo pipefail
           if cargo build -p engram-app --bin engram-embed --no-default-features --locked 2> embed.err; then
@@ -60,19 +67,41 @@ jobs:
           fi
           grep -q 'requires the features: `embed-onnx`' embed.err || { cat embed.err; echo "::error::expected a required-features error"; exit 1; }
       - name: No fastembed or ort in the feature-off tree
-        if: matrix.features != ''
+        if: matrix.name == 'no default features'
         run: |
           set -uo pipefail
           if cargo tree -p engram-app --no-default-features --locked --prefix none | grep -E '^(fastembed|ort) '; then
             echo "::error::fastembed/ort leaked into the no-default-features dependency tree"; exit 1
           fi
       - name: The feature-off build skips engram-embed
-        if: matrix.features != ''
+        if: matrix.name == 'no default features'
         run: |
           set -euo pipefail
           cargo build -p engram-app --bins --no-default-features --locked
           test ! -e target/debug/engram-embed
           test -x target/debug/engram-mcp
+      # The graphiti feature is pinned to the add-on registry by const assertions in
+      # engram-graph and engram-hybrid. Enabling a downstream crate's feature without
+      # the whole chain must not compile; run once, on the slim graphiti leg.
+      - name: A partly enabled graphiti feature does not compile
+        if: matrix.name == 'graphiti'
+        run: |
+          set -uo pipefail
+          if cargo build -p engram-graph --features engram-addons/graphiti --locked 2> graph.err; then
+            echo "::error::engram-graph built with engram-addons/graphiti but without its own graphiti feature"; exit 1
+          fi
+          grep -q 'evaluation panicked' graph.err || { cat graph.err; echo "::error::expected the const assertion to fail"; exit 1; }
+          if cargo build -p engram-hybrid --features engram-graph/graphiti --locked 2> hybrid.err; then
+            echo "::error::engram-hybrid built with engram-graph/graphiti but without its own graphiti feature"; exit 1
+          fi
+          grep -q 'evaluation panicked' hybrid.err || { cat hybrid.err; echo "::error::expected the const assertion to fail"; exit 1; }
+      - name: The graphiti feature adds no dependency
+        if: matrix.name == 'graphiti'
+        run: |
+          set -euo pipefail
+          cargo tree --workspace --no-default-features --locked --prefix none | sort -u > tree-off.txt
+          cargo tree --workspace --no-default-features --features engram-app/graphiti --locked --prefix none | sort -u > tree-on.txt
+          diff tree-off.txt tree-on.txt || { echo "::error::the graphiti feature changed the dependency tree"; exit 1; }
 
   python:
     name: Python and shell
@@ -124,6 +153,34 @@ jobs:
           rows = [r for r in doc["addons"] if r["kind"] == "graph" and r["name"] == "sqlite"]
           assert rows and rows[0]["compiled"] is True, rows
           '
+      - name: The graphiti row follows the feature
+        run: |
+          set -euo pipefail
+          # Off by default: listed with how to get it, serving nothing. On with the
+          # feature: compiled, nine capabilities. The footprint is the shared fixture's.
+          cargo build --release --locked -p engram-app --bin engram-app --no-default-features \
+            --features graphiti --target-dir target/graphiti
+          check() {
+            local bin="$1" compiled="$2"
+            out="$(HOME="$(mktemp -d)" "$bin" --config /nonexistent/engram.yaml addons list --json)"
+            printf '%s' "$out" | python3 -c '
+          import json, sys
+          compiled = sys.argv[1] == "true"
+          doc = json.load(sys.stdin)
+          fixture = json.load(open("tests/fixtures/addon_aliases.json"))["graphiti_footprint"]
+          row = [r for r in doc["addons"] if r["kind"] == "graph" and r["name"] == "graphiti"][0]
+          assert row["compiled"] is compiled, row
+          assert row["feature"] == fixture["feature"] == "graphiti", row
+          assert row["services"] == [fixture["service"]], row["services"]
+          assert row["install_deps"] == [
+              {"type": "uv_venv", "dir": fixture["venv_dir"], "requirements": fixture["requirements"]},
+              {"type": "compose", "file": fixture["compose_file"]},
+          ], row["install_deps"]
+          assert len(row["capabilities"]) == (9 if compiled else 0), row["capabilities"]
+          ' "$compiled"
+          }
+          check target/release/engram-app false
+          check target/graphiti/release/engram-app true
       - name: Assert no baked-in root paths or slugs
         run: |
           set -euo pipefail

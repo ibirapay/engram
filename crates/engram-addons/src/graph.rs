@@ -1,6 +1,6 @@
 //! Graph add-ons: where the knowledge graph lives.
 
-use crate::{AddonDescriptor, AddonKind, Capability};
+use crate::{AddonDescriptor, AddonKind, Capability, InstallDep, Service};
 use serde::Serialize;
 
 /// The version of the graph kind's out-of-process JSON contract. Every graph row
@@ -30,11 +30,13 @@ impl GraphAddon {
     }
 
     /// Whether this build contains the add-on. The unbuilt rows flip to
-    /// `cfg!(feature = "...")` in the phase that implements them.
+    /// `cfg!(feature = "...")` in the phase that implements them; Neo4j is still
+    /// to come.
     pub const fn is_compiled(self) -> bool {
         match self {
             GraphAddon::Sqlite => true,
-            GraphAddon::Neo4j | GraphAddon::Graphiti => false,
+            GraphAddon::Neo4j => false,
+            GraphAddon::Graphiti => cfg!(feature = "graphiti"),
         }
     }
 
@@ -95,15 +97,47 @@ pub const NEO4J: AddonDescriptor = AddonDescriptor {
     aliases: &["native"],
 };
 
+/// What a build with the `graphiti` feature serves. Absent otherwise: capabilities
+/// describe this binary, not the add-on in the abstract.
+#[cfg(feature = "graphiti")]
+const GRAPHITI_CAPABILITIES: &[Capability] = &[
+    Capability::ScopeTenant,
+    Capability::FactLookup,
+    Capability::WriterStatus,
+    Capability::Stats,
+    Capability::Neighbors,
+    Capability::FactSearch,
+    Capability::EntityResolution,
+    Capability::MultiHop,
+    Capability::Temporal,
+];
+#[cfg(not(feature = "graphiti"))]
+const GRAPHITI_CAPABILITIES: &[Capability] = &[];
+
+/// The Graphiti add-on: a Python writer and recall script over Neo4j, read natively
+/// over Neo4j's HTTP endpoint. `feature`, `services` and `install_deps` are listed in
+/// every build (how to get it); `capabilities` only when it is compiled (what this
+/// binary serves).
 pub const GRAPHITI: AddonDescriptor = AddonDescriptor {
     kind: AddonKind::Graph,
     name: GraphAddon::Graphiti.name(),
-    summary: "Graphiti knowledge graph (the legacy `graphiti_compat` backend); not built into this engram",
+    summary: "Graphiti knowledge graph in Neo4j (the legacy `graphiti_compat` backend): Python writer and recall, scoped by tenant group",
     contract_version: GRAPH_CONTRACT_VERSION,
-    capabilities: &[],
-    services: &[],
-    install_deps: &[],
-    feature: None,
+    capabilities: GRAPHITI_CAPABILITIES,
+    services: &[Service {
+        name: "neo4j",
+        config_key: "graph.neo4j_uri",
+    }],
+    install_deps: &[
+        InstallDep::UvVenv {
+            dir: "graph/venv",
+            requirements: "graph/requirements.txt",
+        },
+        InstallDep::Compose {
+            file: "graph/docker-compose.yml",
+        },
+    ],
+    feature: Some("graphiti"),
     compiled: GraphAddon::Graphiti.is_compiled(),
     aliases: &["graphiti_compat"],
 };

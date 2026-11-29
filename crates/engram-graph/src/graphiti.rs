@@ -277,7 +277,7 @@ mod tests {
     use engram_config::Secret;
 
     use super::*;
-    use crate::GraphClient;
+    use crate::{Capability, GraphClient};
 
     /// The statements a fake endpoint received, with their parameters.
     type Seen = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
@@ -516,6 +516,34 @@ mod tests {
             }
         }
         assert!(seen.lock().unwrap().is_empty(), "no query for a refusal");
+    }
+
+    /// The registry row is what the traits answer: every capability it lists is one
+    /// the read side serves, and the two it withholds are the two it refuses.
+    #[tokio::test]
+    async fn the_registry_row_matches_what_this_read_side_serves() {
+        let (graph, _) = graph_over(rows(serde_json::json!([]))).await;
+        for capability in [
+            Capability::ScopeTenant,
+            Capability::FactLookup,
+            Capability::WriterStatus,
+            Capability::Stats,
+            Capability::Neighbors,
+            Capability::FactSearch,
+            Capability::EntityResolution,
+            Capability::MultiHop,
+            Capability::Temporal,
+        ] {
+            assert!(graph.supports(capability), "{}", capability.name());
+        }
+        for capability in [
+            Capability::ScopeSlug,
+            Capability::NativeWrite,
+            Capability::FileRecall,
+        ] {
+            assert!(!graph.supports(capability), "{}", capability.name());
+        }
+        assert_eq!(graph.addon().descriptor().capabilities.len(), 9);
     }
 
     #[tokio::test]

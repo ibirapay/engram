@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# The Graphiti read side (`graphiti.rs`). Crate-local on purpose: nothing forwards it
-# and no add-on row selects it yet, so no shipped build contains it.
-graphiti = []
+# The Graphiti read side (`graphiti.rs`). Forwards to the registry, so the Graphiti
+# row reads `compiled: true` with its capabilities; lib.rs pins the two together with a
+# const assertion. engram-hybrid and engram-app forward it in turn.
+graphiti = ["engram-addons/graphiti"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }

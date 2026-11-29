@@ -168,8 +168,9 @@ def graph_refusal(cfg: dict, env=None):
     if addon == "graphiti":
         return ("%s is not built into this engram, so the graph leg is off. The existing "
                 "Graphiti graph is not read, written or changed. To use the built-in SQLite "
-                "graph instead (it starts empty), %s; to keep Graphiti, run an engram "
-                "build that includes the graphiti add-on" % (named, switch))
+                "graph instead (it starts empty), %s; to keep Graphiti, rebuild with the "
+                "`graphiti` feature (install.sh does this when addons.graph selects it)"
+                % (named, switch))
     if source == SOURCE_GRAPH_BACKEND and raw in GRAPH_ALIASES:
         return _legacy_native_message(raw)
     return ("%s is not built into this engram; copy it once with "

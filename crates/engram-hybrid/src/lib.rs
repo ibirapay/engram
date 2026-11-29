@@ -10,6 +10,14 @@ mod graphiti;
 
 use engram_config::Config;
 use engram_graph::{Capability, GraphAddon, GraphClient, GraphError};
+
+// The registry's `compiled` flag for the Graphiti add-on must equal the Cargo feature
+// this crate was built with. `graphiti` forwards to engram-graph (and through it to
+// engram-addons), so the two only diverge if someone enables a downstream feature
+// directly (`-p engram-hybrid --features engram-graph/graphiti`); that now fails to
+// compile instead of leaving `graphiti_mode` reachable with no Graphiti leg behind it.
+const _: () = assert!(GraphAddon::Graphiti.is_compiled() == cfg!(feature = "graphiti"));
+
 use engram_models::OpenAiCompatibleClient;
 use engram_retrieval::index::KeywordIndex;
 use engram_retrieval::{bm25, rrf, rrf_weighted};
@@ -868,9 +876,13 @@ mod tests {
             output.results.first().map(|hit| hit.file.as_str()),
             Some("reference_qdrant.md")
         );
+    }
 
-        // A Graphiti graph is not one the copy tool understands: it would leave an
-        // empty SQLite graph. The leg must not recommend it.
+    /// A Graphiti graph is not one the copy tool understands: it would leave an empty
+    /// SQLite graph. Without the add-on the leg must not recommend it.
+    #[tokio::test]
+    #[cfg(not(feature = "graphiti"))]
+    async fn a_legacy_graphiti_backend_degrades_without_the_copy_tool() {
         let output = recall_with_graph_config(
             "legacy-graphiti",
             "graph: {backend: graphiti_compat}",
@@ -886,7 +898,8 @@ mod tests {
     /// `addons.graph` selects the graph the same way `graph.backend` did: an add-on this
     /// build lacks degrades the graph leg, names the add-on, and leaves the rest alone.
     #[tokio::test]
-    async fn an_addons_graph_selection_degrades_like_a_legacy_backend() {
+    #[cfg(not(feature = "graphiti"))]
+    async fn an_addons_graphiti_selection_degrades_when_unbuilt() {
         let output =
             recall_with_graph_config("addons-graphiti", "addons: {graph: graphiti}", Mode::Fast)
                 .await;
@@ -901,7 +914,11 @@ mod tests {
             output.results.first().map(|hit| hit.file.as_str()),
             Some("reference_qdrant.md")
         );
+    }
 
+    /// An unknown add-on name degrades the graph leg in every build.
+    #[tokio::test]
+    async fn an_unknown_addons_graph_selection_degrades_the_graph_leg() {
         let output =
             recall_with_graph_config("addons-unknown", "addons: {graph: kuzu}", Mode::Fast).await;
         assert_eq!(
@@ -916,21 +933,24 @@ mod tests {
     /// keyword leg still answers.
     #[tokio::test]
     async fn full_recall_reports_an_unavailable_graph_addon_by_its_hint_alone() {
-        for (label, yaml, hint) in [
-            (
-                "full-graphiti",
-                "addons: {graph: graphiti}",
-                "graph add-on 'graphiti' is not built into this engram, so the graph leg is \
-                 off. The existing Graphiti graph is not read, written or changed. To use the \
-                 built-in SQLite graph instead (it starts empty), set addons.graph: sqlite; \
-                 to keep Graphiti, run an engram build that includes the graphiti add-on",
-            ),
-            (
-                "full-unknown",
-                "addons: {graph: kuzu}",
-                "unknown graph add-on 'kuzu' (known: sqlite, neo4j, graphiti)",
-            ),
-        ] {
+        // Graphiti is an unavailable add-on only in a build without it.
+        #[cfg(not(feature = "graphiti"))]
+        let graphiti_row = Some((
+            "full-graphiti",
+            "addons: {graph: graphiti}",
+            "graph add-on 'graphiti' is not built into this engram, so the graph leg is \
+             off. The existing Graphiti graph is not read, written or changed. To use the \
+             built-in SQLite graph instead (it starts empty), set addons.graph: sqlite; \
+             to keep Graphiti, rebuild with the `graphiti` feature (install.sh does this \
+             when addons.graph selects it)",
+        ));
+        #[cfg(feature = "graphiti")]
+        let graphiti_row: Option<(&str, &str, &str)> = None;
+        for (label, yaml, hint) in graphiti_row.into_iter().chain([(
+            "full-unknown",
+            "addons: {graph: kuzu}",
+            "unknown graph add-on 'kuzu' (known: sqlite, neo4j, graphiti)",
+        )]) {
             let output = recall_with_graph_config(label, yaml, Mode::Full).await;
             assert_eq!(output.legs["graph"], hint, "{yaml}");
             assert_eq!(output.legs["keyword"], "ok", "{yaml}");
@@ -1624,66 +1644,201 @@ mod graphiti_mode_tests {
         assert!(leg.loose_facts.is_empty());
     }
 
-    /// The mode is gated on the registry, not on the feature: while the add-on is not
-    /// selectable (`is_compiled()` false) a Graphiti selection takes the not-built
-    /// path, the local legs run and the (nonexistent) interpreter is never touched.
-    /// The end-to-end mode tests arrive with the registry row.
-    #[tokio::test]
-    async fn the_mode_waits_for_the_registry() {
-        let selection = config("addons: {graph: graphiti}\n").graph_selection_from(None);
-        assert_eq!(
-            graphiti_mode(Mode::Full, &selection),
-            GraphAddon::Graphiti.is_compiled()
-        );
-        assert!(!graphiti_mode(Mode::Fast, &selection), "fast has no mode");
-        let other = config("addons: {graph: sqlite}\n").graph_selection_from(None);
-        assert!(!graphiti_mode(Mode::Full, &other));
-        if GraphAddon::Graphiti.is_compiled() {
-            return;
+    fn graphiti_env(yaml: &str, pinned: Option<&str>, paths: graphiti::GraphitiPaths) -> RecallEnv {
+        RecallEnv {
+            selection: config(yaml).graph_selection_from(None),
+            pinned_slug: pinned.map(str::to_string),
+            graphiti: paths,
         }
-        let env = RecallEnv {
-            selection,
-            pinned_slug: None,
-            graphiti: graphiti::GraphitiPaths {
-                python: PathBuf::from("/nonexistent/engram-test/venv/bin/python"),
-                script: PathBuf::from("/nonexistent/engram-test/memory_graph_recall.py"),
-            },
-        };
+    }
+
+    /// Paths that do not exist: a test that wrongly reached the add-on fails loudly
+    /// instead of touching the host.
+    fn no_paths() -> graphiti::GraphitiPaths {
+        graphiti::GraphitiPaths {
+            python: PathBuf::from("/nonexistent/engram-test/venv/bin/python"),
+            script: PathBuf::from("/nonexistent/engram-test/memory_graph_recall.py"),
+        }
+    }
+
+    /// `recall_with_backend_in` over a three-memory store, with the graph config and
+    /// environment handed in. Nothing here reads HOME, `NEO4J_*` or `.env`.
+    async fn recall_over_store(
+        label: &str,
+        graph_yaml: &str,
+        env: &RecallEnv,
+        mode: Mode,
+    ) -> Result<Output, String> {
         let dir = std::env::temp_dir().join(format!(
-            "engram-hybrid-mode-{}-{:?}",
+            "engram-hybrid-gmode-{label}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let store = dir.join("projects/-test/memory");
         std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(
-            store.join("reference_qdrant.md"),
-            "---\nname: qdrant-notes\ndescription: the vector store\n---\nQdrant holds the embedding collection.\n",
-        )
-        .unwrap();
+        for (file, name, body) in [
+            ("a.md", "a-notes", "Alpha holds the vector collection."),
+            ("b.md", "b-notes", "Beta indexes the embedding collection."),
+            // The strongest keyword match for the query, and never in Graphiti's reply.
+            (
+                "c.md",
+                "qdrant-embedding-collection",
+                "Qdrant embedding collection, qdrant embedding collection.",
+            ),
+        ] {
+            std::fs::write(
+                store.join(file),
+                format!("---\nname: {name}\ndescription: {name} desc\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let yaml = format!("{graph_yaml}\nvector_store: {{enabled: false}}\n");
         let config_path = dir.join("engram.yaml");
-        let yaml = "addons: {graph: graphiti}\nvector_store: {enabled: false}\n";
-        std::fs::write(&config_path, yaml).unwrap();
-        let tenant = Tenant::resolve(&config("backend: ollama\n"), None).unwrap();
-        let output = recall_with_backend_in(
-            config(yaml),
+        std::fs::write(&config_path, &yaml).unwrap();
+        let result = recall_with_backend_in(
+            config(&yaml),
             &config_path,
-            &tenant,
+            &Tenant::resolve(&config("backend: ollama\n"), None).unwrap(),
             "-test",
             "qdrant embedding collection",
             4,
-            Mode::Full,
-            &env,
+            mode,
+            env,
         )
-        .await
-        .expect("an unbuilt add-on degrades; it does not fail the recall");
+        .await;
         std::fs::remove_dir_all(&dir).ok();
-        assert!(
-            output.legs["graph"].contains("not built into this engram"),
-            "{:?}",
-            output.legs["graph"]
+        result
+    }
+
+    const GRAPHITI_YAML: &str = "addons: {graph: graphiti}\n";
+
+    /// The mode is Graphiti selected, full recall, and a build that has it: the registry
+    /// is the gate, `is_compiled()` is true here because the feature is on.
+    #[test]
+    fn the_mode_is_full_recall_on_a_built_graphiti_selection_only() {
+        assert!(GraphAddon::Graphiti.is_compiled());
+        let selection = config(GRAPHITI_YAML).graph_selection_from(None);
+        assert!(graphiti_mode(Mode::Full, &selection));
+        assert!(!graphiti_mode(Mode::Fast, &selection), "fast has no mode");
+        for other in ["addons: {graph: sqlite}\n", "addons: {graph: kuzu}\n"] {
+            let selection = config(other).graph_selection_from(None);
+            assert!(!graphiti_mode(Mode::Full, &selection), "{other}");
+        }
+        // An alias selects the same add-on.
+        let alias = config("graph: {backend: graphiti_compat}\n").graph_selection_from(None);
+        assert!(graphiti_mode(Mode::Full, &alias));
+    }
+
+    /// Full recall on Graphiti: the keyword and vector legs are disabled and the
+    /// fusion is skipped, so the results are Graphiti's records, in Graphiti's order,
+    /// each with its own facts, even though another memory matches the query better.
+    /// `k` reaches the child unchanged (no `k * 2`), and a record with no file on disk
+    /// is dropped with a note.
+    #[tokio::test]
+    async fn graphiti_mode_disables_keyword_and_vector_and_returns_graphiti_order() {
+        let fake = graphiti::fake::FakeGraphiti::new(
+            "order",
+            &graphiti::fake::replying(
+                "{'contract': 1, 'group': 'canonical', 'neighbours': ['n-one'], 'records': [\
+                 {'file': 'b.md', 'facts': ['b uses y', __import__('sys').argv[1], __import__('sys').argv[3]]},\
+                 {'file': 'ghost.md', 'facts': ['g']},\
+                 {'file': 'a.md', 'facts': ['a owns x']}]}",
+            ),
         );
-        assert_eq!(output.legs["keyword"], "ok");
+        let env = graphiti_env(GRAPHITI_YAML, None, fake.paths.clone());
+        let output = recall_over_store("order", GRAPHITI_YAML, &env, Mode::Full)
+            .await
+            .expect("a healthy Graphiti leg answers");
+
+        assert_eq!(output.legs["graph"], "graphiti");
+        assert_eq!(output.legs["keyword"], GRAPHITI_LEG_DISABLED);
+        assert_eq!(output.legs["vector"], GRAPHITI_LEG_DISABLED);
+        let files: Vec<&str> = output.results.iter().map(|hit| hit.file.as_str()).collect();
+        assert_eq!(
+            files,
+            ["b.md", "a.md"],
+            "Graphiti's order; c.md is not fused in"
+        );
+        assert_eq!(output.results[0].sources, ["graph"]);
+        assert_eq!(
+            output.results[0].facts,
+            ["b uses y", "qdrant embedding collection", "4"],
+            "the child got the query and k as asked"
+        );
+        assert_eq!(output.results[1].facts, ["a owns x"]);
+        assert_eq!(output.neighbours, ["n-one"]);
+        assert!(output.legs["store"].starts_with("1 hit(s) had no file"));
+    }
+
+    /// There is no degrade: whatever stops the Graphiti leg answering fails the recall
+    /// with the leg's reason, instead of an empty ranking that reads as "no matches".
+    #[tokio::test]
+    async fn a_failed_graph_leg_fails_the_recall() {
+        let failing = graphiti::fake::FakeGraphiti::new(
+            "fails",
+            "import sys\nsys.stderr.write('neo4j unreachable\\n')\nsys.exit(1)\n",
+        );
+        let no_contract = graphiti::fake::FakeGraphiti::new(
+            "nocontract",
+            &graphiti::fake::replying("[{'file': 'a.md', 'facts': ['f']}]"),
+        );
+        let no_venv = graphiti::fake::FakeGraphiti::without_venv(
+            "novenv",
+            &graphiti::fake::replying("{'contract': 1, 'records': []}"),
+        );
+        for (label, paths, expect) in [
+            ("fails", &failing.paths, "graphiti: exited"),
+            ("nocontract", &no_contract.paths, "replied with contract"),
+            ("novenv", &no_venv.paths, "the add-on venv is missing"),
+            ("nonexistent", &no_paths(), "the add-on venv is missing"),
+        ] {
+            let env = graphiti_env(GRAPHITI_YAML, None, paths.clone());
+            let error = recall_over_store(label, GRAPHITI_YAML, &env, Mode::Full)
+                .await
+                .expect_err(label);
+            assert!(
+                error.starts_with("Graphiti recall is unavailable: graphiti: "),
+                "{label}: {error}"
+            );
+            assert!(error.contains(expect), "{label}: {error}");
+        }
+        assert!(
+            recall_over_store(
+                "stderr",
+                GRAPHITI_YAML,
+                &graphiti_env(GRAPHITI_YAML, None, failing.paths.clone()),
+                Mode::Full
+            )
+            .await
+            .unwrap_err()
+            .contains("neo4j unreachable")
+        );
+    }
+
+    /// The hook's fast recall has no Graphiti mode: it keeps the local legs, and an
+    /// untenanted install serves tenant-scoped facts only to the pinned store. The paths
+    /// do not exist, so the leg text proves nothing tried to connect or run a child.
+    #[tokio::test]
+    async fn an_untenanted_fast_recall_is_refused_before_connecting() {
+        for pinned in [None, Some("-other")] {
+            let env = graphiti_env(GRAPHITI_YAML, pinned, no_paths());
+            let output = recall_over_store("fastguard", GRAPHITI_YAML, &env, Mode::Fast)
+                .await
+                .expect("a refused fact read does not fail the hook's recall");
+            assert_eq!(
+                output.legs["graph"],
+                "fast: the graphiti add-on scopes by tenant only; untenanted, its facts serve \
+                 only the pinned store",
+                "pinned {pinned:?}"
+            );
+            assert_eq!(output.legs["keyword"], "ok");
+            assert_eq!(
+                output.results.first().map(|hit| hit.file.as_str()),
+                Some("c.md"),
+                "the local legs still answer"
+            );
+            assert!(output.facts.is_empty());
+        }
     }
 }
 

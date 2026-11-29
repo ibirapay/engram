@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# The Graphiti recall mode (`graphiti.rs`). Forwards to engram-graph's read side. The
-# mode is gated at run time on the add-on registry, so enabling it alone changes no
-# recall until the add-on is selectable.
+# The Graphiti recall mode (`graphiti.rs`). Forwards to engram-graph's read side (and
+# through it to the registry's `compiled` flag). The mode is entered at run time only
+# when `addons.graph` selects Graphiti; lib.rs pins this feature to the registry with a
+# const assertion.
 graphiti = ["engram-graph/graphiti"]
 
 [dependencies]

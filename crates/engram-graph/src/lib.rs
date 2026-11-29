@@ -13,6 +13,14 @@ pub mod sqlite;
 
 pub use contract::*;
 
+// The registry's `compiled` flag for the Graphiti add-on must equal the Cargo feature
+// this crate was built with. `graphiti` forwards to engram-addons, so the two only
+// diverge if someone enables `engram-addons/graphiti` directly
+// (`--features engram-addons/graphiti`); that now fails to compile instead of
+// reporting an add-on this build does not contain.
+const _: () =
+    assert!(engram_addons::GraphAddon::Graphiti.is_compiled() == cfg!(feature = "graphiti"));
+
 use engram_config::{Config, GraphSource};
 use engram_tenant::GraphScope;
 use serde::Serialize;
@@ -240,8 +248,8 @@ fn not_built(addon: GraphAddon, raw: &str, source: GraphSource) -> String {
         GraphAddon::Graphiti => format!(
             "{named} is not built into this engram, so the graph leg is off. The existing \
              Graphiti graph is not read, written or changed. To use the built-in SQLite \
-             graph instead (it starts empty), {switch}; to keep Graphiti, run an engram \
-             build that includes the graphiti add-on"
+             graph instead (it starts empty), {switch}; to keep Graphiti, rebuild with the \
+             `graphiti` feature (install.sh does this when addons.graph selects it)"
         ),
         GraphAddon::Neo4j => match source {
             GraphSource::GraphBackend if addon.descriptor().aliases.contains(&raw) => {
@@ -655,17 +663,6 @@ mod tests {
                  `engram-graph-to-sqlite`, then set graph.backend: sqlite",
                 "",
             ),
-            // Graphiti is never pointed at the copy tool: it copies only native graphs.
-            (
-                "graph: {backend: graphiti_compat}\n",
-                "graph add-on 'graphiti_compat' (graphiti) is not built into this engram",
-                "engram-graph-to-sqlite",
-            ),
-            (
-                "addons: {graph: graphiti}\n",
-                "graph add-on 'graphiti' is not built into this engram",
-                "engram-graph-to-sqlite",
-            ),
             // Under `addons.graph` the hint names that key, not `graph.backend`.
             (
                 "addons: {graph: native}\n",
@@ -678,13 +675,6 @@ mod tests {
                 "graph add-on 'neo4j' is not built into this engram; copy it once with \
                  `engram-graph-to-sqlite`, then set addons.graph: sqlite",
                 "graph.backend",
-            ),
-            // Graphiti from `graph.backend` or `addons.graph`: the way out is the
-            // config key, and the copy tool is never mentioned.
-            (
-                "addons: {graph: graphiti}\n",
-                "(it starts empty), set addons.graph: sqlite; to keep Graphiti",
-                "ENGRAM_GRAPH_BACKEND",
             ),
         ] {
             let (dir, path, config) = config_in_tempdir(yaml)?;
@@ -720,22 +710,6 @@ mod tests {
                 "graph add-on 'neo4j' is not built into this engram; copy it once with \
                  `engram-graph-to-sqlite`, then unset ENGRAM_GRAPH_BACKEND or set it to sqlite",
             ),
-            (
-                "graphiti",
-                "graph add-on 'graphiti' is not built into this engram, so the graph leg is \
-                 off. The existing Graphiti graph is not read, written or changed. To use the \
-                 built-in SQLite graph instead (it starts empty), unset ENGRAM_GRAPH_BACKEND \
-                 or set it to sqlite; to keep Graphiti, run an engram build that includes the \
-                 graphiti add-on",
-            ),
-            (
-                "graphiti_compat",
-                "graph add-on 'graphiti_compat' (graphiti) is not built into this engram, so \
-                 the graph leg is off. The existing Graphiti graph is not read, written or \
-                 changed. To use the built-in SQLite graph instead (it starts empty), unset \
-                 ENGRAM_GRAPH_BACKEND or set it to sqlite; to keep Graphiti, run an engram \
-                 build that includes the graphiti add-on",
-            ),
         ] {
             let hint = refusal(GraphClient::connect_selected(
                 &config.graph_selection_from(Some(env)),
@@ -748,14 +722,119 @@ mod tests {
             assert!(!engram_paths::graph_db_path(&path).exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
-        // The graphiti hint says how to keep the current graph untouched.
+        Ok(())
+    }
+
+    /// The Graphiti hint is the same text whether or not this build has the add-on (it is
+    /// what a build without it says), so it is pinned in every build: the graph is left
+    /// untouched, the copy tool is never named, and the way to keep Graphiti is a build
+    /// with the feature, which `install.sh` does.
+    #[test]
+    fn the_graphiti_hint_says_how_to_keep_the_graph_and_how_to_get_the_addon() {
+        let tail = "to keep Graphiti, rebuild with the `graphiti` feature (install.sh does this \
+                    when addons.graph selects it)";
         let hint = not_built(
             GraphAddon::Graphiti,
             "graphiti_compat",
             GraphSource::GraphBackend,
         );
-        assert!(hint.contains("not read, written or changed"), "{hint}");
-        assert!(hint.contains("addons.graph: sqlite"), "{hint}");
+        assert_eq!(
+            hint,
+            format!(
+                "graph add-on 'graphiti_compat' (graphiti) is not built into this engram, so \
+                 the graph leg is off. The existing Graphiti graph is not read, written or \
+                 changed. To use the built-in SQLite graph instead (it starts empty), set \
+                 addons.graph: sqlite; {tail}"
+            )
+        );
+        assert!(!hint.contains("engram-graph-to-sqlite"), "{hint}");
+        let env = not_built(GraphAddon::Graphiti, "graphiti", GraphSource::Env);
+        assert_eq!(
+            env,
+            format!(
+                "graph add-on 'graphiti' is not built into this engram, so the graph leg is \
+                 off. The existing Graphiti graph is not read, written or changed. To use the \
+                 built-in SQLite graph instead (it starts empty), unset ENGRAM_GRAPH_BACKEND \
+                 or set it to sqlite; {tail}"
+            )
+        );
+    }
+
+    /// Without the feature a Graphiti selection is refused with that hint, from every
+    /// source, and the refusal creates nothing.
+    #[test]
+    #[cfg(not(feature = "graphiti"))]
+    fn an_unbuilt_graphiti_refuses_with_its_hint() -> TestResult {
+        for (yaml, env, expect, absent) in [
+            (
+                "graph: {backend: graphiti_compat}\n",
+                None,
+                "graph add-on 'graphiti_compat' (graphiti) is not built into this engram",
+                "engram-graph-to-sqlite",
+            ),
+            (
+                "addons: {graph: graphiti}\n",
+                None,
+                "graph add-on 'graphiti' is not built into this engram",
+                "engram-graph-to-sqlite",
+            ),
+            // The way out is the config key, and the copy tool is never mentioned.
+            (
+                "addons: {graph: graphiti}\n",
+                None,
+                "(it starts empty), set addons.graph: sqlite; to keep Graphiti, rebuild with \
+                 the `graphiti` feature",
+                "ENGRAM_GRAPH_BACKEND",
+            ),
+            // Under the environment the hint names the variable.
+            (
+                "graph: {backend: sqlite}\n",
+                Some("graphiti"),
+                "unset ENGRAM_GRAPH_BACKEND or set it to sqlite; to keep Graphiti, rebuild with",
+                "set addons.graph: sqlite",
+            ),
+            (
+                "graph: {backend: sqlite}\n",
+                Some("graphiti_compat"),
+                "graph add-on 'graphiti_compat' (graphiti) is not built into this engram",
+                "graph.backend",
+            ),
+        ] {
+            let (dir, path, config) = config_in_tempdir(yaml)?;
+            let hint = refusal(GraphClient::connect_selected(
+                &config.graph_selection_from(env),
+                &config,
+                &path,
+            ));
+            assert!(hint.contains(expect), "{yaml:?} {env:?}: {hint:?}");
+            assert!(!hint.contains(absent), "{yaml:?} {env:?}: {hint:?}");
+            assert!(!engram_paths::graph_db_path(&path).exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// The twin: with the feature a Graphiti selection is not refused. `connect_selected`
+    /// would open it (reading the environment, `NEO4J_*` and `.env`), so only the
+    /// refusal predicate is exercised here.
+    #[test]
+    #[cfg(feature = "graphiti")]
+    fn a_built_graphiti_is_not_refused() -> TestResult {
+        for (yaml, env) in [
+            ("addons: {graph: graphiti}\n", None),
+            ("graph: {backend: graphiti_compat}\n", None),
+            ("graph: {backend: sqlite}\n", Some("graphiti")),
+        ] {
+            let (dir, _path, config) = config_in_tempdir(yaml)?;
+            let selection = config.graph_selection_from(env);
+            assert_eq!(
+                selection.addon,
+                Ok(GraphAddon::Graphiti),
+                "{yaml:?} {env:?}"
+            );
+            assert_eq!(selection_refusal(&selection), None, "{yaml:?} {env:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         Ok(())
     }
 
@@ -775,10 +854,10 @@ mod tests {
         Ok(())
     }
 
-    /// Exact hints for the two legacy `graph.backend` spellings, no substring matching:
-    /// `native` is byte-identical to `Graph::legacy_message` (and to the 1.5.0 text, kept
-    /// as a literal so a change to both sides cannot pass), `graphiti_compat` is the
-    /// Graphiti hint and never mentions the copy tool.
+    /// The exact hint for the legacy `native` spelling, no substring matching: it is
+    /// byte-identical to `Graph::legacy_message` (and to the 1.5.0 text, kept as a
+    /// literal so a change to both sides cannot pass). The `graphiti_compat` twin is
+    /// `the_graphiti_hint_says_how_to_keep_the_graph_and_how_to_get_the_addon`.
     #[test]
     fn the_legacy_graph_backend_hints_are_exact() -> TestResult {
         let (dir, path, config) = config_in_tempdir("graph: {backend: native}\n")?;
@@ -794,23 +873,6 @@ mod tests {
             "graph.backend: native was removed in 1.5.0. Copy the graph once with \
              `engram-graph-to-sqlite`, then set graph.backend: sqlite"
         );
-
-        let (dir, path, config) = config_in_tempdir("graph: {backend: graphiti_compat}\n")?;
-        let hint = refusal(GraphClient::connect_selected(
-            &config.graph_selection_from(None),
-            &config,
-            &path,
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            hint,
-            "graph add-on 'graphiti_compat' (graphiti) is not built into this engram, so \
-             the graph leg is off. The existing Graphiti graph is not read, written or \
-             changed. To use the built-in SQLite graph instead (it starts empty), set \
-             addons.graph: sqlite; to keep Graphiti, run an engram build that includes the \
-             graphiti add-on"
-        );
-        assert!(!hint.contains("engram-graph-to-sqlite"), "{hint}");
         Ok(())
     }
 

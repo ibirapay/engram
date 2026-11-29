@@ -182,8 +182,8 @@ def test_refusal_wording_is_source_aware():
     graphiti_untouched = (
         "%s is not built into this engram, so the graph leg is off. The existing "
         "Graphiti graph is not read, written or changed. To use the built-in SQLite "
-        "graph instead (it starts empty), %s; to keep Graphiti, run an engram "
-        "build that includes the graphiti add-on")
+        "graph instead (it starts empty), %s; to keep Graphiti, rebuild with the "
+        "`graphiti` feature (install.sh does this when addons.graph selects it)")
     plain, compat = "graph add-on 'graphiti'", "graph add-on 'graphiti_compat' (graphiti)"
     config_key, env_var = "set addons.graph: sqlite", "unset ENGRAM_GRAPH_BACKEND or set it to sqlite"
     for label, text, env, named, switch in [
@@ -211,7 +211,11 @@ def test_refusal_wording_is_source_aware():
     for env in ("native", "neo4j", "graphiti", "graphiti_compat"):
         got = hint("addons: {graph: sqlite}\ngraph: {backend: sqlite}\n", env)
         assert "unset ENGRAM_GRAPH_BACKEND or set it to sqlite" in got, (env, got)
-        assert "graph.backend" not in got and "addons.graph" not in got, (env, got)
+        # The Graphiti tail says how to GET the add-on (a build with the feature, which
+        # install.sh does for addons.graph), not how to switch away from it.
+        switch_part = got.split("; to keep Graphiti, ")[0]
+        assert "graph.backend" not in switch_part and "addons.graph" not in switch_part, (env, got)
+        assert "graph.backend" not in got, (env, got)
     check("env native", hint("backend: ollama\n", "native"),
           "graph add-on 'native' (neo4j) is not built into this engram; copy it once with "
           "`engram-graph-to-sqlite`, then unset ENGRAM_GRAPH_BACKEND or set it to sqlite")
@@ -293,7 +297,8 @@ def test_daemon_task_graph_refuses_a_non_sqlite_selection(claude):
     result, text = task("backend: ollama\naddons: {graph: sqlite}\n", env="graphiti")
     check("env graphiti returns False", result, False)
     assert "unset ENGRAM_GRAPH_BACKEND" in text, text
-    assert "engram-graph-to-sqlite" not in text and "addons.graph" not in text, text
+    # (the Graphiti tail names addons.graph as the way to GET the add-on, not to switch)
+    assert "engram-graph-to-sqlite" not in text and "set addons.graph" not in text, text
 
     result, text = task("backend: ollama\naddons: {graph: kuzu}\n")
     check("unknown returns False", result, False)

@@ -203,11 +203,73 @@ fn is_named_tenant(scope: &GraphScope) -> bool {
     !scope.tenant().is_empty() && scope.tenant() != engram_tenant::LEGACY_GRAPH_GROUP
 }
 
+/// A fixture add-on for tests (here and in `lib.rs`): a stand-in for the Graphiti
+/// `<graph dir>`, so the leg runs through the argv it uses for real.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::GraphitiPaths;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    /// A fixture `<graph dir>` standing in for the add-on: `memory_graph_recall.py`
+    /// is the given script, and `venv/bin/python` is a shim that runs it under the
+    /// box's `python3`, so the leg is driven through the same argv it uses for real.
+    pub(crate) struct FakeGraphiti {
+        pub(crate) dir: PathBuf,
+        pub(crate) paths: GraphitiPaths,
+    }
+
+    impl FakeGraphiti {
+        pub(crate) fn new(name: &str, script: &str) -> Self {
+            let dir = Self::dir(name);
+            std::fs::create_dir_all(dir.join("venv/bin")).unwrap();
+            let python = dir.join("venv/bin/python");
+            std::fs::write(&python, "#!/bin/sh\nexec python3 \"$@\"\n").unwrap();
+            std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script_path = dir.join("memory_graph_recall.py");
+            std::fs::write(&script_path, script).unwrap();
+            Self {
+                dir,
+                paths: GraphitiPaths {
+                    python,
+                    script: script_path,
+                },
+            }
+        }
+
+        /// The script exists but there is no venv.
+        pub(crate) fn without_venv(name: &str, script: &str) -> Self {
+            let fake = Self::new(name, script);
+            std::fs::remove_dir_all(fake.dir.join("venv")).unwrap();
+            fake
+        }
+
+        pub(crate) fn dir(name: &str) -> PathBuf {
+            std::env::temp_dir().join(format!(
+                "engram-hybrid-graphiti-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ))
+        }
+    }
+
+    impl Drop for FakeGraphiti {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    /// Print `reply` (a Python literal) with the contract field.
+    pub(crate) fn replying(literal: &str) -> String {
+        format!("import json\nprint(json.dumps({literal}))\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fake::{FakeGraphiti, replying};
     use super::*;
     use engram_tenant::Tenant;
-    use std::os::unix::fs::PermissionsExt;
 
     fn config(yaml: &str) -> Config {
         serde_yaml::from_str(yaml).unwrap()
@@ -228,59 +290,6 @@ mod tests {
             .unwrap()
             .graph_scope("-test")
             .unwrap()
-    }
-
-    /// A fixture `<graph dir>` standing in for the add-on: `memory_graph_recall.py`
-    /// is the given script, and `venv/bin/python` is a shim that runs it under the
-    /// box's `python3`, so the leg is driven through the same argv it uses for real.
-    struct FakeGraphiti {
-        dir: PathBuf,
-        paths: GraphitiPaths,
-    }
-
-    impl FakeGraphiti {
-        fn new(name: &str, script: &str) -> Self {
-            let dir = Self::dir(name);
-            std::fs::create_dir_all(dir.join("venv/bin")).unwrap();
-            let python = dir.join("venv/bin/python");
-            std::fs::write(&python, "#!/bin/sh\nexec python3 \"$@\"\n").unwrap();
-            std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let script_path = dir.join("memory_graph_recall.py");
-            std::fs::write(&script_path, script).unwrap();
-            Self {
-                dir,
-                paths: GraphitiPaths {
-                    python,
-                    script: script_path,
-                },
-            }
-        }
-
-        /// The script exists but there is no venv.
-        fn without_venv(name: &str, script: &str) -> Self {
-            let fake = Self::new(name, script);
-            std::fs::remove_dir_all(fake.dir.join("venv")).unwrap();
-            fake
-        }
-
-        fn dir(name: &str) -> PathBuf {
-            std::env::temp_dir().join(format!(
-                "engram-hybrid-graphiti-{name}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ))
-        }
-    }
-
-    impl Drop for FakeGraphiti {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.dir).ok();
-        }
-    }
-
-    /// Print `reply` (a Python literal) with the contract field.
-    fn replying(literal: &str) -> String {
-        format!("import json\nprint(json.dumps({literal}))\n")
     }
 
     async fn run(

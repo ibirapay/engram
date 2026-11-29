@@ -322,6 +322,17 @@ mod tests {
             serde_json::json!(["native"])
         );
         assert_eq!(row(&json, "graph", "neo4j")["selected"], false);
+        // The graphiti row names how to get it in every build, and serves its nine
+        // capabilities only when this binary has it.
+        let graphiti = row(&json, "graph", "graphiti");
+        assert_eq!(graphiti["feature"], "graphiti");
+        assert_eq!(graphiti["compiled"], cfg!(feature = "graphiti"));
+        assert_eq!(graphiti["services"][0]["name"], "neo4j");
+        assert_eq!(graphiti["install_deps"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            graphiti["capabilities"].as_array().unwrap().len(),
+            if cfg!(feature = "graphiti") { 9 } else { 0 }
+        );
         // Kinds with no selection key report null, not false.
         assert!(row(&json, "embed", "onnx")["selected"].is_null());
         assert_eq!(
@@ -354,8 +365,18 @@ mod tests {
         assert_eq!(json["config"]["graph"]["ignored_graph_backend"], "native");
         assert_eq!(json["config"]["unknown_keys"], serde_json::json!(["grph"]));
         let human = render_human(&report);
-        assert!(human.contains("not available"), "{human}");
-        assert!(human.contains("not built into this engram"), "{human}");
+        // Selected through addons.graph, so the add-on is available exactly when this
+        // build has it.
+        assert_eq!(
+            human.contains("selected graph add-on is not available"),
+            !cfg!(feature = "graphiti"),
+            "{human}"
+        );
+        assert_eq!(
+            human.contains("not built into this engram"),
+            !cfg!(feature = "graphiti"),
+            "{human}"
+        );
         assert!(!human.contains("engram-graph-to-sqlite"), "{human}");
         assert!(
             human.contains("graph.backend 'native' is ignored"),

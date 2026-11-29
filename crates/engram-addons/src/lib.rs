@@ -1,10 +1,16 @@
 //! The add-on registry: a closed, in-tree, const table of the optional pieces an
 //! engram build can contain (graph backends, the embed server, ...).
 //!
-//! Rows are always present; only `compiled` depends on Cargo features, so an add-on
-//! that is not built in stays listable (the refusal hint and `engram-app addons list`
-//! need that). The crate is a leaf: it has no engram dependencies, and a Cargo
-//! feature declared here is forwarded only by the crate that implements the add-on.
+//! Rows are always present, so an add-on that is not built in stays listable (the
+//! refusal hint and `engram-app addons list` need that). Cargo features decide two
+//! things: `compiled`, and the row's `capabilities`. `feature`, `services` and
+//! `install_deps` say how to GET an add-on whose code is in this source tree, so they
+//! are listed whether or not this binary contains it; `capabilities` say what THIS
+//! binary serves, so they are empty while `compiled` is false and `supports()` stays
+//! truthful. A row with no `feature` that is not compiled (neo4j until it is
+//! implemented) has no services, install_deps or capabilities at all. The crate is a
+//! leaf: it has no engram dependencies, and a Cargo feature declared here is
+//! forwarded only by the crates that implement the add-on.
 //!
 //! `tests/fixtures/addon_aliases.json` pins the graph names, the legacy aliases and
 //! the selection precedence; `bin/engram_addons.py` is its Python twin.
@@ -42,6 +48,8 @@ impl AddonKind {
 pub enum Capability {
     /// Isolates by (tenant, slug).
     ScopeSlug,
+    /// Isolates by tenant (`group_id`) only: every store of a tenant shares one graph.
+    ScopeTenant,
     /// `GraphRead::facts_for_tokens`, the per-prompt fast path.
     FactLookup,
     /// `GraphRead::keyword_files` and `semantic_files`.
@@ -54,18 +62,34 @@ pub enum Capability {
     Stats,
     /// `GraphRead::neighbors`.
     Neighbors,
+    /// Graphiti's own search (`g.search`): the recall mode and `memory_search_facts`.
+    FactSearch,
+    /// Entities are named nodes shared by the memories of one store (an exact-name
+    /// merge within a store). One tenant group may hold several nodes with the same
+    /// name, one per store, and reads return the union of their facts.
+    EntityResolution,
+    /// `LINKS_TO` / `MENTIONS` traversal, feeding the recall output's `neighbours`.
+    MultiHop,
+    /// Edges carry `valid_at` / `invalid_at` and reads honour them. The restored writer
+    /// never sets `invalid_at`, so supersession is not detected on its own.
+    Temporal,
 }
 
 impl Capability {
     pub const fn name(self) -> &'static str {
         match self {
             Capability::ScopeSlug => "scope:slug",
+            Capability::ScopeTenant => "scope:tenant",
             Capability::FactLookup => "fact_lookup",
             Capability::FileRecall => "file_recall",
             Capability::NativeWrite => "native_write",
             Capability::WriterStatus => "writer_status",
             Capability::Stats => "stats",
             Capability::Neighbors => "neighbors",
+            Capability::FactSearch => "fact_search",
+            Capability::EntityResolution => "entity_resolution",
+            Capability::MultiHop => "multi_hop",
+            Capability::Temporal => "temporal",
         }
     }
 }
@@ -84,7 +108,7 @@ pub struct Service {
 }
 
 /// Something the installer must provide for an add-on. The variant set is owned by
-/// the phase that first has a row using it; no phase-2 row does.
+/// the phase that first has a row using it: the graphiti row (phase 3) uses both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InstallDep {
@@ -239,6 +263,11 @@ mod tests {
             (Capability::WriterStatus, "writer_status"),
             (Capability::Stats, "stats"),
             (Capability::Neighbors, "neighbors"),
+            (Capability::ScopeTenant, "scope:tenant"),
+            (Capability::FactSearch, "fact_search"),
+            (Capability::EntityResolution, "entity_resolution"),
+            (Capability::MultiHop, "multi_hop"),
+            (Capability::Temporal, "temporal"),
         ];
         for (capability, name) in expected {
             assert_eq!(capability.name(), name);
@@ -256,14 +285,18 @@ mod tests {
     }
 
     #[test]
-    fn each_compiled_graph_row_declares_scope_slug() {
+    fn each_compiled_graph_row_declares_exactly_one_scope_capability() {
         let mut compiled = 0;
         for addon in GraphAddon::ALL {
             let row = addon.descriptor();
             assert_eq!(row.compiled, addon.is_compiled(), "{}", row.name);
             if row.compiled {
                 compiled += 1;
-                assert!(row.supports(Capability::ScopeSlug), "{}", row.name);
+                let scopes = [Capability::ScopeSlug, Capability::ScopeTenant]
+                    .into_iter()
+                    .filter(|scope| row.supports(*scope))
+                    .count();
+                assert_eq!(scopes, 1, "{}", row.name);
             }
         }
         assert!(compiled >= 1, "sqlite is always built");
@@ -283,7 +316,19 @@ mod tests {
             ]
         );
         assert!(GraphAddon::Sqlite.supports(Capability::Stats));
-        assert!(!GraphAddon::Graphiti.supports(Capability::Stats));
+        // Capabilities describe this binary: Graphiti serves them only when built.
+        assert_eq!(
+            GraphAddon::Graphiti.supports(Capability::Stats),
+            cfg!(feature = "graphiti")
+        );
+        assert_eq!(
+            GraphAddon::Graphiti.supports(Capability::ScopeTenant),
+            cfg!(feature = "graphiti")
+        );
+        assert!(!GraphAddon::Graphiti.supports(Capability::ScopeSlug));
+        // Graphiti is written by its own Python writer, never through the Rust sync.
+        assert!(!GraphAddon::Graphiti.supports(Capability::NativeWrite));
+        assert!(!GraphAddon::Graphiti.supports(Capability::FileRecall));
     }
 
     /// Compared with `cfg!`, never a literal: `cargo test -p engram-graph` builds the
@@ -296,23 +341,75 @@ mod tests {
         assert_eq!(embed::ONNX.contract_version, 0);
     }
 
+    /// The row rule: `feature`, `services` and `install_deps` say how to get an add-on
+    /// whose code is in this tree (listed in every build); `capabilities` say what this
+    /// binary serves (empty unless compiled). A row with no feature that is not
+    /// compiled has nothing.
     #[test]
-    fn unbuilt_rows_advertise_no_feature_and_no_capabilities() {
+    fn an_unbuilt_row_serves_nothing_and_names_how_to_build_it() {
         for row in ADDONS {
-            assert!(row.services.is_empty(), "{}", row.name);
-            assert!(row.install_deps.is_empty(), "{}", row.name);
             if row.kind == AddonKind::Graph {
                 assert_eq!(row.contract_version, GRAPH_CONTRACT_VERSION, "{}", row.name);
-                if !row.compiled {
-                    assert_eq!(row.feature, None, "{}", row.name);
-                    assert!(row.capabilities.is_empty(), "{}", row.name);
+            }
+            if !row.compiled {
+                assert!(row.capabilities.is_empty(), "{}", row.name);
+                if row.feature.is_none() {
+                    assert!(row.services.is_empty(), "{}", row.name);
+                    assert!(row.install_deps.is_empty(), "{}", row.name);
                 }
             }
         }
         assert!(embed::ONNX.capabilities.is_empty());
-        for addon in [GraphAddon::Neo4j, GraphAddon::Graphiti] {
-            assert!(!addon.is_compiled());
-            assert!(!addon.descriptor().compiled);
+        // Neo4j has no code yet: not buildable, so it advertises nothing.
+        assert!(!GraphAddon::Neo4j.is_compiled());
+        assert_eq!(graph::NEO4J.compiled, GraphAddon::Neo4j.is_compiled());
+        assert_eq!(graph::NEO4J.feature, None);
+
+        // Graphiti's footprint is the shared fixture's, whether or not it is built.
+        let fixture = fixture();
+        let footprint = &fixture["graphiti_footprint"];
+        let row = GraphAddon::Graphiti.descriptor();
+        assert_eq!(row.feature, footprint["feature"].as_str());
+        assert_eq!(row.compiled, cfg!(feature = "graphiti"));
+        assert_eq!(GraphAddon::Graphiti.is_compiled(), row.compiled);
+        assert_eq!(row.services.len(), 1);
+        assert_eq!(
+            Some(row.services[0].name),
+            footprint["service"]["name"].as_str()
+        );
+        assert_eq!(
+            Some(row.services[0].config_key),
+            footprint["service"]["config_key"].as_str()
+        );
+        assert_eq!(row.install_deps.len(), 2);
+        match row.install_deps[0] {
+            InstallDep::UvVenv { dir, requirements } => {
+                assert_eq!(Some(dir), footprint["venv_dir"].as_str());
+                assert_eq!(Some(requirements), footprint["requirements"].as_str());
+            }
+            other => panic!("the first install dep is the venv, got {other:?}"),
+        }
+        match row.install_deps[1] {
+            InstallDep::Compose { file } => {
+                assert_eq!(Some(file), footprint["compose_file"].as_str());
+            }
+            other => panic!("the second install dep is the compose file, got {other:?}"),
+        }
+        let served = [
+            Capability::ScopeTenant,
+            Capability::FactLookup,
+            Capability::WriterStatus,
+            Capability::Stats,
+            Capability::Neighbors,
+            Capability::FactSearch,
+            Capability::EntityResolution,
+            Capability::MultiHop,
+            Capability::Temporal,
+        ];
+        if cfg!(feature = "graphiti") {
+            assert_eq!(row.capabilities, served);
+        } else {
+            assert!(row.capabilities.is_empty());
         }
     }
 
@@ -340,6 +437,18 @@ mod tests {
         );
         assert_eq!(rows[1]["aliases"], serde_json::json!(["native"]));
         assert_eq!(rows[2]["aliases"], serde_json::json!(["graphiti_compat"]));
+        assert_eq!(rows[2]["feature"], "graphiti");
+        assert_eq!(rows[2]["compiled"], cfg!(feature = "graphiti"));
+        assert_eq!(
+            rows[2]["services"],
+            serde_json::json!([{"name": "neo4j", "config_key": "graph.neo4j_uri"}])
+        );
+        assert_eq!(rows[2]["install_deps"][0]["type"], "uv_venv");
+        assert_eq!(rows[2]["install_deps"][1]["type"], "compose");
+        assert_eq!(
+            rows[2]["capabilities"].as_array().unwrap().len(),
+            if cfg!(feature = "graphiti") { 9 } else { 0 }
+        );
         assert_eq!(rows[3]["kind"], "embed");
         assert_eq!(rows[3]["feature"], "embed-onnx");
         assert_eq!(REGISTRY_VERSION, 1);
