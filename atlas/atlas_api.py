@@ -454,6 +454,10 @@ def _editable_config(cfg: dict) -> dict:
     # the way the daemon and the Rust binaries read it. Without the helper, today's line.
     graph_backend = (_addons.graph_raw(cfg) if _addons
                      else graph.get("backend", "sqlite"))
+    # Shown as the canonical name when the helper knows the spelling (`graphiti_compat`
+    # is `graphiti`), the raw value otherwise: the same view the Rust editor returns.
+    if _addons and hasattr(_addons, "canonical_graph_addon"):
+        graph_backend = _addons.canonical_graph_addon(graph_backend) or graph_backend
     return {
         "backend": cfg.get("backend", ""),
         "llama_cpp": {key: llama.get(key, "") for key in ("url", "model", "timeout_seconds")},
@@ -461,6 +465,22 @@ def _editable_config(cfg: dict) -> dict:
         # sqlite, matching Config::default_graph_backend and the daemon.
         "graph": {"backend": graph_backend},
     }
+
+
+def _same_graph_addon(requested: str, current: dict) -> bool:
+    """Whether `requested` is the file's own graph selection: the same value, or a
+    spelling that resolves to the same add-on (`graphiti_compat` and `graphiti`). An
+    unknown current value is unchanged only when sent back exactly."""
+    shown = _editable_config(current)["graph"]["backend"]
+    if requested == shown:
+        return True
+    if not _addons:
+        return False
+    raw = _addons.graph_raw(current)
+    if requested == raw:
+        return True
+    addon = _addons.canonical_graph_addon(requested)
+    return addon is not None and addon == _addons.canonical_graph_addon(raw)
 
 
 def _validate_config_patch(patch: dict, current: dict) -> tuple[dict, bool]:
@@ -500,9 +520,13 @@ def _validate_config_patch(patch: dict, current: dict) -> tuple[dict, bool]:
     if not isinstance(incoming_graph, dict):
         raise HTTPException(400, "graph must be an object")
     if "backend" in incoming_graph:
-        normalized["graph"]["backend"] = str(incoming_graph["backend"]).strip().lower()
-    if normalized["graph"]["backend"] not in ("sqlite",):
-        raise HTTPException(400, "unsupported graph backend")
+        requested = str(incoming_graph["backend"]).strip()
+        if not _same_graph_addon(requested, current):
+            # Changing the add-on needs the Rust editor: it knows what this build contains,
+            # asks for the confirmation and writes the right key. This fallback spawns
+            # nothing, so it only saves an unchanged selection.
+            raise HTTPException(
+                400, "changing the graph add-on needs the Rust API, which is unreachable")
     provider = str(normalized["embed"].get("provider", "")).strip().lower()
     if provider not in ("", "ollama", "fastembed", "llama_cpp", "openai"):
         raise HTTPException(400, "unsupported embedding provider")
@@ -536,18 +560,9 @@ def _write_config(editable: dict) -> str:
             old.pop("api_key", None)
     raw.setdefault("llama_cpp", {}).update(editable["llama_cpp"])
     raw.setdefault("embed", {}).update(editable["embed"])
-    # The graph selection is written where the config keeps it (same rule as the Rust
-    # writer): `addons.graph` when that key is what the readers use, `graph.backend`
-    # otherwise. `graph.backend` under a live `addons.graph` would change nothing
-    # (addons.graph wins), and a new `addons.graph` in a file that never had one would
-    # hide the edit from v1.9.x and `pre-2.0-local`, which ignore `addons:`.
-    addons = raw.get("addons")
-    uses_addons_key = (isinstance(addons, dict) and isinstance(addons.get("graph"), str)
-                       and bool(addons["graph"].strip()))
-    if uses_addons_key:
-        addons["graph"] = editable["graph"]["backend"]
-    else:
-        raw.setdefault("graph", {}).update(editable["graph"])
+    # No graph key is written: this fallback accepts only an unchanged graph selection
+    # (`_validate_config_patch`), and an unchanged selection touches nothing, exactly as
+    # the Rust writer. A change goes through the Rust API.
     # Same directory and the same naming scheme as the Rust writer
     # (`engram.yaml.<secs>.<nanos>.<pid>.bak`). Two conventions in one directory
     # made the backup history unreadable, and second-granularity names collided
@@ -614,7 +629,8 @@ def _atlas_model_status(status: dict) -> dict:
 
 def _atlas_config_result(result: dict) -> dict:
     for source, target in (("read_only", "readOnly"), ("requires_reindex", "requiresReindex"),
-                           ("restart_required", "restartRequired")):
+                           ("restart_required", "restartRequired"), ("graph_addons", "graphAddons"),
+                           ("graph_switch", "graphSwitch")):
         if source in result:
             result[target] = result.pop(source)
     return result

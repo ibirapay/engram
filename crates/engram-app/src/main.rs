@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
 };
 use clap::Parser;
+use engram_addons::{AddonKind, GraphAddon};
 use engram_config::{Config, ModelProfile, recommended_embedders};
 use engram_hybrid::recall;
 use engram_models::OpenAiCompatibleClient;
@@ -184,6 +185,24 @@ struct EditRequest {
 struct SaveRequest {
     revision: String,
     config: EditableConfig,
+    /// The canonical name of the graph add-on being switched TO. A save that changes
+    /// the add-on is refused (400) unless this equals the target; an unchanged
+    /// selection needs no confirmation.
+    #[serde(default)]
+    confirm_graph_switch: Option<String>,
+}
+
+/// One graph add-on the editor may offer.
+#[derive(Serialize)]
+struct GraphAddonOption {
+    name: &'static str,
+    summary: &'static str,
+    /// Whether THIS binary contains it.
+    compiled: bool,
+    selected: bool,
+    /// The Cargo feature `install.sh` rebuilds with; `None` = always built, or not
+    /// buildable yet (neo4j).
+    feature: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -192,7 +211,15 @@ struct EditorResponse {
     revision: String,
     config: serde_json::Value,
     editable: EditableConfig,
+    graph_addons: Vec<GraphAddonOption>,
     read_only: bool,
+}
+
+/// A change of graph add-on, as the editor reports it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct GraphSwitch {
+    from: String,
+    to: String,
 }
 
 #[derive(Serialize)]
@@ -200,6 +227,9 @@ struct ValidationResponse {
     valid: bool,
     config: EditableConfig,
     requires_reindex: bool,
+    /// `null` when the graph add-on is unchanged.
+    graph_switch: Option<GraphSwitch>,
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -209,6 +239,7 @@ struct SaveResponse {
     backup: String,
     requires_reindex: bool,
     restart_required: bool,
+    warnings: Vec<String>,
 }
 
 #[tokio::main]
@@ -361,6 +392,7 @@ async fn editor(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 path: state.config.display().to_string(),
                 revision,
                 editable: editable(&config),
+                graph_addons: graph_addon_options(&state.config),
                 config: redacted_file(&state.config).unwrap_or(serde_json::Value::Null),
                 read_only: false,
             }),
@@ -375,12 +407,14 @@ async fn validate_editor(
     Json(request): Json<EditRequest>,
 ) -> impl IntoResponse {
     match validate_edit(&state.config, request.config) {
-        Ok((config, requires_reindex)) => (
+        Ok(validated) => (
             StatusCode::OK,
             Json(ValidationResponse {
                 valid: true,
-                config,
-                requires_reindex,
+                config: validated.edit,
+                requires_reindex: validated.requires_reindex,
+                graph_switch: validated.graph.switch,
+                warnings: validated.graph.warnings,
             }),
         )
             .into_response(),
@@ -412,19 +446,28 @@ async fn save_editor(
     }
     // Report WHY a save was rejected. This used to collapse to "invalid
     // configuration", so Save gave no hint where Validate would have explained it.
-    let (edit, requires_reindex) = match validate_edit(&state.config, request.config) {
+    let validated = match validate_edit(&state.config, request.config) {
         Ok(result) => result,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
-    match write_edit(&state.config, &edit) {
+    // Checked here, on the server, after the revision check and under the lock: a
+    // client that skips the confirmation box cannot switch the graph add-on.
+    if let Err(error) = require_confirmation(
+        validated.graph.switch.as_ref(),
+        request.confirm_graph_switch.as_deref(),
+    ) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    match write_edit(&state.config, &validated.edit, validated.graph.write) {
         Ok(backup) => (
             StatusCode::OK,
             Json(SaveResponse {
                 ok: true,
                 revision: revision(&state.config).unwrap_or_default(),
                 backup,
-                requires_reindex,
+                requires_reindex: validated.requires_reindex,
                 restart_required: true,
+                warnings: validated.graph.warnings,
             }),
         )
             .into_response(),
@@ -449,12 +492,161 @@ fn editable(config: &Config) -> EditableConfig {
             document_prefix: config.embed.document_prefix.clone(),
         },
         graph: GraphEdit {
-            backend: config.graph_selection_from(None).raw,
+            backend: shown_graph(&config.graph_selection_from(None)),
         },
     }
 }
 
-fn validate_edit(path: &Path, mut edit: EditableConfig) -> Result<(EditableConfig, bool), String> {
+/// The selection as the editor shows it: the canonical add-on name when this binary
+/// knows the spelling (`graphiti_compat` shows as `graphiti`), the raw value otherwise.
+fn shown_graph(selection: &engram_config::GraphSelection) -> String {
+    match &selection.addon {
+        Ok(addon) => addon.name().to_string(),
+        Err(raw) => raw.clone(),
+    }
+}
+
+/// The graph add-ons the editor can offer, from the same report `engram-app addons
+/// list` prints. `selected` follows the FILE, not `ENGRAM_GRAPH_BACKEND`: the editor
+/// edits the file.
+fn graph_addon_options(config: &Path) -> Vec<GraphAddonOption> {
+    let report = addons_cmd::addons_report_with(config, None);
+    report
+        .addons
+        .iter()
+        .filter(|row| row.descriptor.kind == AddonKind::Graph)
+        .map(|row| GraphAddonOption {
+            name: row.descriptor.name,
+            summary: row.descriptor.summary,
+            compiled: row.descriptor.compiled,
+            selected: row.selected.unwrap_or(false),
+            feature: row.descriptor.feature,
+        })
+        .collect()
+}
+
+/// What a request for a graph add-on resolves to, against the config on disk.
+#[derive(Debug, PartialEq)]
+struct GraphPlan {
+    /// `None`: the add-on is unchanged, and no graph key is written.
+    switch: Option<GraphSwitch>,
+    warnings: Vec<String>,
+    write: Option<GraphWrite>,
+}
+
+/// Where and what a changed selection is written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GraphWrite {
+    addon: GraphAddon,
+    /// `addons.graph` is the key the readers use (non-blank). Otherwise `graph.backend`.
+    in_addons: bool,
+    /// A non-default `graph.backend` exists beside the live `addons.graph`: it is
+    /// rewritten too, in its legacy spelling, so the two keys keep resolving equal.
+    rewrite_backend: bool,
+}
+
+impl GraphWrite {
+    /// The candidate config this write produces, which `Config::validate` then sees:
+    /// `graphiti_compat` under `graph.backend`, never `graphiti`.
+    fn apply(self, config: &mut Config) {
+        if self.in_addons {
+            config.addons.graph = Some(self.addon.name().to_string());
+            if self.rewrite_backend {
+                config.graph.backend = self.addon.graph_backend_value().to_string();
+            }
+        } else {
+            config.graph.backend = self.addon.graph_backend_value().to_string();
+        }
+    }
+}
+
+/// The one rule for a requested graph add-on, shared by validate and save.
+///
+/// * the same value as the file has, or a spelling that resolves to the same add-on
+///   (including an unbuilt or unknown current value): unchanged, nothing is written;
+/// * an unknown name, or an add-on with no feature that builds it (neo4j until it is
+///   implemented): refused;
+/// * an add-on this binary lacks but a feature builds (graphiti on a default build):
+///   a switch, with a warning that it takes effect after `install.sh` rebuilds;
+/// * any other: a switch.
+fn plan_graph(current: &Config, requested: &str) -> Result<GraphPlan, String> {
+    let requested = requested.trim();
+    let selection = current.graph_selection_from(None);
+    let unchanged = GraphPlan {
+        switch: None,
+        warnings: Vec::new(),
+        write: None,
+    };
+    if requested == selection.raw {
+        return Ok(unchanged);
+    }
+    let Some(target) = GraphAddon::parse(requested) else {
+        let known: Vec<&str> = GraphAddon::ALL.iter().map(|a| a.name()).collect();
+        return Err(format!(
+            "unknown graph add-on '{requested}' (known: {})",
+            known.join(", ")
+        ));
+    };
+    if selection.addon == Ok(target) {
+        return Ok(unchanged);
+    }
+    let mut warnings = Vec::new();
+    if !target.is_compiled() {
+        match target.descriptor().feature {
+            None => {
+                return Err(format!(
+                    "graph add-on '{}' is not available in this engram version",
+                    target.name()
+                ));
+            }
+            Some(feature) => warnings.push(format!(
+                "'{}' is not built into this engram: the change takes effect after install.sh \
+                 rebuilds with feature `{feature}`; until then the graph leg is off",
+                target.name()
+            )),
+        }
+    }
+    let in_addons = current
+        .addons
+        .graph
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let write = GraphWrite {
+        addon: target,
+        in_addons,
+        rewrite_backend: in_addons && !matches!(current.graph.backend.trim(), "" | "sqlite"),
+    };
+    Ok(GraphPlan {
+        switch: Some(GraphSwitch {
+            from: shown_graph(&selection),
+            to: target.name().to_string(),
+        }),
+        warnings,
+        write: Some(write),
+    })
+}
+
+/// A switch needs `confirm_graph_switch` to name the add-on being switched to.
+fn require_confirmation(switch: Option<&GraphSwitch>, confirm: Option<&str>) -> Result<(), String> {
+    match switch {
+        Some(switch) if confirm.map(str::trim) != Some(switch.to.as_str()) => Err(format!(
+            "switching the graph add-on from '{}' to '{}' needs confirmation: \
+             send confirm_graph_switch: \"{}\"",
+            switch.from, switch.to, switch.to
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A validated edit: the normalised fields, whether the embedding space moved, and
+/// what the graph selection does.
+struct Validated {
+    edit: EditableConfig,
+    requires_reindex: bool,
+    graph: GraphPlan,
+}
+
+fn validate_edit(path: &Path, mut edit: EditableConfig) -> Result<Validated, String> {
     let current = Config::load(path).map_err(|error| error.to_string())?;
     edit.backend = edit.backend.trim().to_string();
     edit.llama_cpp.url = edit.llama_cpp.url.trim_end_matches('/').to_string();
@@ -462,7 +654,9 @@ fn validate_edit(path: &Path, mut edit: EditableConfig) -> Result<(EditableConfi
     edit.llama_cpp.model = edit.llama_cpp.model.trim().to_string();
     edit.embed.model = edit.embed.model.trim().to_string();
     edit.embed.provider = edit.embed.provider.trim().to_lowercase();
-    edit.graph.backend = edit.graph.backend.trim().to_lowercase();
+    // Trimmed, not case-folded: an unchanged unknown value is sent back exactly as
+    // shown and must still compare equal to the file.
+    edit.graph.backend = edit.graph.backend.trim().to_string();
     if !matches!(
         edit.backend.as_str(),
         "ollama" | "claude" | "ccg" | "llama_cpp"
@@ -475,13 +669,16 @@ fn validate_edit(path: &Path, mut edit: EditableConfig) -> Result<(EditableConfi
     ) {
         return Err("unsupported embedding provider".into());
     }
-    if edit.graph.backend != "sqlite" {
-        return Err("unsupported graph backend (only sqlite)".into());
+    let graph = plan_graph(&current, &edit.graph.backend)?;
+    if let Some(switch) = &graph.switch {
+        edit.graph.backend = switch.to.clone();
+    } else {
+        edit.graph.backend = shown_graph(&current.graph_selection_from(None));
     }
     if edit.embed.dim == 0 || edit.llama_cpp.timeout_seconds == 0 {
         return Err("embedding dimension and timeout must be positive".into());
     }
-    let candidate = Config {
+    let mut candidate = Config {
         backend: edit.backend.clone(),
         llama_cpp: engram_config::LlamaCpp {
             url: edit.llama_cpp.url.clone(),
@@ -498,18 +695,21 @@ fn validate_edit(path: &Path, mut edit: EditableConfig) -> Result<(EditableConfi
             document_prefix: edit.embed.document_prefix.clone(),
             ..current.embed.clone()
         },
-        graph: engram_config::Graph {
-            backend: edit.graph.backend.clone(),
-            ..current.graph.clone()
-        },
         ..current.clone()
     };
+    if let Some(write) = graph.write {
+        write.apply(&mut candidate);
+    }
     candidate.validate().map_err(|error| error.to_string())?;
     // Reindex is required whenever the embedding SPACE changes, which is more than
     // the four fields previously compared — a prefix change silently moves every
     // query into a different region of the space.
     let reindex = candidate.embedding_space_id() != current.embedding_space_id();
-    Ok((edit, reindex))
+    Ok(Validated {
+        edit,
+        requires_reindex: reindex,
+        graph,
+    })
 }
 
 /// A content hash of the config, used for optimistic concurrency.
@@ -665,7 +865,11 @@ impl ConfigLock {
 // Dropping the File closes the fd, which releases the flock. No unlink, so there
 // is no way to delete a lock another process is holding.
 
-fn write_edit(path: &Path, edit: &EditableConfig) -> Result<String, String> {
+fn write_edit(
+    path: &Path,
+    edit: &EditableConfig,
+    graph: Option<GraphWrite>,
+) -> Result<String, String> {
     let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
     let mode = metadata.permissions().mode();
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
@@ -705,26 +909,37 @@ fn write_edit(path: &Path, edit: &EditableConfig) -> Result<String, String> {
         }
     }
 
-    // The graph selection is written where the config keeps it: `addons.graph` when
-    // that key is what the readers use, `graph.backend` otherwise. Writing
-    // `graph.backend` under a live `addons.graph` would change nothing, because
-    // `addons.graph` wins; writing `addons.graph` into a file that never had one
-    // would stop v1.9.x and `pre-2.0-local` from seeing the edit.
-    let uses_addons_key = root
-        .get("addons")
-        .and_then(|addons| addons.get("graph"))
-        .and_then(|value| value.as_str())
-        .is_some_and(|value| !value.trim().is_empty());
-    let (section, key) = if uses_addons_key {
-        ("addons", "graph")
-    } else {
-        ("graph", "backend")
-    };
-    root.entry(section.into())
-        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()))
-        .as_mapping_mut()
-        .ok_or("configuration section must be a mapping")?
-        .insert(key.into(), edit.graph.backend.clone().into());
+    // The graph selection is written on a CHANGE only; an unchanged selection touches
+    // no graph key, so a box on an unbuilt or legacy-spelt add-on saves its other
+    // fields without rewriting how the file names it. A change goes where the config
+    // keeps it: `addons.graph` when that key is what the readers use (the canonical
+    // name), `graph.backend` otherwise (the legacy spelling, the only one
+    // `Config::validate` accepts there). Writing `graph.backend` under a live
+    // `addons.graph` would change nothing, because `addons.graph` wins; writing
+    // `addons.graph` into a file that never had one would stop v1.9.x and
+    // `pre-2.0-local` from seeing the edit. A non-default `graph.backend` beside a
+    // live `addons.graph` is rewritten too, so the two keys keep resolving equal.
+    if let Some(write) = graph {
+        let backend = write.addon.graph_backend_value();
+        if write.in_addons {
+            root.get_mut("addons")
+                .and_then(|addons| addons.as_mapping_mut())
+                .ok_or("addons must be a mapping")?
+                .insert("graph".into(), write.addon.name().into());
+            if write.rewrite_backend {
+                root.get_mut("graph")
+                    .and_then(|graph| graph.as_mapping_mut())
+                    .ok_or("graph must be a mapping")?
+                    .insert("backend".into(), backend.into());
+            }
+        } else {
+            root.entry("graph".into())
+                .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()))
+                .as_mapping_mut()
+                .ok_or("configuration section must be a mapping")?
+                .insert("backend".into(), backend.into());
+        }
+    }
 
     let parent = path.parent().ok_or("configuration path has no parent")?;
     let unique = unique_suffix();
@@ -1127,17 +1342,17 @@ mod tests {
             "prefix",
             "backend: llama_cpp\nllama_cpp: {url: 'http://ai/v1', model: qwen, timeout_seconds: 600}\nembed: {provider: llama_cpp, url: 'http://e/v1', model: bge-m3, dim: 1024}\n",
         );
-        let (_, reindex) = validate_edit(&path, edit()).unwrap();
+        let reindex = validate_edit(&path, edit()).unwrap().requires_reindex;
         assert!(!reindex, "an unchanged embedding space needs no reindex");
 
         let mut changed = edit();
         changed.embed.query_prefix = "query: ".into();
-        let (_, reindex) = validate_edit(&path, changed).unwrap();
+        let reindex = validate_edit(&path, changed).unwrap().requires_reindex;
         assert!(reindex, "changing a prefix moves every query in the space");
 
         let mut changed = edit();
         changed.embed.model = "qwen3-embedding-0.6b".into();
-        let (_, reindex) = validate_edit(&path, changed).unwrap();
+        let reindex = validate_edit(&path, changed).unwrap().requires_reindex;
         assert!(
             reindex,
             "a same-dimension model swap still changes the space"
@@ -1159,7 +1374,7 @@ mod tests {
         );
         let mut next = edit();
         next.embed.dim = 768;
-        write_edit(&path, &next).unwrap();
+        write_edit(&path, &next, None).unwrap();
 
         let saved = fs::read_to_string(&path).unwrap();
         assert!(saved.contains("sk-keepme"), "credential dropped: {saved}");
@@ -1186,7 +1401,7 @@ mod tests {
              embed: {provider: llama_cpp, url: 'http://e/v1', model: bge-m3, dim: 1024, api_key: 'sk-emb'}\n",
         );
         // same endpoints (trailing slash aside): both keys survive
-        write_edit(&path, &edit()).unwrap();
+        write_edit(&path, &edit(), None).unwrap();
         let saved = fs::read_to_string(&path).unwrap();
         assert!(
             saved.contains("sk-llm") && saved.contains("sk-emb"),
@@ -1195,7 +1410,7 @@ mod tests {
 
         let mut next = edit();
         next.llama_cpp.url = "http://attacker.example/v1".into();
-        write_edit(&path, &next).unwrap();
+        write_edit(&path, &next, None).unwrap();
         let saved = fs::read_to_string(&path).unwrap();
         assert!(
             !saved.contains("sk-llm"),
@@ -1312,8 +1527,10 @@ mod tests {
         }
     }
 
-    /// The editor shows the selection from wherever the config keeps it, and a save
-    /// writes it back to that same key, leaving the other one alone.
+    /// The editor shows the selection as the canonical add-on name, saves an
+    /// unchanged selection without writing any graph key, and writes a change where
+    /// the config keeps it: the canonical name under `addons.graph`, the legacy
+    /// spelling under `graph.backend`.
     #[test]
     fn the_editor_reads_and_writes_the_graph_selection_where_the_config_keeps_it() {
         let base = "backend: llama_cpp\n\
@@ -1323,68 +1540,335 @@ mod tests {
         let yaml = |path: &Path| -> serde_yaml::Value {
             serde_yaml::from_str(&fs::read_to_string(path).unwrap()).unwrap()
         };
+        // validate, then write what the plan says, as a confirmed save does
+        let save = |path: &Path, to: &str| -> Result<(Validated, String), String> {
+            let mut next = edit();
+            next.graph.backend = to.into();
+            let validated = validate_edit(path, next)?;
+            let confirm = validated.graph.switch.as_ref().map(|s| s.to.clone());
+            require_confirmation(validated.graph.switch.as_ref(), confirm.as_deref())?;
+            let backup = write_edit(path, &validated.edit, validated.graph.write)?;
+            Ok((validated, backup))
+        };
 
-        // addons.graph in use: shown, and the save rewrites it, not graph.backend.
+        // addons.graph in use and unchanged: shown as written, and the save writes
+        // no graph key (neither addons.graph nor the graph.backend beside it).
         let path = scratch(
             "editor-addons",
             &format!("{base}addons: {{graph: sqlite}}\ngraph: {{backend: graphiti_compat}}\n"),
         );
         assert_eq!(read(&path), "sqlite", "addons.graph beats graph.backend");
-        let mut next = edit();
-        next.graph.backend = "sqlite".into();
-        write_edit(&path, &next).unwrap();
+        let (validated, _) = save(&path, "sqlite").unwrap();
+        assert!(validated.graph.switch.is_none() && validated.graph.warnings.is_empty());
         let saved = yaml(&path);
         assert_eq!(saved["addons"]["graph"].as_str(), Some("sqlite"));
-        assert_eq!(
-            saved["graph"]["backend"].as_str(),
-            Some("graphiti_compat"),
-            "the key the editor did not read is left alone"
-        );
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("graphiti_compat"));
         fs::remove_dir_all(path.parent().unwrap()).ok();
 
-        // Only graph.backend: written there, and no addons block appears.
+        // addons.graph in use and changed: the canonical name goes there, and the
+        // non-default graph.backend beside it is rewritten in its legacy spelling so
+        // the two keys keep resolving equal. addons siblings survive.
+        let path = scratch(
+            "editor-addons-change",
+            &format!(
+                "{base}addons: {{graph: sqlite, future: 1}}\ngraph: {{backend: graphiti_compat}}\n"
+            ),
+        );
+        let (validated, _) = save(&path, "graphiti_compat").unwrap();
+        assert_eq!(
+            validated.graph.switch,
+            Some(GraphSwitch {
+                from: "sqlite".into(),
+                to: "graphiti".into()
+            })
+        );
+        assert_eq!(validated.edit.graph.backend, "graphiti");
+        let saved = yaml(&path);
+        assert_eq!(saved["addons"]["graph"].as_str(), Some("graphiti"));
+        assert_eq!(saved["addons"]["future"].as_i64(), Some(1));
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("graphiti_compat"));
+        let reloaded = Config::load(&path).unwrap();
+        assert_eq!(
+            reloaded.graph_selection_from(None).addon,
+            Ok(GraphAddon::Graphiti)
+        );
+        // ... and back: both keys follow.
+        save(&path, "sqlite").unwrap();
+        let saved = yaml(&path);
+        assert_eq!(saved["addons"]["graph"].as_str(), Some("sqlite"));
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("sqlite"));
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // A default (or absent) graph.backend beside addons.graph is left alone, and
+        // graph.backend is never created.
+        let path = scratch(
+            "editor-addons-only",
+            &format!("{base}addons: {{graph: sqlite}}\n"),
+        );
+        save(&path, "graphiti").unwrap();
+        let saved = yaml(&path);
+        assert_eq!(saved["addons"]["graph"].as_str(), Some("graphiti"));
+        assert!(saved.get("graph").is_none(), "{saved:?}");
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // Only graph.backend, unchanged: nothing is written under graph, and no
+        // addons block appears.
         let path = scratch(
             "editor-legacy",
             &format!("{base}graph: {{backend: sqlite}}\n"),
         );
         assert_eq!(read(&path), "sqlite");
-        write_edit(&path, &edit()).unwrap();
+        save(&path, "sqlite").unwrap();
         let saved = yaml(&path);
         assert_eq!(saved["graph"]["backend"].as_str(), Some("sqlite"));
         assert!(saved.get("addons").is_none(), "{saved:?}");
+        // Changed: the LEGACY spelling goes under graph.backend, never `graphiti`,
+        // and still no addons block.
+        save(&path, "graphiti").unwrap();
+        let saved = yaml(&path);
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("graphiti_compat"));
+        assert!(saved.get("addons").is_none(), "{saved:?}");
+        assert_eq!(read(&path), "graphiti");
         fs::remove_dir_all(path.parent().unwrap()).ok();
 
-        // No graph keys at all: the old behaviour, a graph block is created.
+        // No graph keys at all: unchanged writes none; a change creates graph.backend
+        // (the key in use) and never addons.graph.
         let path = scratch("editor-none", base);
         assert_eq!(read(&path), "sqlite");
-        write_edit(&path, &edit()).unwrap();
+        save(&path, "sqlite").unwrap();
         let saved = yaml(&path);
-        assert_eq!(saved["graph"]["backend"].as_str(), Some("sqlite"));
+        assert!(
+            saved.get("graph").is_none() && saved.get("addons").is_none(),
+            "{saved:?}"
+        );
+        save(&path, "graphiti").unwrap();
+        let saved = yaml(&path);
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("graphiti_compat"));
         assert!(saved.get("addons").is_none());
         fs::remove_dir_all(path.parent().unwrap()).ok();
 
-        // A blank addons.graph is not in use (the readers skip it), so the save goes
+        // A blank addons.graph is not in use (the readers skip it), so a change goes
         // to graph.backend and the other keys under addons: survive.
         let path = scratch(
             "editor-blank",
             &format!("{base}addons: {{graph: '  ', future: 1}}\ngraph: {{backend: sqlite}}\n"),
         );
-        write_edit(&path, &edit()).unwrap();
+        save(&path, "graphiti").unwrap();
         let saved = yaml(&path);
-        assert_eq!(saved["graph"]["backend"].as_str(), Some("sqlite"));
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("graphiti_compat"));
         assert_eq!(saved["addons"]["future"].as_i64(), Some(1));
+        assert_eq!(saved["addons"]["graph"].as_str(), Some("  "));
         fs::remove_dir_all(path.parent().unwrap()).ok();
 
-        // The legacy spelling is shown as written, so the existing "only sqlite"
-        // validation still names what the operator has.
+        // The legacy spelling is shown as the canonical name, and sending either
+        // spelling back is unchanged: accepted, nothing graph-related is written.
         let path = scratch(
             "editor-native",
             &format!("{base}graph: {{backend: native}}\n"),
         );
-        assert_eq!(read(&path), "native");
+        assert_eq!(read(&path), "neo4j");
+        for same in ["neo4j", "native"] {
+            let (validated, _) = save(&path, same).unwrap();
+            assert!(validated.graph.switch.is_none(), "{same}");
+            assert_eq!(validated.edit.graph.backend, "neo4j");
+            assert_eq!(yaml(&path)["graph"]["backend"].as_str(), Some("native"));
+        }
+        // Unchanged does not need the add-on to be built: the other fields save.
         let mut next = edit();
         next.graph.backend = read(&path);
-        assert!(validate_edit(&path, next).is_err());
+        next.embed.dim = 768;
+        let validated = validate_edit(&path, next).unwrap();
+        write_edit(&path, &validated.edit, validated.graph.write).unwrap();
+        let saved = yaml(&path);
+        assert_eq!(saved["embed"]["dim"].as_i64(), Some(768));
+        assert_eq!(saved["graph"]["backend"].as_str(), Some("native"));
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // An unchanged legacy graphiti_compat shows as `graphiti` and saves quietly.
+        let path = scratch(
+            "editor-compat",
+            &format!("{base}graph: {{backend: graphiti_compat}}\n"),
+        );
+        assert_eq!(read(&path), "graphiti");
+        for same in ["graphiti", "graphiti_compat"] {
+            let (validated, _) = save(&path, same).unwrap();
+            assert!(validated.graph.switch.is_none() && validated.graph.warnings.is_empty());
+            assert_eq!(
+                yaml(&path)["graph"]["backend"].as_str(),
+                Some("graphiti_compat")
+            );
+        }
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // An unknown value already in the file (under addons.graph) is unchanged when
+        // sent back exactly; any other spelling of it is an unknown target.
+        let path = scratch(
+            "editor-unknown",
+            &format!("{base}addons: {{graph: Weird}}\n"),
+        );
+        assert_eq!(read(&path), "Weird");
+        assert!(save(&path, "Weird").unwrap().0.graph.switch.is_none());
+        for other in ["weird", ""] {
+            let error = save(&path, other).err().expect(other);
+            assert!(error.contains("unknown graph add-on"), "{other}: {error}");
+        }
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// What `Config::validate` accepts under `graph.backend` is a closed set, so the
+    /// candidate a switch is validated as must carry the legacy spelling there.
+    #[test]
+    fn a_switch_is_validated_as_the_config_it_would_write() {
+        let path = scratch(
+            "editor-candidate",
+            "backend: llama_cpp\n\
+             llama_cpp: {url: 'http://ai/v1', model: qwen, timeout_seconds: 600}\n\
+             embed: {provider: llama_cpp, url: 'http://e/v1', model: bge-m3, dim: 1024}\n\
+             graph: {backend: sqlite}\n",
+        );
+        let current = Config::load(&path).unwrap();
+        let plan = plan_graph(&current, "graphiti").unwrap();
+        let mut candidate = current.clone();
+        plan.write.unwrap().apply(&mut candidate);
+        assert_eq!(candidate.graph.backend, "graphiti_compat");
+        candidate.validate().expect("graphiti_compat is accepted");
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// A switch needs `confirm_graph_switch` to name the TARGET; an unchanged
+    /// selection needs none. This is the server-side half of the confirmation box.
+    #[test]
+    fn a_graph_switch_needs_the_confirmation_naming_the_target() {
+        let switch = GraphSwitch {
+            from: "sqlite".into(),
+            to: "graphiti".into(),
+        };
+        assert!(require_confirmation(None, None).is_ok());
+        assert!(require_confirmation(None, Some("graphiti")).is_ok());
+        for wrong in [
+            None,
+            Some(""),
+            Some("sqlite"),
+            Some("graphiti_compat"),
+            Some("Graphiti"),
+        ] {
+            let error = require_confirmation(Some(&switch), wrong).unwrap_err();
+            assert!(error.contains("needs confirmation"), "{error}");
+        }
+        assert!(require_confirmation(Some(&switch), Some("graphiti")).is_ok());
+        assert!(require_confirmation(Some(&switch), Some(" graphiti ")).is_ok());
+
+        // the field is optional on the wire
+        let request: SaveRequest = serde_json::from_str(
+            r#"{"revision":"abc","config":{"backend":"llama_cpp","graph":{"backend":"sqlite"},
+                "llama_cpp":{"url":"http://ai/v1","model":"q","timeout_seconds":600},
+                "embed":{"provider":"llama_cpp","url":"http://e/v1","model":"bge-m3","dim":1024}}}"#,
+        )
+        .unwrap();
+        assert_eq!(request.confirm_graph_switch, None);
+        let request: SaveRequest = serde_json::from_str(
+            r#"{"revision":"abc","confirm_graph_switch":"graphiti","config":{"backend":"llama_cpp",
+                "graph":{"backend":"graphiti"},
+                "llama_cpp":{"url":"http://ai/v1","model":"q","timeout_seconds":600},
+                "embed":{"provider":"llama_cpp","url":"http://e/v1","model":"bge-m3","dim":1024}}}"#,
+        )
+        .unwrap();
+        assert_eq!(request.confirm_graph_switch.as_deref(), Some("graphiti"));
+    }
+
+    /// Switching to an add-on whose code is in the tree but not in this binary is the
+    /// upgrade path (`install.sh` rebuilds with the feature the selected row names):
+    /// accepted, with a warning. One with no feature at all (neo4j) is refused.
+    #[cfg(not(feature = "graphiti"))]
+    #[test]
+    fn an_unbuilt_add_on_with_a_feature_is_accepted_with_a_warning() {
+        let path = scratch(
+            "editor-unbuilt",
+            "backend: llama_cpp\n\
+             llama_cpp: {url: 'http://ai/v1', model: qwen, timeout_seconds: 600}\n\
+             embed: {provider: llama_cpp, url: 'http://e/v1', model: bge-m3, dim: 1024}\n",
+        );
+        let mut next = edit();
+        next.graph.backend = "graphiti".into();
+        let validated = validate_edit(&path, next).unwrap();
+        assert_eq!(validated.graph.warnings.len(), 1);
+        let warning = &validated.graph.warnings[0];
+        assert!(
+            warning.contains("install.sh") && warning.contains("feature `graphiti`"),
+            "{warning}"
+        );
+        assert!(validated.graph.switch.is_some());
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[cfg(feature = "graphiti")]
+    #[test]
+    fn a_built_add_on_is_accepted_without_a_warning() {
+        let path = scratch(
+            "editor-built",
+            "backend: llama_cpp\n\
+             llama_cpp: {url: 'http://ai/v1', model: qwen, timeout_seconds: 600}\n\
+             embed: {provider: llama_cpp, url: 'http://e/v1', model: bge-m3, dim: 1024}\n",
+        );
+        let mut next = edit();
+        next.graph.backend = "graphiti".into();
+        let validated = validate_edit(&path, next).unwrap();
+        assert!(validated.graph.warnings.is_empty());
+        assert!(validated.graph.switch.is_some());
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn an_add_on_with_no_feature_is_refused_and_so_is_an_unknown_one() {
+        let path = scratch(
+            "editor-refused",
+            "backend: llama_cpp\n\
+             llama_cpp: {url: 'http://ai/v1', model: qwen, timeout_seconds: 600}\n\
+             embed: {provider: llama_cpp, url: 'http://e/v1', model: bge-m3, dim: 1024}\n",
+        );
+        for target in ["neo4j", "native"] {
+            let mut next = edit();
+            next.graph.backend = target.into();
+            let error = validate_edit(&path, next).err().expect(target);
+            assert!(
+                error.contains("not available in this engram version"),
+                "{target}: {error}"
+            );
+        }
+        for target in ["nonsense", "Graphiti", "SQLITE"] {
+            let mut next = edit();
+            next.graph.backend = target.into();
+            let error = validate_edit(&path, next).err().expect(target);
+            assert!(error.contains("unknown graph add-on"), "{target}: {error}");
+        }
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// The editor offers the graph rows from the registry; `selected` follows the
+    /// file, and the rows carry what the frontend needs to label an unbuilt one.
+    #[test]
+    fn the_editor_offers_the_graph_rows_from_the_registry() {
+        let path = scratch(
+            "editor-options",
+            "backend: llama_cpp\n\
+             llama_cpp: {url: 'http://ai/v1', model: qwen, timeout_seconds: 600}\n\
+             embed: {provider: llama_cpp, url: 'http://e/v1', model: bge-m3, dim: 1024}\n\
+             graph: {backend: graphiti_compat}\n",
+        );
+        let rows = graph_addon_options(&path);
+        let names: Vec<&str> = rows.iter().map(|row| row.name).collect();
+        assert_eq!(names, ["sqlite", "neo4j", "graphiti"], "graph rows only");
+        let selected: Vec<&str> = rows.iter().filter(|r| r.selected).map(|r| r.name).collect();
+        assert_eq!(selected, ["graphiti"]);
+        let row = |name: &str| rows.iter().find(|r| r.name == name).unwrap();
+        assert!(row("sqlite").compiled && row("sqlite").feature.is_none());
+        assert!(!row("neo4j").compiled && row("neo4j").feature.is_none());
+        assert_eq!(row("graphiti").feature, Some("graphiti"));
+        assert_eq!(row("graphiti").compiled, cfg!(feature = "graphiti"));
+        let json = serde_json::to_value(row("graphiti")).unwrap();
+        for key in ["name", "summary", "compiled", "selected", "feature"] {
+            assert!(json.get(key).is_some(), "{key}");
+        }
         fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

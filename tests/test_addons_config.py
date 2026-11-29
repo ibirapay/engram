@@ -12,8 +12,11 @@ Covers:
     is source-aware and never recommends engram-graph-to-sqlite for a Graphiti graph;
   * the daemon: graph_backend() honours addons.graph, task_graph() refuses a non-sqlite
     selection, runs nothing and logs the right advice;
-  * Atlas: the editor reads the selection like the daemon does and writes it where the
-    config keeps it (addons.graph only when the file already has that key).
+  * Atlas: the editor shows the selection like the daemon reads it (canonical name when
+    known). Its Python fallback (the Rust API is down) accepts only an UNCHANGED graph
+    selection, writes no graph key, and refuses a change; the Rust editor's answer
+    (`graph_addons`, `graph_switch`) reaches the page in camelCase, and a save's
+    `confirm_graph_switch` is forwarded untouched.
 """
 import importlib.util
 import json
@@ -352,7 +355,11 @@ def test_atlas_reads_and_writes_the_selection_where_the_config_keeps_it(claude):
         return atlas._editable_config(yaml.safe_load(text))["graph"]["backend"]
 
     check("editor: default", editable_graph("backend: ollama\n"), "sqlite")
-    check("editor: graph.backend", editable_graph("graph: {backend: native}\n"), "native")
+    check("editor: graph.backend", editable_graph("graph: {backend: native}\n"), "neo4j")
+    check("editor: legacy graphiti_compat shows canonical",
+          editable_graph("graph: {backend: graphiti_compat}\n"), "graphiti")
+    check("editor: an unknown value is shown as written",
+          editable_graph("addons: {graph: Weird}\n"), "Weird")
     check("editor: addons.graph", editable_graph("addons: {graph: graphiti}\n"), "graphiti")
     check("editor: addons.graph beats graph.backend",
           editable_graph("addons: {graph: sqlite}\ngraph: {backend: native}\n"), "sqlite")
@@ -369,37 +376,79 @@ def test_atlas_reads_and_writes_the_selection_where_the_config_keeps_it(claude):
                 "embed": {"provider": "", "url": "", "model": "", "dim": 8},
                 "graph": {"backend": backend}}
 
-    # The file keeps the selection in addons.graph: write it there, leave graph.backend.
-    write_config(claude, base_cfg + "addons: {graph: graphiti, wiki: auto}\n"
-                                    "graph: {backend: graphiti_compat}\n")
-    atlas._write_config(edit("sqlite"))
-    saved = saved_config(claude)
-    check("addons.graph rewritten", saved["addons"]["graph"], "sqlite")
-    check("addons siblings kept", saved["addons"]["wiki"], "auto")
-    check("graph.backend left alone", saved["graph"]["backend"], "graphiti_compat")
+    def save_unchanged(text, backend):
+        """Validate then write as the fallback save does, with no Rust API."""
+        write_config(claude, text)
+        editable, _ = atlas._validate_config_patch(edit(backend), yaml.safe_load(text))
+        atlas._write_config(editable)
+        return saved_config(claude)
 
-    # Only graph.backend: written there, and no addons block appears.
-    write_config(claude, base_cfg + "graph: {backend: native}\n")
-    atlas._write_config(edit("sqlite"))
-    saved = saved_config(claude)
-    check("graph.backend rewritten", saved["graph"]["backend"], "sqlite")
-    check("no addons block appears", "addons" in saved, False)
-
-    # No graph keys at all: today's behaviour, graph.backend.
-    write_config(claude, base_cfg)
-    atlas._write_config(edit("sqlite"))
-    saved = saved_config(claude)
-    check("graph.backend created", saved["graph"]["backend"], "sqlite")
-    check("no addons block for a fresh file", "addons" in saved, False)
-
-    # An empty or non-string addons.graph is not what the readers use.
+    # Unchanged, in any spelling that resolves to the same add-on: other fields save and
+    # NO graph key is written (neither addons.graph nor the graph.backend beside it).
+    both = base_cfg + "addons: {graph: graphiti, wiki: auto}\ngraph: {backend: graphiti_compat}\n"
+    for spelling in ("graphiti", "graphiti_compat"):
+        saved = save_unchanged(both, spelling)
+        check(f"unchanged {spelling}: addons.graph kept", saved["addons"]["graph"], "graphiti")
+        check(f"unchanged {spelling}: addons siblings kept", saved["addons"]["wiki"], "auto")
+        check(f"unchanged {spelling}: graph.backend kept", saved["graph"]["backend"], "graphiti_compat")
+    saved = save_unchanged(base_cfg + "graph: {backend: native}\n", "neo4j")
+    check("unchanged legacy spelling stays", saved["graph"]["backend"], "native")
+    check("unchanged legacy: no addons block appears", "addons" in saved, False)
+    saved = save_unchanged(base_cfg, "sqlite")
+    check("no graph keys: none created", "graph" in saved or "addons" in saved, False)
+    saved = save_unchanged(base_cfg + "addons: {graph: Weird}\n", "Weird")
+    check("an unknown value sent back as shown is unchanged", saved["addons"]["graph"], "Weird")
+    # An empty or non-string addons.graph is not what the readers use: still no graph key.
     for body in ("addons: {graph: ''}\n", "addons: {graph: null}\n", "addons: {}\n"):
-        write_config(claude, base_cfg + body)
-        atlas._write_config(edit("sqlite"))
-        saved = saved_config(claude)
-        check(f"{body.strip()}: graph.backend written", saved["graph"]["backend"], "sqlite")
-        check(f"{body.strip()}: addons.graph untouched",
-              (saved.get("addons") or {}).get("graph") in (None, ""), True)
+        saved = save_unchanged(base_cfg + body, "sqlite")
+        check(f"{body.strip()}: graph.backend not written", "graph" in saved, False)
+
+    # A change is refused with the pointer to the Rust API, whatever the target, and the
+    # file is not touched. Nothing spawns a process.
+    write_config(claude, both)
+    before = (claude / "engram.yaml").read_text()
+    for target in ("sqlite", "neo4j", "native", "nonsense", "", "Graphiti"):
+        try:
+            atlas._validate_config_patch(edit(target), yaml.safe_load(both))
+        except Exception as error:   # HTTPException is a plain Exception in the stub
+            check(f"change to {target!r}: message",
+                  "needs the Rust API, which is unreachable" in str(error), True)
+        else:
+            FAILURES.append(f"change to {target!r} was accepted by the fallback")
+    check("a refused change leaves the file alone", (claude / "engram.yaml").read_text(), before)
+
+
+def test_atlas_forwards_the_rust_editor_answer_and_the_confirmation(claude):
+    atlas = load_atlas(claude, "atlas_api_forward_test")
+    sent = []
+    answer = {"path": "/x", "revision": "r", "editable": {"graph": {"backend": "sqlite"}},
+              "graph_addons": [{"name": "sqlite", "summary": "s", "compiled": True,
+                                "selected": True, "feature": None},
+                               {"name": "graphiti", "summary": "g", "compiled": False,
+                                "selected": False, "feature": "graphiti"}],
+              "read_only": False}
+
+    def rust(path, body=None, method="GET"):
+        sent.append((path, body, method))
+        return json.loads(json.dumps(answer))
+    atlas._rust_json = rust
+    shown = atlas.atlas_config()
+    check("graph_addons reach the page as graphAddons", [r["name"] for r in shown["graphAddons"]],
+          ["sqlite", "graphiti"])
+    check("graph_addons is renamed, not duplicated", "graph_addons" in shown, False)
+    check("the unbuilt row keeps its feature", shown["graphAddons"][1]["feature"], "graphiti")
+    answer.update({"valid": True, "graph_switch": {"from": "sqlite", "to": "graphiti"},
+                   "warnings": ["w"], "requires_reindex": False})
+    payload = {"config": {"graph": {"backend": "graphiti"}}}
+    checked = atlas.atlas_config_validate(payload)
+    check("graph_switch reaches the page as graphSwitch", checked["graphSwitch"],
+          {"from": "sqlite", "to": "graphiti"})
+    check("warnings pass through", checked["warnings"], ["w"])
+    save = {"revision": "r", "confirm_graph_switch": "graphiti",
+            "config": {"graph": {"backend": "graphiti"}}}
+    atlas.atlas_config_save(save)
+    check("the confirmation is forwarded to the Rust API untouched", sent[-1],
+          ("/api/v1/config/editor", save, "PUT"))
 
 
 def test_atlas_shows_a_malformed_addons_block_as_an_error(claude):
@@ -445,12 +494,22 @@ def test_atlas_falls_back_when_the_installed_bin_predates_the_module(home):
           atlas._editable_config({})["graph"]["backend"], "sqlite")
     write_config(claude, "backend: llama_cpp\naddons: {graph: graphiti}\n")
     atlas._write_config({"backend": "llama_cpp", "llama_cpp": {}, "embed": {},
-                         "graph": {"backend": "sqlite"}})
-    # Where the edit lands depends on the file, not on the helper: a file that already
-    # selects through addons.graph is written there, or the save would change nothing.
+                         "graph": {"backend": "graphiti"}})
+    # No graph key is written, with or without the helper.
     saved = saved_config(claude)
-    check("fallback writes where the file keeps it", saved["addons"]["graph"], "sqlite")
+    check("fallback leaves addons.graph alone", saved["addons"]["graph"], "graphiti")
     check("fallback adds no graph block", "graph" in saved, False)
+    # Without the helper only the exact same value is unchanged; a change is refused.
+    cfg = {"embed": {"dim": 8}, "llama_cpp": {"timeout_seconds": 600}, "graph": {"backend": "native"}}
+    patch = {"backend": "llama_cpp", "graph": {"backend": "native"}}
+    atlas._validate_config_patch(patch, cfg)
+    try:
+        atlas._validate_config_patch({"backend": "llama_cpp", "graph": {"backend": "sqlite"}}, cfg)
+    except Exception as error:
+        check("fallback without the helper refuses a change",
+              "needs the Rust API" in str(error), True)
+    else:
+        FAILURES.append("fallback without the helper accepted a change")
 
 
 def main():
@@ -466,6 +525,7 @@ def main():
         test_daemon_honours_addons_graph(claude)
         test_daemon_task_graph_refuses_a_non_sqlite_selection(claude)
         test_atlas_reads_and_writes_the_selection_where_the_config_keeps_it(claude)
+        test_atlas_forwards_the_rust_editor_answer_and_the_confirmation(claude)
         test_atlas_shows_a_malformed_addons_block_as_an_error(claude)
         # Last: it removes engram_addons.py from the installed copy.
         test_atlas_falls_back_when_the_installed_bin_predates_the_module(home)

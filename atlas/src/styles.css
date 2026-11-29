@@ -222,6 +222,10 @@ button, select { cursor: pointer; }
 .config-form label { display: grid; gap: 6px; color: var(--subtle); font-size: 10px; }
 .config-form input, .config-form select { height: 36px; padding: 0 10px; color: var(--text); border: 1px solid var(--border); border-radius: 8px; outline: 0; background: #101923; }
 .config-form input:focus, .config-form select:focus { border-color: #4a7876; box-shadow: 0 0 0 2px #5eead412; }
+.config-form > .notice { grid-column: 1 / -1; }
+.config-form .confirm-switch { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: inherit; font-size: 11px; }
+.config-form .confirm-switch input { width: auto; height: auto; }
+.config-form select:disabled { opacity: .7; }
 .form-actions { display: flex; gap: 8px; padding-top: 5px; }
 .metric-card, .service-card, .panel { border: 1px solid var(--border); border-radius: 11px; background: var(--surface); }
 .metric-card { display: grid; grid-template-columns: 8px 1fr; gap: 9px; padding: 16px; }

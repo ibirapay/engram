@@ -40,6 +40,15 @@ impl GraphAddon {
         }
     }
 
+    /// The spelling `graph.backend` takes for this add-on: its first legacy alias,
+    /// else its name. `Config::validate` accepts only `sqlite`, `native` and
+    /// `graphiti_compat` under that key, so the editor writes this and never the
+    /// canonical `neo4j` / `graphiti` there.
+    pub fn graph_backend_value(self) -> &'static str {
+        let row = self.descriptor();
+        row.aliases.first().copied().unwrap_or(row.name)
+    }
+
     pub fn descriptor(self) -> &'static AddonDescriptor {
         match self {
             GraphAddon::Sqlite => &SQLITE,

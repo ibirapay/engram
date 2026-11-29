@@ -188,6 +188,20 @@ mod tests {
         assert_eq!(ids.len(), ADDONS.len());
     }
 
+    /// What the editor writes under `graph.backend`: the only three spellings
+    /// `Config::validate` accepts there.
+    #[test]
+    fn graph_backend_value_is_the_legacy_spelling() {
+        let values: Vec<&str> = GraphAddon::ALL
+            .iter()
+            .map(|a| a.graph_backend_value())
+            .collect();
+        assert_eq!(values, ["sqlite", "native", "graphiti_compat"]);
+        for addon in GraphAddon::ALL {
+            assert_eq!(GraphAddon::parse(addon.graph_backend_value()), Some(addon));
+        }
+    }
+
     /// `bin/engram_addons.py` `GRAPH_CONTRACT_VERSION` is the producer's copy of
     /// this number (`memory_graph_recall.py --json-full` echoes it); the shared
     /// fixture pins both.
