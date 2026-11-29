@@ -44,10 +44,12 @@ async fn main() {
     // Resolve the IDENTITY here, fatally; defer the STORE to the tools that
     // need one.
     //
-    // Resolving both up front was wrong: a tenant owning several memory stores
-    // with none matching the launch directory made the whole server refuse to
-    // start, taking recall down with it. A slug failure now surfaces only on
-    // the tool that needs a slug.
+    // Resolving both up front was wrong: the wiki tools are vault operations
+    // keyed on the tenant and use no slug at all, yet a tenant owning several
+    // memory stores with none matching the launch directory made the whole
+    // server refuse to start — so `wiki_search` was unavailable because
+    // `memory_recall` could not have picked a default. A slug failure now
+    // surfaces only on the tool that needs a slug.
     //
     // The identity still follows the launch directory's store when --tenant is
     // absent, so one global registration serves every identity on the host.
@@ -59,21 +61,30 @@ async fn main() {
         _ => dir,
     });
     let derived = engram_paths::resolve_slug_in(None, launch_dir.as_deref());
-    let tenant = match loaded.map_err(|e| e.to_string()).and_then(|loaded| {
-        engram_tenant::resolve_tenant(
-            &loaded,
-            args.tenant.as_deref(),
-            &derived,
-            args.slug.as_deref(),
-        )
+    let tenant = match loaded
+        .as_ref()
         .map_err(|e| e.to_string())
-    }) {
+        .and_then(|loaded| {
+            engram_tenant::resolve_tenant(
+                loaded,
+                args.tenant.as_deref(),
+                &derived,
+                args.slug.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+        }) {
         Ok(tenant) => tenant,
         Err(error) => {
             eprintln!("engram-mcp: {error}");
             std::process::exit(2);
         }
     };
+    // What the config that resolved the tenant says about the wiki. It is the
+    // fallback for `tools/list` when the config cannot be reloaded.
+    let at_start = loaded
+        .as_ref()
+        .map(|loaded| listing(loaded, &tenant))
+        .unwrap_or(Listing { wiki: false });
     let default_slug = args.slug.clone().unwrap_or(derived);
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
@@ -93,7 +104,18 @@ async fn main() {
                 id,
                 json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"engram-rust","version":"0.1.0"}}),
             ),
-            "tools/list" => ok(id, tool_list()),
+            // Reloaded on every listing, so a switch changed in engram.yaml shows up
+            // the next time a client asks. A config that does not load keeps what
+            // the session started with: one transient parse error must not take the
+            // tools away for the rest of the session.
+            "tools/list" => ok(
+                id,
+                tool_list(
+                    engram_config::Config::load(&config)
+                        .map(|reloaded| listing(&reloaded, &tenant))
+                        .unwrap_or(at_start),
+                ),
+            ),
             "tools/call" => {
                 call(
                     id,
@@ -111,17 +133,57 @@ async fn main() {
     }
 }
 
+/// The wiki tools, which are listed and served only where the wiki is on.
+const WIKI_TOOLS: [&str; 3] = ["wiki_search", "wiki_fetch", "wiki_write"];
+
+/// What `tools/list` advertises: the two recall tools always, the wiki tools where
+/// the wiki is on for this tenant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Listing {
+    wiki: bool,
+}
+
+/// The listing `config` calls for, for the tenant this process resolved at startup.
+/// The wiki is listed exactly where [`engram_tenant::Tenant::wiki_gate`] would serve it.
+fn listing(config: &engram_config::Config, tenant: &engram_tenant::Tenant) -> Listing {
+    Listing {
+        wiki: tenant.wiki_gate(config).is_ok(),
+    }
+}
+
+/// Whether the wiki may be served right now, judged on the config as it is on disk.
+/// An `Err` is the reason, in words that say what to change.
+fn wiki_gate(config: &Path, tenant: &engram_tenant::Tenant) -> Result<(), String> {
+    let config = engram_config::Config::load(config)
+        .map_err(|error| format!("the config does not load: {error}"))?;
+    tenant.wiki_gate(&config).map_err(|off| off.to_string())
+}
+
 /// The advertised tools.
 ///
-/// Every one is read-only, and says so: Codex's `writes` approval mode runs
-/// tools annotated `readOnlyHint` without a prompt and refuses the rest under
-/// `codex exec`, so a tool that loses the annotation makes every recall prompt
-/// (or fail). Kept in a function so a test can hold the annotations in place.
-fn tool_list() -> Value {
-    json!({"tools":[
-        {"name":"memory_recall","description":"Primary memory recall: keyword index, vector search and the SQLite graph, fused.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
-        {"name":"memory_recall_hybrid","description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}
-    ]})
+/// Every tool is read-only except `wiki_write`, and says so: Codex's `writes`
+/// approval mode runs tools annotated `readOnlyHint` without a prompt, and for a
+/// tool that is not read-only it prompts in an interactive session and refuses
+/// under `codex exec`. So a recall tool that loses the annotation makes every recall
+/// prompt (or fail), and `wiki_write` must keep `readOnlyHint: false` so the host
+/// asks before a note is written. Kept in a function so a test can hold the
+/// annotations in place.
+///
+/// An install without a wiki lists exactly the two recall tools, byte for byte what
+/// 1.9.2 listed: upstream removed the wiki tools until a host has a vault.
+fn tool_list(listing: Listing) -> Value {
+    let mut tools = vec![
+        json!({"name":"memory_recall","description":"Primary memory recall: keyword index, vector search and the SQLite graph, fused.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
+        json!({"name":"memory_recall_hybrid","description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
+    ];
+    if listing.wiki {
+        tools.extend([
+            json!({"name":"wiki_search","description":"Search this agent's Obsidian vault. Returns matching SECTIONS with their breadcrumb and path; use wiki_fetch to read the surrounding document.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
+            json!({"name":"wiki_fetch","description":"Read a vault document, or one of its sections, within a character budget. Use after wiki_search to get full context rather than a fragment.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"vault-relative path, as returned by wiki_search"},"heading":{"type":"string","description":"optional section name to narrow to"},"max_chars":{"type":"integer","minimum":500,"maximum":200000}},"required":["path"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
+            json!({"name":"wiki_write","description":"File a note into this agent's own writable area of the vault. Only paths under the agent subtree are permitted; curated pages are read-only. Markdown only. Credentials are redacted before the file is written.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"vault-relative path under the agent subtree, ending in .md"},"content":{"type":"string"},"mode":{"type":"string","enum":["create","append","replace"],"description":"create (default) refuses to overwrite; append adds; replace overwrites"}},"required":["path","content"]},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}}),
+        ]);
+    }
+    json!({ "tools": tools })
 }
 
 /// Note what is NOT a tool argument: the tenant.
@@ -145,6 +207,20 @@ async fn call(
     let arguments = params.get("arguments").unwrap_or(&Value::Null);
     match name {
         "memory_recall" | "memory_recall_hybrid" => {}
+        // The gate runs on every call, against the config as it is now, so
+        // `addons.wiki: false` (or a removed or moved vault) stops the tools
+        // without a restart. A refusal is a tool result the model can read, as
+        // the tenant refusals below are; it is not a protocol error.
+        wiki if WIKI_TOOLS.contains(&wiki) => {
+            if let Err(reason) = wiki_gate(config, tenant) {
+                return tool_error(id, format!("{wiki} is not available: {reason}"));
+            }
+            return match wiki {
+                "wiki_search" => wiki_search_tool(id, arguments, config, tenant).await,
+                "wiki_fetch" => wiki_fetch_tool(id, arguments, tenant),
+                _ => wiki_write_tool(id, arguments, tenant),
+            };
+        }
         _ => return err(id, -32602, "unknown tool"),
     }
     let Some(query) = arguments
@@ -194,27 +270,179 @@ fn err(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+/// Search the vault. Note the absent `tenant` argument — see `call`.
+async fn wiki_search_tool(
+    id: &Value,
+    arguments: &Value,
+    config: &Path,
+    tenant: &engram_tenant::Tenant,
+) -> Value {
+    let Some(query) = arguments
+        .get("q")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return err(id, -32602, "q is required");
+    };
+    let k = arguments
+        .get("k")
+        .and_then(Value::as_u64)
+        .unwrap_or(6)
+        .clamp(1, 20) as usize;
+    match engram_hybrid::wiki_search(config, tenant, query, k).await {
+        Ok(result) => tool_text(id, serde_json::to_string(&result).unwrap_or_default()),
+        Err(error) => tool_error(id, error),
+    }
+}
+
+/// Read a document or section.
+///
+/// The default budget is deliberately generous: this tool exists BECAUSE a
+/// truncated fragment is what the memory path already gives for a long document,
+/// and the point of a wiki is to hand an LLM the whole relevant page.
+fn wiki_fetch_tool(id: &Value, arguments: &Value, tenant: &engram_tenant::Tenant) -> Value {
+    let Some(path) = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return err(id, -32602, "path is required");
+    };
+    let heading = arguments
+        .get("heading")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let max_chars = arguments
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .unwrap_or(24_000)
+        .clamp(500, 200_000) as usize;
+    match engram_hybrid::wiki_fetch(tenant, path.trim(), heading, max_chars) {
+        Ok(text) => tool_text(id, text),
+        Err(error) => tool_error(id, error),
+    }
+}
+
+fn tool_text(id: &Value, text: String) -> Value {
+    ok(id, json!({"content":[{"type":"text","text":text}]}))
+}
+
+fn tool_error(id: &Value, error: String) -> Value {
+    ok(
+        id,
+        json!({"content":[{"type":"text","text":error}],"isError":true}),
+    )
+}
+
+/// File a note into the agent subtree.
+///
+/// Every guard lives in `engram_hybrid::wiki_write`, not here: this is one of
+/// several callers, and a check at the MCP boundary only would be absent from
+/// the others.
+fn wiki_write_tool(id: &Value, arguments: &Value, tenant: &engram_tenant::Tenant) -> Value {
+    let Some(path) = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return err(id, -32602, "path is required");
+    };
+    let Some(content) = arguments.get("content").and_then(Value::as_str) else {
+        return err(id, -32602, "content is required");
+    };
+    let mode = match engram_hybrid::WriteMode::parse(
+        arguments.get("mode").and_then(Value::as_str).unwrap_or(""),
+    ) {
+        Ok(mode) => mode,
+        Err(error) => return tool_error(id, error),
+    };
+    match engram_hybrid::wiki_write(tenant, path, content, mode) {
+        Ok(report) => tool_text(id, report),
+        Err(error) => tool_error(id, error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `tools/list` as 1.9.2 serialised it: the two recall tools, nothing else.
+    const LIST_1_9_2: &str = r#"{"tools":[{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Primary memory recall: keyword index, vector search and the SQLite graph, fused.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"},"slug":{"type":"string"}},"required":["q"],"type":"object"},"name":"memory_recall"},{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"},"slug":{"type":"string"}},"required":["q"],"type":"object"},"name":"memory_recall_hybrid"}]}"#;
+
+    /// The three wiki tools exactly as the `pre-2.0-local` server serialised them,
+    /// names, descriptions, schemas and annotations.
+    const WIKI_TOOLS_PRE_2_0: &str = r#"[{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Search this agent's Obsidian vault. Returns matching SECTIONS with their breadcrumb and path; use wiki_fetch to read the surrounding document.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"}},"required":["q"],"type":"object"},"name":"wiki_search"},{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Read a vault document, or one of its sections, within a character budget. Use after wiki_search to get full context rather than a fragment.","inputSchema":{"properties":{"heading":{"description":"optional section name to narrow to","type":"string"},"max_chars":{"maximum":200000,"minimum":500,"type":"integer"},"path":{"description":"vault-relative path, as returned by wiki_search","type":"string"}},"required":["path"],"type":"object"},"name":"wiki_fetch"},{"annotations":{"destructiveHint":true,"openWorldHint":false,"readOnlyHint":false},"description":"File a note into this agent's own writable area of the vault. Only paths under the agent subtree are permitted; curated pages are read-only. Markdown only. Credentials are redacted before the file is written.","inputSchema":{"properties":{"content":{"type":"string"},"mode":{"description":"create (default) refuses to overwrite; append adds; replace overwrites","enum":["create","append","replace"],"type":"string"},"path":{"description":"vault-relative path under the agent subtree, ending in .md","type":"string"}},"required":["path","content"],"type":"object"},"name":"wiki_write"}]"#;
+
+    const OFF: Listing = Listing { wiki: false };
+    const ON: Listing = Listing { wiki: true };
+
     #[test]
-    fn every_advertised_tool_is_marked_read_only() {
-        let list = tool_list();
-        let tools = list["tools"].as_array().expect("tools array");
-        assert!(!tools.is_empty());
-        for tool in tools {
-            let name = tool["name"].as_str().expect("tool name");
-            assert!(name.starts_with("memory_"), "unexpected tool {name}");
+    fn an_install_without_a_vault_lists_exactly_the_1_9_2_tools() {
+        assert_eq!(tool_list(OFF).to_string(), LIST_1_9_2);
+    }
+
+    #[test]
+    fn the_wiki_tools_are_the_pre_2_0_tools_byte_for_byte() {
+        let listed = tool_list(ON);
+        let tools = listed["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "memory_recall",
+                "memory_recall_hybrid",
+                "wiki_search",
+                "wiki_fetch",
+                "wiki_write"
+            ]
+        );
+        // The recall tools are untouched by the wiki being on.
+        let recall = json!({ "tools": tools[..2] });
+        assert_eq!(recall.to_string(), LIST_1_9_2);
+        assert_eq!(
+            Value::Array(tools[2..].to_vec()).to_string(),
+            WIKI_TOOLS_PRE_2_0
+        );
+    }
+
+    #[test]
+    fn only_wiki_write_is_not_read_only() {
+        for listing in [OFF, ON] {
+            let list = tool_list(listing);
+            let tools = list["tools"].as_array().expect("tools array");
+            assert!(!tools.is_empty());
+            for tool in tools {
+                let name = tool["name"].as_str().expect("tool name");
+                assert!(
+                    name.starts_with("memory_") || WIKI_TOOLS.contains(&name),
+                    "unexpected tool {name}"
+                );
+                assert_eq!(
+                    tool["annotations"]["readOnlyHint"],
+                    json!(name != "wiki_write"),
+                    "{name}: readOnlyHint"
+                );
+                assert_eq!(
+                    tool["annotations"]["openWorldHint"],
+                    json!(false),
+                    "{name} must carry openWorldHint=false"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wiki_write_alone_is_marked_destructive() {
+        let list = tool_list(ON);
+        for tool in list["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
             assert_eq!(
-                tool["annotations"]["readOnlyHint"],
-                json!(true),
-                "{name} must carry readOnlyHint=true"
-            );
-            assert_eq!(
-                tool["annotations"]["openWorldHint"],
-                json!(false),
-                "{name} must carry openWorldHint=false"
+                tool["annotations"]
+                    .get("destructiveHint")
+                    .and_then(Value::as_bool),
+                (name == "wiki_write").then_some(true),
+                "{name}"
             );
         }
     }

@@ -350,7 +350,9 @@ a 4,000-word runbook is simply not indexed.
   boundary change invalidates stored chunks instead of leaving them stale.
 - **How Claude consumes it**: `wiki_search` finds sections, `wiki_fetch` returns
   the surrounding document within a budget, `wiki_write` files a note into the
-  agent subtree (redacted before the bytes reach disk). Memory recall is
+  agent subtree (redacted before the bytes reach disk). The three tools are
+  listed by `engram-mcp` only where the wiki is on for the tenant, and each call
+  re-checks the gate against the config as it is then. Memory recall is
   untouched — wiki is retrieved on demand, never injected per prompt.
 
 ## 4d-bis. The editor layer (SilverBullet) — OPTIONAL

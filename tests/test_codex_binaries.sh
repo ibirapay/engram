@@ -4,8 +4,9 @@
 #
 #   1. engram-mcp --nearest-store, launched in a project SUBDIRECTORY, serves the
 #      tenant owning the enclosing store; without the flag it refuses to start.
-#   2. engram-mcp tools/list annotates every tool readOnlyHint=true — Codex's
-#      `writes` approval mode keys on it (see engram_codex.py).
+#   2. engram-mcp tools/list annotates every recall tool readOnlyHint=true — Codex's
+#      `writes` approval mode keys on it (see engram_codex.py) — and a tenant with a
+#      vault also lists the wiki tools, of which only wiki_write is not read-only.
 #   3. engram-recall-hook accepts --nearest-store and --interactive-only: the
 #      first resolves the enclosing store's tenant from the payload cwd, the
 #      second injects nothing into a `codex exec` transcript.
@@ -71,6 +72,25 @@ n="$(printf '%s' "$tools" | jq '.result.tools | length')"
 ro="$(printf '%s' "$tools" | jq '[.result.tools[] | select(.annotations.readOnlyHint == true)] | length')"
 if [[ "${n:-0}" -ge 1 && "$n" == "$ro" ]]; then ok "all $n advertised tools carry readOnlyHint=true"
 else bad "tools/list: $ro of ${n:-?} tools are readOnlyHint"; fi
+
+# 2b. A tenant with a vault adds the wiki tools: five tools, and wiki_write is the
+# one that is not read-only (so Codex prompts before a note is written).
+VAULT="$T/vault"; mkdir -p "$VAULT"
+cat > "$T/engram-vault.yaml" <<YAML
+vector_store:
+  enabled: false
+tenants:
+  team-a:
+    slugs: ['${PROJ//\//-}']
+    vault: $VAULT
+YAML
+wtools="$(printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | (cd "$SUB" && timeout 20 "$MCP" --config "$T/engram-vault.yaml" --nearest-store 2>"$T/err") | jq -c .)"
+wn="$(printf '%s' "$wtools" | jq '.result.tools | length')"
+wro="$(printf '%s' "$wtools" | jq '[.result.tools[] | select(.annotations.readOnlyHint == true)] | length')"
+wnot="$(printf '%s' "$wtools" | jq -r '[.result.tools[] | select(.annotations.readOnlyHint != true) | .name] | join(",")')"
+if [[ "$wn" == 5 && "$wro" == 4 && "$wnot" == wiki_write ]]; then ok "a vaulted tenant lists five tools; only wiki_write is not read-only"
+else bad "vaulted tenant tools/list: $wn tools, $wro read-only, not read-only: $wnot ($(cat "$T/err"))"; fi
 
 # 3. recall hook.
 prompt='what do you remember about the deployment pipeline please'

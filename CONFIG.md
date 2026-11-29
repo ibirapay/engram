@@ -791,6 +791,18 @@ rather than leaving documents looking current.
 | `wiki_fetch(path, heading?, max_chars?)` | whole document or one section, budgeted |
 | `wiki_write(path, content, mode?)` | file a note — agent subtree only |
 
+The three tools are listed, and served, only where the wiki is on for the tenant
+(see `addons.wiki` above): an install with no vault lists exactly the two recall
+tools. The check runs against `engram.yaml` as it is on each call, so `addons.wiki:
+false`, a removed `vault:` or a removed tenant stops all three on the next call, with
+no restart; a refused call returns a tool error (`wiki_search is not available: ...`)
+that says what to change. A vault that moved, or a changed `agent_subtree:`, also stops
+them and asks for a new session. `tools/list` is answered from the reloaded config too,
+and falls back to what the session started with if the config cannot be read. Clients
+usually list tools once, so after a switch-off a running session still shows them and
+the call carries the refusal. Only `wiki_write` is not read-only; under Codex's `writes`
+approval mode it prompts in an interactive session and is refused under `codex exec`.
+
 `wiki_fetch` is what makes the feature useful: search finds the section, fetch
 returns the surrounding document. A truncated fragment is what the memory path
 already gives for a long document.

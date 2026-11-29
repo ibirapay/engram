@@ -447,7 +447,7 @@ recall:
 # tools, so a single recall embeds the query once instead of once per server.
 mcp_servers:
   engram-rust:
-    note: "Single recall path: memory_recall / memory_recall_hybrid (graph+vector+keyword, embeds once) + wiki_search / wiki_fetch / wiki_write"
+    note: "Single recall path: memory_recall / memory_recall_hybrid (graph+vector+keyword, embeds once) + wiki_search / wiki_fetch / wiki_write where the wiki is on for the tenant (addons.wiki, and the tenant has a vault)"
   engram-graph:
     note: "Graphiti/Neo4j graph tools: memory_search_facts / memory_neighbors / memory_stats (recall is on engram-rust)"
   engram-vector:
