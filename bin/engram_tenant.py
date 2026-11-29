@@ -270,6 +270,14 @@ _PIN_BLANK = " \t"
 # literal, and one rule for both is simpler than modelling the difference.
 _PIN_UNQUOTED_SPECIAL = set("$`\\\"';&|<>(){~")
 _PIN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Names bash itself owns. Assigning the first six in a sourced file aborts a `set -e` shell
+# (readonly), and POSIXLY_CORRECT=<anything> silently switches the shell to POSIX mode, so a
+# file that does either is refused like any other line outside the grammar. A bare
+# `export NAME` sets nothing and stays supported. Twin: SHELL_RESERVED in engram-paths.
+_PIN_RESERVED = frozenset(
+    ("UID", "EUID", "PPID", "SHELLOPTS", "BASHOPTS", "BASH_VERSINFO", "POSIXLY_CORRECT")
+)
+RESERVED_WHY = "assignment to a shell-reserved variable"
 _pin_warned = False
 
 
@@ -322,6 +330,8 @@ def _env_line(line: str):
         raise ValueError("not a blank line, a comment, NAME=VALUE or export NAME")
     name, rest = m.group(), body[m.end():]
     if rest.startswith("="):
+        if name in _PIN_RESERVED:
+            raise ValueError(RESERVED_WHY)
         value, why = _pin_value(rest[1:])
         if why:
             raise ValueError(why)
@@ -354,6 +364,12 @@ def parse_env_pin(text: str):
         ``NAME`` = ``[A-Za-z_][A-Za-z0-9_]*``;
     (d) a bare export ``[blanks]export[blanks][-- ]NAME[blanks NAME...][#comment]``
         (no ``=``).
+
+    An assignment (c) whose NAME is a variable bash itself owns (``UID``, ``EUID``,
+    ``PPID``, ``SHELLOPTS``, ``BASHOPTS``, ``BASH_VERSINFO``, ``POSIXLY_CORRECT``) is
+    refused with "assignment to a shell-reserved variable": the first six abort a
+    ``set -e`` shell and the last switches it to POSIX mode. A bare export of
+    those names (d) sets nothing and stays supported.
 
     A line outside (a)-(d) (heredoc, ``if``/``fi``, function, subshell, line
     continuation, ``&&``/``||``/``|`` at a line end, an assignment whose quote is

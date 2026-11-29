@@ -905,6 +905,39 @@ fi
 GRAPH_SELECTED=""; GRAPHITI_APPLY=1
 graph_preflight
 
+# ---- engram.env preflight (still BEFORE any file is placed) ----
+# The installer sources an existing engram.env further down (under `set -e`), and
+# memory_lib.sh sources it on every save. An assignment to a name bash owns (UID, EUID, PPID,
+# SHELLOPTS, BASHOPTS, BASH_VERSINFO abort a `set -e` shell; POSIXLY_CORRECT silently turns on
+# POSIX mode) would die mid-install with a bare bash error, so refuse it here, naming the line.
+# The check is engram_tenant.parse_env_pin (the same grammar every other reader applies); any
+# other problem it reports stays the readers' business (no pin, one warning), as before.
+env_preflight(){
+  local envf="$CLAUDE/engram.env" found
+  [[ -f "$envf" ]] || return 0
+  found="$(python3 - "$envf" "$REPO/bin" <<'PY' 2>/dev/null || true
+import sys
+sys.path.insert(0, sys.argv[2])
+import engram_tenant as t
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+except (OSError, UnicodeDecodeError):
+    sys.exit(0)
+problem = t.parse_env_pin(text)[1]
+if problem and problem.endswith(t.RESERVED_WHY):
+    number = int(problem.split(":", 1)[0].split()[1])
+    print(f"{number}\t{text.split(chr(10))[number - 1]}")
+PY
+)"
+  [[ -n "$found" ]] || return 0
+  echo "[engram] error: $envf line ${found%%$'\t'*}: assignment to a shell-reserved variable: ${found#*$'\t'}" >&2
+  echo "  UID, EUID, PPID, SHELLOPTS, BASHOPTS and BASH_VERSINFO are read-only in bash, and POSIXLY_CORRECT" >&2
+  echo "  switches it to POSIX mode; sourcing the file would abort the install or change how every engram" >&2
+  echo "  script runs. Remove that line (a bare 'export NAME' is fine). Nothing was installed or changed." >&2
+  exit 1
+}
+env_preflight
+
 # ---- place files ----
 mkdir -p "$CLAUDE/commands" "$CLAUDE/graph" "$CLAUDE/vector" "$CLAUDE/logs"
 install -m 0755 "$REPO"/bin/*.sh "$CLAUDE"/ 2>/dev/null || true

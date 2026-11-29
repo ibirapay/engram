@@ -57,10 +57,14 @@ full-line `#` comment, an assignment `[export [-- ]]NAME=VALUE [# comment]` (`NA
 `[A-Za-z_][A-Za-z0-9_]*`; VALUE a bare word, `'...'` or `"..."` without `$`, backticks or
 backslashes), or a bare `export [-- ]NAME [NAME...] [# comment]`. Heredocs, `if`/functions/subshells,
 line continuations, `&&`/`||`/`|`, `source`, `return`/`exit`, `unset` and an unterminated quote are
-outside it. The pin is the value of the last `CLAUDE_MEMORY_SLUG=` assignment (an empty value is no
-pin); bare exports, other names and comments never change it. `install.sh` only ever writes
-comment/blank lines it preserves and one `export CLAUDE_MEMORY_REPO=<word>` assignment, so it stays
-inside the grammar (`--repo` is limited to letters, digits and `. _ / : @ + -` for that reason).
+outside it, and so is an assignment to a variable bash owns (`UID`, `EUID`, `PPID`, `SHELLOPTS`,
+`BASHOPTS`, `BASH_VERSINFO`, `POSIXLY_CORRECT`): the first six abort a `set -e` shell and the last
+switches it to POSIX mode (a bare `export UID` is fine). `install.sh` refuses to run, before it
+places any file, on an existing `engram.env` that does this. The pin is the value of the last
+`CLAUDE_MEMORY_SLUG=` assignment (an empty value is no pin); bare exports, other names and comments
+never change it. `install.sh` only ever writes comment/blank lines it preserves and one
+`export CLAUDE_MEMORY_REPO=<word>` assignment, so it stays inside the grammar (`--repo` is limited to letters, digits and `. _ / : @ + -`
+for that reason).
 
 **Which store.** Two resolvers, deliberately different, and one rule for Codex.
 

@@ -1,5 +1,5 @@
 {
-  "doc": "Shared by tests/test_engram_env_pins.py (Python engram_tenant.parse_env_pin, and real bash) and crates/engram-paths (Rust parse_env_pin). env = engram.env contents; expected = the pin (null = no pin). The grammar is a strict allow-list for the WHOLE file (blank / full-line comment / [export [-- ]]NAME=VALUE [#comment] / bare export NAME...); unsupported=true rows contain a line outside it (or a VALUE construct the subset refuses): no pin + one warning, and real bash is not compared on those. Every other row must equal what bash itself yields after `source`.",
+  "doc": "Shared by tests/test_engram_env_pins.py (Python engram_tenant.parse_env_pin, and real bash) and crates/engram-paths (Rust parse_env_pin). env = engram.env contents; expected = the pin (null = no pin). The grammar is a strict allow-list for the WHOLE file (blank / full-line comment / [export [-- ]]NAME=VALUE [#comment] / bare export NAME...); unsupported=true rows contain a line outside it (or a VALUE construct the subset refuses): no pin + one warning, and real bash is not compared on those. Every other row must equal what bash itself yields after `source`. Rows tagged reserved are assignments to a shell-reserved variable (UID, EUID, PPID, SHELLOPTS, BASHOPTS, BASH_VERSINFO: reserved=abort, bash exits non-zero under set -e; POSIXLY_CORRECT: reserved=posix, bash switches to POSIX mode); both parsers must name the problem 'shell-reserved'.",
   "cases": [
     {"name": "bare", "env": "CLAUDE_MEMORY_SLUG=-pin\n", "expected": "-pin", "unsupported": false},
     {"name": "export", "env": "export CLAUDE_MEMORY_SLUG=-pin\n", "expected": "-pin", "unsupported": false},
@@ -130,6 +130,20 @@
     {"name": "assignment to an invalid name", "env": "1A=2\nCLAUDE_MEMORY_SLUG=-pin\n", "expected": null, "unsupported": true},
     {"name": "hyphenated name", "env": "A-B=2\nCLAUDE_MEMORY_SLUG=-pin\n", "expected": null, "unsupported": true},
     {"name": "export with an unsupported value on another name", "env": "CLAUDE_MEMORY_SLUG=-pin\nexport OTHER=$HOME\n", "expected": null, "unsupported": true},
-    {"name": "form feed line", "env": "\f\nCLAUDE_MEMORY_SLUG=-pin\n", "expected": null, "unsupported": true}
+    {"name": "form feed line", "env": "\f\nCLAUDE_MEMORY_SLUG=-pin\n", "expected": null, "unsupported": true},
+    {"name": "reserved name UID", "env": "CLAUDE_MEMORY_SLUG=-pin\nUID=1\n", "expected": null, "unsupported": true, "reserved": "abort"},
+    {"name": "reserved name EUID", "env": "CLAUDE_MEMORY_SLUG=-pin\nEUID=1\n", "expected": null, "unsupported": true, "reserved": "abort"},
+    {"name": "reserved name PPID", "env": "CLAUDE_MEMORY_SLUG=-pin\nPPID=1\n", "expected": null, "unsupported": true, "reserved": "abort"},
+    {"name": "reserved name SHELLOPTS", "env": "CLAUDE_MEMORY_SLUG=-pin\nSHELLOPTS=1\n", "expected": null, "unsupported": true, "reserved": "abort"},
+    {"name": "reserved name BASHOPTS", "env": "CLAUDE_MEMORY_SLUG=-pin\nBASHOPTS=1\n", "expected": null, "unsupported": true, "reserved": "abort"},
+    {"name": "reserved name BASH_VERSINFO", "env": "CLAUDE_MEMORY_SLUG=-pin\nBASH_VERSINFO=1\n", "expected": null, "unsupported": true, "reserved": "abort"},
+    {"name": "reserved name POSIXLY_CORRECT", "env": "CLAUDE_MEMORY_SLUG=-pin\nPOSIXLY_CORRECT=1\n", "expected": null, "unsupported": true, "reserved": "posix"},
+    {"name": "reserved export UID=0", "env": "export UID=0\nCLAUDE_MEMORY_SLUG=-pin\n", "expected": null, "unsupported": true, "reserved": "abort"},
+    {"name": "reserved export -- EUID=1", "env": "export -- EUID=1\nCLAUDE_MEMORY_SLUG=-pin\n", "expected": null, "unsupported": true, "reserved": "abort"},
+    {"name": "reserved POSIXLY_CORRECT empty", "env": "POSIXLY_CORRECT=\nCLAUDE_MEMORY_SLUG=-pin\n", "expected": null, "unsupported": true, "reserved": "posix"},
+    {"name": "reserved name after blanks and a comment", "env": "  UID=0  # why\nCLAUDE_MEMORY_SLUG=-pin\n", "expected": null, "unsupported": true, "reserved": "abort"},
+    {"name": "bare export of reserved names is allowed", "env": "CLAUDE_MEMORY_SLUG=-pin\nexport UID EUID PPID\n", "expected": "-pin", "unsupported": false},
+    {"name": "bare export of the other reserved names is allowed", "env": "CLAUDE_MEMORY_SLUG=-pin\nexport -- SHELLOPTS BASHOPTS BASH_VERSINFO POSIXLY_CORRECT\n", "expected": "-pin", "unsupported": false},
+    {"name": "names that merely contain a reserved name", "env": "CLAUDE_MEMORY_SLUG=-pin\nUID_MAP=1\nMY_UID=2\nPPID2=3\nuid=4\n", "expected": "-pin", "unsupported": false}
   ]
 }

@@ -298,6 +298,20 @@ fn name_len(s: &str) -> usize {
         .unwrap_or(s.len())
 }
 
+/// Names bash itself owns. Assigning the first six in a sourced file aborts a `set -e`
+/// shell (readonly), and `POSIXLY_CORRECT=<anything>` silently switches it to POSIX
+/// mode, so an assignment to one makes the whole file unsupported. A bare `export NAME`
+/// sets nothing and stays supported. Twin: `_PIN_RESERVED` in `bin/engram_tenant.py`.
+const SHELL_RESERVED: [&str; 7] = [
+    "UID",
+    "EUID",
+    "PPID",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "BASH_VERSINFO",
+    "POSIXLY_CORRECT",
+];
+
 const NOT_GRAMMAR: &str = "not a blank line, a comment, NAME=VALUE or export NAME";
 
 /// Classify one `engram.env` line against the allow-list grammar documented on
@@ -330,6 +344,9 @@ fn parse_env_line(line: &str) -> Result<Option<(&str, String)>, &'static str> {
     }
     let (name, mut rest) = body.split_at(n);
     if let Some(value) = rest.strip_prefix('=') {
+        if SHELL_RESERVED.contains(&name) {
+            return Err("assignment to a shell-reserved variable");
+        }
         return parse_pin_value(value).map(|v| Some((name, v)));
     }
     if !exported {
@@ -365,6 +382,11 @@ fn parse_env_line(line: &str) -> Result<Option<(&str, String)>, &'static str> {
 ///   `NAME` = `[A-Za-z_][A-Za-z0-9_]*`;
 /// - (d) a bare export `[blanks]export[blanks][-- ]NAME[blanks NAME...][#comment]`
 ///   (no `=`).
+///
+/// An assignment (c) to a variable bash itself owns (`UID`, `EUID`, `PPID`, `SHELLOPTS`,
+/// `BASHOPTS`, `BASH_VERSINFO`, `POSIXLY_CORRECT`) is refused with "assignment to a
+/// shell-reserved variable": the first six abort a `set -e` shell and the last switches
+/// it to POSIX mode. A bare export of those names (d) sets nothing and stays supported.
 ///
 /// A line outside (a)-(d) (heredoc, `if`/`fi`, function, subshell, line
 /// continuation, `&&`/`||`/`|` at a line end, an assignment whose quote is left
@@ -559,6 +581,9 @@ mod tests {
             let env = case["env"].as_str().unwrap();
             let expected = case["expected"].as_str().map(str::to_string);
             let unsupported = case["unsupported"].as_bool().unwrap_or(false);
+            if case.get("reserved").is_some() {
+                assert!(unsupported, "{name}: a reserved row must be unsupported");
+            }
             match parse_env_pin(env) {
                 Ok(slug) => {
                     assert!(!unsupported, "{name}: unsupported row parsed as {slug:?}");
@@ -567,6 +592,12 @@ mod tests {
                 Err(problem) => {
                     assert!(unsupported, "{name}: unexpected unsupported: {problem}");
                     assert_eq!(expected, None, "{name}");
+                    if case.get("reserved").is_some() {
+                        assert!(
+                            problem.ends_with("assignment to a shell-reserved variable"),
+                            "{name}: {problem}"
+                        );
+                    }
                 }
             }
         }
