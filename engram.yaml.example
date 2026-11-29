@@ -220,10 +220,13 @@ embed:
 #
 # addons.graph picks where the knowledge graph lives:
 #   sqlite    the built-in graph, a local file (<engram home>/index/graph.db, or
-#             ENGRAM_GRAPH_DB): no Neo4j, no JVM. The only graph add-on built into this
-#             engram today.
+#             ENGRAM_GRAPH_DB): no Neo4j, no JVM. The only graph add-on built into every
+#             engram.
 #   neo4j     Neo4j / memgraph over Bolt (the old `native` backend). Not built in.
-#   graphiti  the Graphiti knowledge graph (the old `graphiti_compat` backend). Not built in.
+#   graphiti  the Graphiti knowledge graph in Neo4j (the old `graphiti_compat` backend):
+#             a Python writer plus a Rust read side, built with the `graphiti` Cargo
+#             feature (install.sh does that when you select it; on a fresh install pass
+#             --graph-addon graphiti). Needs Docker, uv and `graph.neo4j_*` below.
 # An add-on that is not built in does not break the config: it loads, the graph leg is
 # switched off with a hint (recall still answers from the keyword and vector legs) and
 # the graph sync refuses to run.
@@ -247,11 +250,16 @@ graph:
   #   engram-graph-to-sqlite                 (read-only on Neo4j; checks every count; safe to re-run)
   # then set addons.graph: sqlite. That tool copies only native Engram* graphs: on a
   # Graphiti graph it would leave an empty copy, so do not use it for one. The neo4j_*
-  # keys below are read only by that command.
+  # keys below are read by that command. Under the graphiti add-on the Rust side reads
+  # them all (environment > these keys > graph/.env), but the Python writer, recall child
+  # and MCP server read only neo4j_uri from here: user from NEO4J_USER, password from
+  # NEO4J_PASSWORD or graph/.env, default database. So under graphiti set only neo4j_uri
+  # (and neo4j_http_url for a remote host) and leave the other three unset.
   neo4j_uri: "bolt://127.0.0.1:7687"
   neo4j_database: "neo4j"
   neo4j_user: "neo4j"
-  # Password normally lives in graph/.env (mode 600), written by the installer.
+  # Password normally lives in graph/.env (mode 600), written by the installer. Under
+  # graphiti keep it there: the Python side never reads this key.
   neo4j_password: ""
   # Required for a NON-loopback Neo4j: basic-auth credentials must not cross a
   # network in plaintext, so a remote host needs an explicit https endpoint.

@@ -125,6 +125,11 @@ What the daemon tasks do beyond the obvious:
   line, so renaming a log away is safe. `llm_events.jsonl` rotates itself. The code
   default interval is `79200` (22 h, like the other daily tasks), so the daily tick
   always finds it due.
+- **`graph`, `export` and `reconcile`.** `graph` runs the writer of the selected add-on:
+  `engram-native-graph-sync` for sqlite, `graph_sync.py --insert` in the add-on venv for
+  graphiti (and `daemon.graph_sync_limit` defaults to 25 there, every pending memory for sqlite).
+  `export` and `reconcile` (default 79200 s) exist only for graphiti and are a silent permanent
+  skip under any other add-on. See "The graphiti add-on".
 
 ## Vector store (Qdrant) — optional
 A semantic index over the `.md` store for dense recall + fast (ANN) dedup. **Off by
@@ -166,7 +171,7 @@ degrades independently.
 
 ```yaml
 addons:
-  graph: sqlite                  # sqlite (built in) | neo4j | graphiti (not built in)
+  graph: sqlite                  # sqlite (built in) | neo4j (not built) | graphiti (needs the `graphiti` feature)
 ```
 
 The graph is a SQLite file, `~/.claude/index/graph.db` (override with `ENGRAM_GRAPH_DB`),
@@ -179,9 +184,10 @@ and a fresh install's `engram.yaml` says `addons.graph: sqlite` explicitly.
 
 An add-on is an optional piece of an engram build, named in a fixed registry inside the
 binary. Today the registry has the graph add-ons `sqlite`, `neo4j` and `graphiti`, and the
-embed add-on `onnx` (the `engram-embed` server). Only `sqlite` and, when built with the
-`embed-onnx` Cargo feature, `onnx` are built into this engram; `neo4j` and `graphiti` are
-listed so the config and the hints can name them.
+embed add-on `onnx` (the `engram-embed` server). `sqlite` is always built in. `onnx` is built
+with the `embed-onnx` Cargo feature and `graphiti` with the `graphiti` Cargo feature (off by
+default; `install.sh` turns it on when the config selects it, see "The graphiti add-on" below).
+`neo4j` has no code yet: it is listed so the config and the hints can name it.
 
 `engram-app addons list` prints the table (`--json` for scripts: `registry_version`, one row per add-on
 with its `compiled` flag, capabilities and `selected`, and a `config` block, excerpted below). It reads
@@ -190,6 +196,17 @@ answers when the config is missing or invalid (the failure is part of the report
 table output also says why a selected graph add-on would be refused; both outputs report a
 `graph.backend` that `addons.graph` or the environment is overriding and any key under
 `addons:` this build does not use.
+
+A row's fields come in two kinds. `feature`, `services` and `install_deps` say **how to get**
+an add-on whose code is in this source tree, and are listed whether or not this binary
+contains it (for `graphiti`: feature `graphiti`, service `neo4j` at `graph.neo4j_uri`, a uv
+venv at `graph/venv` pinned by `graph/requirements.txt`, and `graph/docker-compose.yml`).
+`capabilities` say **what this binary serves**, so they are empty while `compiled` is false. A
+row with no `feature` that is not compiled (`neo4j`) lists none of them. The capability
+names are `scope:slug` / `scope:tenant` (isolates by store, or by Graphiti `group_id` = tenant
+only), `fact_lookup`, `file_recall`, `native_write`, `writer_status`, `stats`, `neighbors`, and
+for graphiti `fact_search`, `entity_resolution`, `multi_hop` and `temporal` (see below for
+what each does and does not promise).
 
 ```json
 "config": { "loaded": true, "graph": { "addon": "sqlite", "raw": "sqlite",
@@ -234,19 +251,21 @@ on what was selected and where, because the fix is different:
   graph.backend: sqlite`.
 - `neo4j` or `native` from `addons.graph`: copy it once with `engram-graph-to-sqlite`, then set
   `addons.graph: sqlite`.
-- `graphiti` or `graphiti_compat`, from any source: the graphiti add-on is not built into
-  this engram, the existing Graphiti graph is not read, written or changed, `addons.graph:
-  sqlite` switches to the built-in SQLite graph (which starts empty), and keeping Graphiti
-  needs an engram build that includes the graphiti add-on. These hints never recommend
+- `graphiti` or `graphiti_compat`, from any source, in a build without the `graphiti`
+  feature: the graphiti add-on is not built into this engram, the existing Graphiti graph is
+  not read, written or changed, `addons.graph: sqlite` switches to the built-in SQLite graph
+  (which starts empty), and the hint ends "to keep Graphiti, rebuild with the `graphiti` feature
+  (install.sh does this when addons.graph selects it)". In a build that has the feature
+  there is no hint: the add-on is selectable. These hints never recommend
   `engram-graph-to-sqlite`: it copies only native `Engram*` Neo4j graphs, so on a Graphiti graph
-  it would produce an empty copy.
+  it would produce an empty copy (and never for any Graphiti setup, built in or not).
 - From `ENGRAM_GRAPH_BACKEND` (which beats `addons.graph`, so naming a config key would not
   help): every hint says to unset `ENGRAM_GRAPH_BACKEND` or set it to `sqlite`.
 
 To move an old Neo4j graph across, run `engram-graph-to-sqlite` (read-only on Neo4j; it fails
 unless memories, facts, embedded facts and triples all match) and set `addons.graph: sqlite`
-(or `graph.backend: sqlite`, the same thing). The `neo4j_*` keys are read only by that
-command.
+(or `graph.backend: sqlite`, the same thing). The `neo4j_*` keys are read by that command and
+by the graphiti add-on (see below).
 
 The Atlas and `engram-app` config editors show the selected value as written (the
 environment is not part of it: they edit the file) and save it where the file keeps it: into
@@ -254,7 +273,9 @@ environment is not part of it: they edit the file) and save it where the file ke
 never creates an `addons:` block). They still refuse to save anything but `sqlite`.
 `install.sh` warns about a legacy selection in an existing `engram.yaml` with the same
 wording; it ignores `ENGRAM_GRAPH_BACKEND`, which belongs to the services' environment, not
-the installer's.
+the installer's. When the selected add-on is `graphiti` and the built `engram-app` has it, the
+installer says so (`graph add-on graphiti: built into this engram and selected by ...`) and
+does not warn.
 
 **The installer and the Rust build.** `install.sh` builds the Rust binaries before it places
 any file, and a failed build stops the install with nothing changed (`ENGRAM_RUST_BUILD=best-effort`
@@ -265,6 +286,12 @@ built and installed only with `--embed-onnx` / `ENGRAM_EMBED_ONNX=yes`, or when
 `engram.yaml` selects it: `embed.provider: fastembed` embeds in-process in Python. The
 `embed-onnx` feature needs a prebuilt onnxruntime that wants glibc 2.38 (EL9 has 2.34), so build
 with `cargo build -p engram-app --bins --no-default-features` on such a box.
+
+The built binary also picks the add-on features. After the first build the installer asks it
+(`engram-app addons list --json`) which graph add-on the config selects and whether that row
+is compiled; when the row names a Cargo `feature` the build lacks (`graphiti`), it builds once
+more with `--features graphiti` and asks again. There is no add-on-to-feature table in the
+installer. By hand: `cargo build -p engram-app --bins --no-default-features --features graphiti`.
 
 The writer needs **both** an OpenAI-compatible embedding endpoint (`embed.url`, or
 `llama_cpp.url` as a fallback) and an OpenAI-compatible generation endpoint for fact
@@ -300,6 +327,149 @@ recall:
     timeout_ms: 2500             # per-leg HTTP budget
 ```
 
+### The graphiti add-on
+
+`addons.graph: graphiti` keeps the Graphiti knowledge graph (Neo4j, the old `graphiti_compat`
+backend) as the graph. It is **opt-in and off in a default build**: the `graphiti` Cargo feature
+(`engram-app/graphiti`) compiles the Rust read side and the recall mode, and the Python writer
+and tools are installed under `~/.claude/graph/`. A SQLite install is unaffected: the feature adds
+no dependency, and with it off nothing here runs.
+
+| Piece | What it is |
+|---|---|
+| Writer | `graph/graph_sync.py --insert` (extraction through `engram_llm`, then `memory_graph_insert.py`), run by the daemon's `graph` task in the add-on venv. Changed memories are refreshed with `graph/graph_maint.py --refresh-changed --apply`. `engram-native-graph-sync` refuses a graphiti selection (`graph add-on 'graphiti' is not written by this tool; its writer is graph/graph_sync.py`) and never runs under it. |
+| Full recall (`memory_recall` / `memory_recall_hybrid`) | the Python child `graph/memory_graph_recall.py --json --json-full`, in the add-on venv. In this mode the keyword and vector legs read `disabled: the graphiti add-on returns Graphiti's own ordering`, the result is Graphiti's order (no RRF), and the recall **fails closed**: if the graph leg does not answer, the call is an error (`Graphiti recall is unavailable: <why>`), not a partial answer. |
+| Prompt hook (fast mode) | one Cypher read, natively in Rust over Neo4j's HTTP endpoint: facts of the entities whose name equals a query token (up to 32 tokens of 4+ characters, stopwords removed), live facts only. |
+| MCP tools | `engram-graph` (`graph/mg_mcp_server.py`): `memory_search_facts`, `memory_neighbors`, `memory_stats`, registered by the installer. |
+| Neo4j | `graph/docker-compose.yml`: `neo4j:5.26-community`, container `memgraph-neo4j`, bound to `127.0.0.1:7474` (HTTP) and `127.0.0.1:7687` (Bolt). |
+| On disk | everything lives under `~/.claude/graph/`: the scripts, `venv/`, `.env`, `state/`, `neo4j/data`, and `export/<tenant>/` (written by the daemon's `export` task: a verbatim copy of every memory in the tenant's group, as a git repo with one commit per changing run; it is a derived copy and safe to delete) |
+
+**Install.** On a fresh box: `./install.sh --graph-addon graphiti` (or `ENGRAM_GRAPH_ADDON=graphiti`)
+writes `addons.graph: graphiti` into the new `engram.yaml`. An existing `engram.yaml` is never edited:
+if it selects something else the installer exits 2 and changes nothing, so set `addons.graph:
+graphiti` yourself and re-run. `--graph-addon neo4j` on a fresh install exits 2 (`the neo4j graph
+add-on cannot be built from this engram yet`); an existing config that selects `neo4j` or `native`
+still only warns, as before. With graphiti selected the installer, in this order:
+
+1. builds the binaries with the `graphiti` feature (see "The installer and the Rust build");
+2. runs its hard stops before placing any file (below);
+3. places `graph/*.py`, `extract_spec.md` and `requirements.txt` into `~/.claude/graph/` (and
+   `docker-compose.yml` only when it differs) **before** it copies the Rust binaries: a new binary
+   refuses a recall reply without the `contract` key, an old one ignores it, so an install that
+   stops half way leaves new scripts with old binaries, which works;
+4. creates `~/.claude/graph/.env` (`NEO4J_PASSWORD=<random>`, mode 600), only when both `.env` and
+   `neo4j/data` are absent (Neo4j applies its password only to an empty data directory);
+5. builds the venv with `uv`: absent, `uv venv --python 3.12` then `uv pip install -r
+   graph/requirements.txt`; present and matching the pins (a metadata-only probe), nothing; present
+   and not matching, `uv pip install -r` only. It never runs `uv venv` on an existing directory,
+   never `pip`, `uv pip sync`, `--upgrade` or `--clear`, and never deletes `graph/{neo4j,state,venv,.env}`;
+6. starts Neo4j with `docker compose` (a no-op when running; `--no-start-services` only prints how);
+7. registers the `engram-graph` MCP server with `claude mcp add --scope user` (only when none is
+   registered) and checks `hermes mcp list` for it; it never rewrites an existing entry or a Hermes
+   profile. `claude mcp` follows `CLAUDE_CONFIG_DIR`: when that is set the installer says where it
+   registers and warns that an entry in `$HOME/.claude.json` is not seen by that run.
+
+Hard stops (exit 1, nothing placed; `ENGRAM_RUST_BUILD=best-effort` turns each into a warning: a
+failed build keeps the installed binaries, and a footprint stop skips the venv, Neo4j and MCP steps): the row is still not compiled after the second build;
+`unknown_keys` under `addons:`; the engram home is not `$HOME/.claude` (the Python scripts resolve
+`~/.claude` themselves); `graph/venv` exists but `bin/python` is not executable; the venv is absent
+or fails the probe and `uv` is not on `PATH`; `graph/.env` is absent while `graph/neo4j/data`
+exists (put the existing password in `.env`). A missing Docker is a warning. With
+`ENGRAM_RUST_BUILD=skip` there is no binary to ask: the selection comes from `bin/engram_addons.py`,
+the Python footprint is still installed, and the installer warns that the binaries were not verified.
+An add-on other than graphiti retires a registered `engram-graph` Graphiti MCP entry, as before; an
+unreadable or unknown selection touches nothing.
+
+**Credentials and the two transports.** The Rust read side talks to Neo4j over HTTP, the Python
+scripts (writer, recall child, MCP server) over Bolt, and the two do **not** resolve credentials the
+same way.
+
+- Rust (prompt-hook graph leg, health): per field the environment wins (`NEO4J_URI`,
+  `NEO4J_DATABASE`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_HTTP_URL`), then `graph.neo4j_*` in
+  `engram.yaml`, then `NEO4J_PASSWORD=` in `~/.claude/graph/.env`.
+- Python: the URI is `NEO4J_URI`, else `graph.neo4j_uri`, else `bolt://127.0.0.1:7687`. The user is
+  `NEO4J_USER` or `neo4j`, and only the environment is read (`graph.neo4j_user` is ignored). The
+  password is `NEO4J_PASSWORD` or `NEO4J_PASSWORD=` in `~/.claude/graph/.env`, never
+  `graph.neo4j_password`. The database is always the default one (`graph.neo4j_database` is ignored).
+
+So keep the password in `~/.claude/graph/.env` (the installer writes it there, and the Neo4j container
+is created with it) and leave `graph.neo4j_password`, `graph.neo4j_database` and `graph.neo4j_user`
+unset under graphiti: a value in `engram.yaml` would make Rust authenticate with a different
+password, database or user than the Python writer, and the prompt-hook graph leg would fail while the
+writer keeps working. Only `graph.neo4j_uri` (and `graph.neo4j_http_url` for a remote host) is meant
+to be set in `engram.yaml`. The HTTP endpoint is derived from a loopback `neo4j_uri`
+(`bolt://127.0.0.1:7687` gives `http://127.0.0.1:7474/db/neo4j/tx/commit`). A remote Neo4j needs
+both `graph.neo4j_uri` and an explicit `graph.neo4j_http_url` (use `https://` unless the network is
+trusted: the credentials are basic auth); the installer warns when the URI is not loopback and the HTTP URL is empty.
+An empty password refuses to open (`no Neo4j password (set NEO4J_PASSWORD or <graph dir>/.env)`).
+Paths: `ENGRAM_GRAPH` is the add-on directory (default `<engram home>/graph`) and
+`ENGRAM_GRAPH_PYTHON` its interpreter (default `<graph dir>/venv/bin/python`). There is no `python3`
+fallback: a missing venv fails the leg with `graphiti: the add-on venv is missing (<path>); run
+install.sh`. The recall child gets `ENGRAM_CONFIG` pointing at the config the binary loaded, and
+runs under `recall.timeout_ms` (never less than 250 ms).
+
+**Tenancy.** Graphiti partitions by `group_id`, which is the tenant (the legacy tenant is the group
+`canonical`); its `Entity` nodes carry no store slug, so the add-on advertises `scope:tenant`, not
+`scope:slug`. Two consequences are guarded or documented:
+
+- *Prompt hook, untenanted.* On a config with no `tenants:` the legacy graph is one group built
+  from the pinned store, so any other store would be handed that project's facts. The fast path
+  therefore refuses, before it connects, unless the config is tenanted or the store is the pinned
+  one (`engram.env`), and says so in its leg status: `fast: the graphiti add-on scopes by tenant
+  only; untenanted, its facts serve only the pinned store`. Add-ons that scope by slug are not guarded.
+- *Entities are merged per store, not per group.* One group can hold several `Entity` nodes with the
+  same name (two stores of one tenant share names but not nodes). Reads return the **union**: a name
+  matches every same-named node, `memory_neighbors` and the fast path return all their live facts, and
+  `memory_stats` counts nodes, so a name in two stores counts twice. That is why `entity_resolution`
+  means exact-name merging **within one store** only.
+
+**What changes at cutover from the 1.x `graphiti_compat` hook.** The prompt hook's fact query now
+takes up to 32 query tokens after the stopword filter (the deployed 1.x hook took the first 6),
+applies the tenant guard above, and returns only live facts: an edge with `invalid_at` or
+`expired_at` set is skipped (the deployed query returned them).
+`temporal` therefore means that edges carry `valid_at` / `invalid_at` and reads honour them; the
+restored writer never sets `invalid_at`, so it does not detect supersession by itself.
+
+**Contract.** The recall child must answer with `{"contract": 1, "records": [...], "neighbours":
+[...], "group": "<tenant>"}`. A bare array (a script older than the contract) or a reply without
+the field is refused (`... out of step, re-run install.sh`), and a `group` that is not the tenant that
+was asked for is refused too. New scripts with an old binary work (the extra key is ignored); a new
+binary with an old script fails closed. The version is `GRAPH_CONTRACT_VERSION` in
+`crates/engram-addons` and `bin/engram_addons.py`, pinned equal by `tests/fixtures/addon_aliases.json`,
+which also pins the footprint (feature, venv dir, requirements, compose file, service key) that the
+registry row, `install.sh` and the daemon each repeat.
+
+**The daemon under graphiti.** Selected by `addons.graph` (or `ENGRAM_GRAPH_BACKEND`), through
+`bin/engram_addons.py`, independently of the Rust feature:
+
+- `graph` runs `graph_sync.py --insert --slug S [--tenant T] --limit N` per store in the add-on venv,
+  and when it reports changed memories runs `graph_maint.py --refresh-changed --apply` and a second
+  insert. `N` is `daemon.graph_sync_limit` when positive, else **25**, unlike the SQLite sync (where
+  unset means every pending memory): the writer extracts every pending memory before it inserts any, so
+  a run killed by `daemon.task_timeout_seconds` while extracting commits nothing.
+- `export` runs `graph_sync.py --export --verify` and `reconcile` runs `graph_sync.py --reconcile`,
+  once per tenant (both operate on the tenant's whole group), default interval 79200 s like the other
+  daily tasks. They are restored from the 1.x line and gated on graphiti: under any other selection
+  they are a **permanent skip** (stamped, silent), not a failure. `export` is not read-only: each run
+  rewrites every memory of the tenant's group verbatim into `~/.claude/graph/export/<tenant>/`
+  (plain `~/.claude/graph/export/` when there is no tenant), a git repo that gets one commit per run
+  that changed something, so it grows without bound; it then reports drift (`--verify`) against
+  one store's dir. `reconcile` reports facts the graph marks superseded, which stays empty while
+  the writer never sets `invalid_at`.
+- Under graphiti each of the three defers (returns failure, nothing runs) when the footprint is missing
+  (`graph: addons.graph selects graphiti, but its Python footprint is not installed here (<graph
+  dir>/venv, graph_sync.py); run install.sh`) or when Neo4j is down (a TCP probe of `NEO4J_URI`, else
+  `graph.neo4j_uri`). The daemon never falls back to `sys.executable` or the SQLite sync.
+- `health` adds `neo4j: true|false` when graphiti is selected.
+
+**Not covered.** The Atlas and `engram_api.py` read `graph.db`, so their graph views are empty on a
+graphiti box. `engram-graph-to-sqlite` is never the answer for a Graphiti graph (it copies only
+native `Engram*` graphs). The installer does not edit an existing `engram.yaml`, an existing
+`~/.claude.json` or any Hermes profile. The opt-in live tests (`tests/test_graphiti_live.py`,
+`crates/engram-graph/tests/graphiti_live.rs`, workflow `graphiti-live.yml`) need a throwaway Neo4j
+named by `ENGRAM_TEST_NEO4J_HTTP` (plus `ENGRAM_TEST_NEO4J_PASSWORD`); they skip without it and
+refuse the default ports 7474/7687 and any non-empty database.
+
 ## Auto-recall (the prompt hook)
 `rust/engram-recall-hook` runs on every prompt and injects the memories that
 match it, so recall does not depend on Claude remembering to call a recall tool. The
@@ -322,7 +492,9 @@ A prompt shorter than 25 characters, or starting with `/` or `!`, is skipped.
 
 ## Graph file
 `~/.claude/index/graph.db` holds the graph (see above). `ENGRAM_GRAPH_DB` points the readers
-and the writer at another file. There is no graph service to start and no password.
+and the writer at another file. There is no graph service to start and no password. (Under
+`addons.graph: graphiti` the graph is Neo4j instead and this file is not used; see "The graphiti
+add-on".)
 
 ## Codex CLI
 

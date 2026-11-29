@@ -65,7 +65,7 @@ Every LLM/embedding call routes through one module so the same engine runs on an
 
 ## 4. The graph (associative + temporal index)
 - **SQLite**, one local file: `~/.claude/index/graph.db` (`addons.graph: sqlite`, the default and
-  the only graph add-on built in today; see 4a). Memories, their extracted facts (each with an embedding) and typed triples
+  the only graph add-on built in by default; `graphiti` is an opt-in Cargo feature, see 4a). Memories, their extracted facts (each with an embedding) and typed triples
   (`subject relation object`, with confidence, tense and status), scoped by tenant and slug.
 - `engram-native-graph-sync` (Rust) is the writer: new or edited `.md` → LLM extraction
   (facts + triples) → embeddings → SQLite, one memory at a time, with a commit marker written
@@ -77,23 +77,30 @@ Every LLM/embedding call routes through one module so the same engine runs on an
   server (`memory_recall`) read it for facts about the prompt's entities; the `.md` store stays
   directly readable for verbatim facts.
 - An older install that still has the Neo4j graph copies it once with `engram-graph-to-sqlite`.
+  A Graphiti graph is not copied: it stays in Neo4j and is served by the graphiti add-on (4a).
 
 ## 4a. Add-ons and the graph seam
 An **add-on** is an optional piece of a build, named in one const registry
 (`crates/engram-addons`, a leaf crate with no engram dependencies). A row says what it is
 (`kind`: `graph` or `embed`), its canonical config name and legacy aliases, which Cargo
 `feature` builds it, whether it is `compiled` in this binary, the `capabilities` it offers
-(`scope:slug`, `fact_lookup`, `file_recall`, `native_write`, `writer_status`, `stats`,
-`neighbors`) and the `contract_version` of its out-of-process JSON contract (0 = none).
-Rows are always present; only `compiled` depends on features, so an add-on that is not built in
-can still be listed and named in a hint. The table is a `const`, not a plugin loader: a new
+(`scope:slug`, `scope:tenant`, `fact_lookup`, `file_recall`, `native_write`, `writer_status`,
+`stats`, `neighbors`, and for graphiti `fact_search`, `entity_resolution`, `multi_hop`,
+`temporal`), its `services` and `install_deps`, and the `contract_version` of its
+out-of-process JSON contract (0 = none).
+Rows are always present, so an add-on that is not built in can still be listed and named in a
+hint. Two kinds of field depend on the build differently: `feature`, `services` and
+`install_deps` say how to get an add-on whose code is in the tree and are listed in every
+build; `capabilities` say what this binary serves and are empty while `compiled` is false, so
+`GraphAddon::supports` stays truthful. A row with no `feature` that is not compiled (`neo4j`)
+has none of them. The table is a `const`, not a plugin loader: a new
 add-on is a new row plus its code in the same PR, and the registry is closed at build time.
 
 | kind | name | alias | built in |
 |---|---|---|---|
 | graph | `sqlite` | | always (the default) |
 | graph | `neo4j` | `native` | no |
-| graph | `graphiti` | `graphiti_compat` | no |
+| graph | `graphiti` | `graphiti_compat` | with the `graphiti` feature (off by default) |
 | embed | `onnx` | | with the `embed-onnx` feature (on by default in `engram-app`) |
 
 - **Selection** is `ENGRAM_GRAPH_BACKEND` > `addons.graph` > `graph.backend` > `sqlite`,
@@ -103,8 +110,9 @@ add-on is a new row plus its code in the same PR, and the registry is closed at 
 - **The graph seam** is three traits in `engram-graph` (`GraphRead`, `GraphWrite`,
   `WriterStatus`) that `SqliteGraph` implements. Callers hold a `GraphClient`, a facade over
   a private enum, and get one with `GraphClient::connect(&config, config_path)`, the single
-  place the selection is turned into a backend. A phase that adds an add-on adds an enum arm
-  and flips `is_compiled`; no caller changes. For sqlite the facade serves exactly what it served
+  place the selection is turned into a backend (`connect_selected(&selection, config,
+  config_path)` is the same step for a caller that resolved the selection itself). A phase that
+  adds an add-on adds an enum arm and flips `is_compiled`; no caller changes. For sqlite the facade serves exactly what it served
   before (fact lookup, keyword and semantic file recall, the sync protocol); `stats` and
   `neighbors` are in the trait contract and the capability list, with no `GraphClient` caller yet.
 - **Loads, refuses with a hint.** A selected add-on that is unknown or not built in does not
@@ -113,11 +121,66 @@ add-on is a new row plus its code in the same PR, and the registry is closed at 
   answer; the sync exits non-zero; the daemon's graph job logs it and skips. The hint is
   source-aware (CONFIG.md "An add-on that is not built in"): a Graphiti graph is never
   pointed at `engram-graph-to-sqlite`, which copies only native `Engram*` graphs.
+- **Capability gates run before `connect`.** A caller that needs a capability the selected add-on
+  lacks says so without opening a transport or reading a password: `engram-native-graph-sync`
+  refuses a graphiti selection (`native_write_refusal`) once the add-on is compiled, and an
+  unbuilt selection still reaches `connect` to get its not-built hint.
 - **`engram-app addons list [--json]`** prints the registry, the build's `compiled` flags and
   the selection, and works with no config and no API token.
 - **Embed.** `engram-embed` is the `onnx` embed add-on, built behind the `embed-onnx` feature
   (default on in `engram-app`; `install.sh` turns it off unless asked, because the prebuilt
   onnxruntime needs a newer glibc than EL9 has). Nothing selects it from `engram.yaml`.
+
+### 4a-bis. The graphiti add-on (Cargo feature `graphiti`)
+Graphiti is the Neo4j knowledge graph the 1.x line wrote from Python. It comes back as an
+add-on, not as a default: the feature (`engram-app/graphiti`, forwarded through
+`engram-graph`, `engram-hybrid` and `engram-addons`) adds code and no dependency, and
+const assertions in `engram-graph` and `engram-hybrid` make a partly forwarded feature fail to
+compile, so the registry's `is_compiled` and the code can never disagree. The split is the
+add-on's own: Rust reads, Python writes.
+
+```
+ .md store ──daemon graph task──▶ graph/graph_sync.py --insert ─▶ memory_graph_insert.py ──▶ Neo4j
+                                   (add-on venv, per tenant+store)     (Graphiti, Bolt 7687)    ▲  ▲
+ prompt hook ── fast: one Cypher read, Rust, HTTP 7474 (engram-graph/src/graphiti.rs) ───────────┘  │
+ memory_recall ─ full: graph/memory_graph_recall.py --json-full, in the venv (engram-hybrid) ───────┘
+ engram-graph MCP ── graph/mg_mcp_server.py: memory_search_facts / memory_neighbors / memory_stats
+```
+
+- **Read side (Rust, `engram-graph/src/graphiti.rs`).** `GraphitiGraph` implements `GraphRead`
+  (facts for tokens, stats, neighbours) and `WriterStatus` (the writer's `insert_state.json` and
+  `sync_state.json` per store) over `CypherHttp`, the one Cypher-over-HTTP transport that the
+  Neo4j copy tool shares. File recall and the eight write methods answer `Unsupported`. Every
+  statement is partitioned by `group_id` = the tenant and drops edges with `invalid_at` or
+  `expired_at`; none takes a slug, because Graphiti's `Entity` nodes have none.
+- **Recall mode (`engram-hybrid/src/graphiti.rs`).** Full recall with graphiti selected and built
+  disables the keyword and vector legs, takes Graphiti's own order from the Python child (no RRF) and
+  fails closed if the child fails. The child runs in the add-on venv (`ENGRAM_GRAPH_PYTHON`, no
+  `python3` fallback), under the recall deadline, and its reply must carry `contract: 1`
+  (`check_contract`), so scripts and binary that disagree are refused instead of half parsed. The fast
+  path is the native read, behind a tenant-scope guard (untenanted, only the pinned store is served).
+  A `RecallEnv` carries everything the mode reads from the process (selection, pinned store, paths) so
+  tests drive it without touching the environment.
+- **Writer and tools (Python, `graph/`).** Restored from the deployed line with small adaptations:
+  pinned `requirements.txt`, an interpreter that is the venv's or nothing, the `contract` echo,
+  and an MCP server that resolves its tenant from the session's store when `ENGRAM_TENANT` is unset.
+  The scripts live in `~/.claude/graph/` beside their own venv, `.env`, `state/` and the Neo4j data
+  directory; core engram never imports them and the installer never recreates or deletes any of it.
+- **Daemon.** `task_graph` dispatches on the selection: graphiti runs the writer per tenant and store
+  and refreshes edited memories; sqlite runs `engram-native-graph-sync`. `export` (writes the group's
+  memories verbatim into `~/.claude/graph/export/<tenant>/`, a git repo with one commit per changing
+  run, then reports byte-exact round-trip drift) and `reconcile` (superseded-fact report) exist only under graphiti and are a
+  permanent skip otherwise. Missing footprint or Neo4j down defers the task; it never falls back to
+  another writer. `health` reports Neo4j.
+- **Authority and limits.** The `.md` store stays authoritative; the Graphiti graph is a rebuildable
+  index like the others. Two properties are inherited, not fixed: entities merge per store, so one
+  group can hold same-named nodes and reads return their union; and the writer never sets
+  `invalid_at`, so supersession is not detected (reads honour it when Graphiti sets it). Atlas and
+  `engram_api.py` still read `graph.db`, so their graph views are empty on a graphiti box.
+- **Install.** `install.sh` asks the built `engram-app` which feature the selected row names and
+  rebuilds with it, places the scripts before the binaries (new scripts work with old binaries, not the
+  reverse), and builds the venv with `uv` without ever recreating an existing one. See CONFIG.md
+  "The graphiti add-on".
 
 ## 4b. The vector index (Qdrant) — OPTIONAL
 A second, independent index over the same `.md` store, for dense semantic search and
@@ -238,9 +301,11 @@ claims, so the tenant still follows the store. See CONFIG.md → Codex CLI.
 ## 5. The daemon (24/7) — `daemon/engram-daemon.py`
 A supervisor that runs tasks on independent cadences (a due-check against
 `daemon_state.json` means one timer yields per-task intervals):
-`health` (backend + Qdrant when enabled) · `graph` (`engram-native-graph-sync`) ·
+`health` (backend + Qdrant when enabled, Neo4j under graphiti) · `graph` (the selected add-on's
+writer: `engram-native-graph-sync`, or `graph_sync.py --insert` under graphiti) ·
 `vector` (`vector_sync --insert`, when enabled) · `maintenance` (light pass + pipeline,
-gated) · `backup` · `curate` · `logs` (daily rotation of `~/.claude/logs/*.log`,
+gated) · `backup` · `curate` · `export` / `reconcile` (graphiti only: a silent permanent
+skip otherwise) · `logs` (daily rotation of `~/.claude/logs/*.log`,
 `logs.max_mb`/`logs.keep`). Two shapes: **systemd** user timer (`--once`)
 or the **claude-only loop container** (`--loop`, `daemon/docker-compose.yml`).
 Respects `local_enabled` and the dry-run gates.
@@ -249,6 +314,7 @@ Respects `local_enabled` and the dry-run gates.
 ```
 bin/      engine + engram_llm.py + engram-tui.py → ~/.claude/
 crates/   the Rust engine: recall hook, MCP server, graph sync, index → ~/.claude/rust/
+graph/    OPTIONAL graphiti add-on: writer, recall script, MCP tools, compose → ~/.claude/graph/ (+ venv)
 bin/engram_codex.py  wires the Codex CLI (MCP, recall hook, AGENTS.md) → ~/.claude/
 commands/ the 6 /memory-* slash commands                        → ~/.claude/commands/
 vector/   OPTIONAL Qdrant: vector_store, vector_sync, mcp_server → ~/.claude/vector/ (+ venv)
