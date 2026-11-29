@@ -399,6 +399,93 @@ impl GraphClient {
         dispatch!(self, GraphRead::semantic_files(scope, vector, limit))
     }
 
+    /// Episode, entity and fact counts of one scope (`Capability::Stats`).
+    pub async fn stats(&self, scope: &GraphScope) -> Result<GraphStats, GraphError> {
+        dispatch!(self, GraphRead::stats(scope))
+    }
+
+    /// Live relationships of the entity with this name, case-insensitive and exact
+    /// (`Capability::Neighbors`).
+    pub async fn neighbors(
+        &self,
+        scope: &GraphScope,
+        entity: &str,
+        limit: usize,
+    ) -> Result<Vec<Neighbor>, GraphError> {
+        dispatch!(self, GraphRead::neighbors(scope, entity, limit))
+    }
+
+    /// The files the writer has fully committed for this store
+    /// (`Capability::WriterStatus`).
+    pub async fn synced_files(&self, scope: &GraphScope) -> Result<Vec<SyncedFile>, GraphError> {
+        dispatch!(self, WriterStatus::synced_files(scope))
+    }
+
+    /// How many of `present` (the store's file names) the writer has not synced yet
+    /// (`Capability::WriterStatus`).
+    pub async fn pending_count(
+        &self,
+        scope: &GraphScope,
+        present: &[String],
+    ) -> Result<usize, GraphError> {
+        dispatch!(self, WriterStatus::pending_count(scope, present))
+    }
+
+    /// How far each file of each scope got, and the entities it holds
+    /// (`Capability::Evidence`): one answer per scope, in the order given.
+    ///
+    /// SQLite answers each scope on its own. Graphiti groups the scopes by tenant
+    /// and sends one statement pair per distinct tenant, however many stores that
+    /// tenant owns; the answers are put back in the caller's order.
+    pub async fn evidence(
+        &self,
+        scopes: &[GraphScope],
+    ) -> Vec<Result<Vec<FileEvidence>, GraphError>> {
+        match &self.backend {
+            Backend::Sqlite(graph) => {
+                let mut answers = Vec::with_capacity(scopes.len());
+                for scope in scopes {
+                    answers.push(GraphRead::evidence(graph, scope).await);
+                }
+                answers
+            }
+            #[cfg(feature = "graphiti")]
+            Backend::Graphiti(graph) => {
+                // Positions per tenant, in first-seen order, so each tenant is asked
+                // once and its answers land back where the caller put the scopes.
+                let mut tenants: Vec<(&str, Vec<usize>)> = Vec::new();
+                for (position, scope) in scopes.iter().enumerate() {
+                    match tenants
+                        .iter_mut()
+                        .find(|(tenant, _)| *tenant == scope.tenant())
+                    {
+                        Some((_, positions)) => positions.push(position),
+                        None => tenants.push((scope.tenant(), vec![position])),
+                    }
+                }
+                let mut answers: Vec<Option<Result<Vec<FileEvidence>, GraphError>>> =
+                    scopes.iter().map(|_| None).collect();
+                for (tenant, positions) in tenants {
+                    let slugs: Vec<&str> = positions.iter().map(|at| scopes[*at].slug()).collect();
+                    let batch = graph.evidence_for_stores(tenant, &slugs).await;
+                    let mut batch = batch.into_iter();
+                    for position in positions {
+                        answers[position] = Some(batch.next().unwrap_or_else(|| {
+                            Err(GraphError::Database(format!(
+                                "the graph answered fewer stores than were asked for tenant \
+                                 '{tenant}'"
+                            )))
+                        }));
+                    }
+                }
+                answers
+                    .into_iter()
+                    .map(|answer| answer.unwrap_or_else(|| Ok(Vec::new())))
+                    .collect()
+            }
+        }
+    }
+
     pub async fn upsert_native_memory(
         &self,
         scope: &GraphScope,
@@ -575,11 +662,9 @@ mod tests {
             let current = client
                 .native_memory_is_current(&scope, "a.md", "sha", "space")
                 .await?;
-            // The facade has no `pending_count` yet; ask the same file through the
-            // trait.
-            let sqlite = sqlite::SqliteGraph::open(&dir.join("graph.db"))?;
-            let pending =
-                WriterStatus::pending_count(&sqlite, &scope, &strings(&["a.md", "b.md"])).await?;
+            let pending = client
+                .pending_count(&scope, &strings(&["a.md", "b.md"]))
+                .await?;
             Ok::<_, GraphError>((facts, hits, current, pending))
         }
         .await;
@@ -591,6 +676,89 @@ mod tests {
         assert!(direct.2);
         assert_eq!(direct.3, 1);
         Ok(())
+    }
+
+    /// The read side of the facade over a SQLite file: every verb answers what the
+    /// trait answers, scope by scope, and `evidence` keeps the caller's order.
+    #[tokio::test]
+    async fn the_facade_reads_stats_neighbors_writer_status_and_evidence() -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-graph-facade-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let result = async {
+            let client = GraphClient::open(&dir.join("graph.db"))?;
+            assert!(client.supports(Capability::Evidence));
+            let one = GraphScope::unchecked("t", "one");
+            let two = GraphScope::unchecked("t", "two");
+            let empty = GraphScope::unchecked("u", "one");
+            for (scope, file) in [(&one, "a.md"), (&two, "b.md")] {
+                client
+                    .upsert_native_memory(scope, file, "n", "", "corpo", 1)
+                    .await?;
+                client
+                    .replace_native_triples(scope, file, &[triple("gateway", "hosts", file)])
+                    .await?;
+            }
+            client
+                .mark_native_memory_current(&one, "a.md", "sha", "space")
+                .await?;
+
+            assert_eq!(client.stats(&one).await?, GraphStats::new(1, 2, 1));
+            assert_eq!(client.stats(&empty).await?, GraphStats::default());
+            let neighbors = client.neighbors(&two, "Gateway", 5).await?;
+            assert_eq!(
+                neighbors,
+                vec![Neighbor::new("hosts", "b.md", "gateway hosts b.md")]
+            );
+            assert!(client.neighbors(&empty, "gateway", 5).await?.is_empty());
+
+            let synced = client.synced_files(&one).await?;
+            assert_eq!(
+                synced.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(),
+                vec!["a.md"]
+            );
+            assert!(client.synced_files(&two).await?.is_empty());
+            let present = strings(&["a.md", "b.md", "c.md"]);
+            assert_eq!(client.pending_count(&one, &present).await?, 2);
+            assert_eq!(client.pending_count(&two, &present).await?, 3);
+            assert_eq!(client.pending_count(&empty, &[]).await?, 0);
+
+            // One answer per scope, in the caller's order, repeats included.
+            let answers = client
+                .evidence(&[two.clone(), empty.clone(), one.clone(), two.clone()])
+                .await;
+            assert_eq!(answers.len(), 4);
+            let files: Vec<Vec<(String, EvidenceState)>> = answers
+                .into_iter()
+                .map(|answer| {
+                    answer.map(|evidence| {
+                        evidence
+                            .into_iter()
+                            .map(|file| (file.file, file.state))
+                            .collect()
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let partial = vec![("b.md".to_string(), EvidenceState::Partial)];
+            assert_eq!(
+                files,
+                vec![
+                    partial.clone(),
+                    Vec::new(),
+                    vec![("a.md".to_string(), EvidenceState::Indexed)],
+                    partial,
+                ]
+            );
+            assert!(client.evidence(&[]).await.is_empty());
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        result
     }
 
     #[test]
@@ -622,9 +790,15 @@ mod tests {
         send(client.set_native_fact_embeddings(&scope, "f", &[]));
         send(client.mark_native_memory_current(&scope, "f", "s", "p"));
         send(client.prune_missing_memories(&scope, &[]));
+        send(client.stats(&scope));
+        send(client.neighbors(&scope, "e", 1));
+        send(client.synced_files(&scope));
+        send(client.pending_count(&scope, &[]));
+        send(client.evidence(std::slice::from_ref(&scope)));
         // The provided trait method must be Send too.
         send(WriterStatus::pending_count(&sqlite, &scope, &[]));
         send(GraphRead::stats(&sqlite, &scope));
+        send(GraphRead::evidence(&sqlite, &scope));
     }
 
     /// A config file with `yaml` in a fresh directory: `(dir, config path, config)`.

@@ -1209,6 +1209,189 @@ mod tests {
         assert!(messages[0].contains("request failed"), "{}", messages[0]);
     }
 
+    /// The facade over a Graphiti graph: stats, neighbors, writer status and pending
+    /// count are the trait answers, scope for scope.
+    #[tokio::test]
+    async fn the_facade_reads_stats_neighbors_and_writer_status() {
+        let dir = TempDir::new("facade-read");
+        write_done(&dir, "-root-ASCP", r#"{"a.md": "ep-1", "b.md": "ep-2"}"#);
+        write(
+            &dir.0.join("-root-ASCP").join("sync_state.json"),
+            r#"{"a.md": "aaa"}"#,
+        );
+        let (cypher, seen) = fake_routes(|statement, _| {
+            if statement == GRAPHITI_STATS {
+                rows(serde_json::json!([[4, 12, 30]]))
+            } else if statement == GRAPHITI_NEIGHBORS {
+                rows(serde_json::json!([[
+                    "uses",
+                    "adguard",
+                    "unbound serves adguard"
+                ]]))
+            } else {
+                panic!("unexpected statement {statement}")
+            }
+        })
+        .await;
+        let client = GraphClient::from(GraphitiGraph::with_transport(cypher, dir.0.clone()));
+        let scope = scope();
+
+        assert_eq!(
+            client.stats(&scope).await.unwrap(),
+            GraphStats::new(4, 12, 30)
+        );
+        assert_eq!(
+            client.neighbors(&scope, "Unbound", 9).await.unwrap(),
+            vec![Neighbor::new("uses", "adguard", "unbound serves adguard")]
+        );
+        assert_eq!(
+            client.synced_files(&scope).await.unwrap(),
+            vec![
+                SyncedFile::new("a.md", None).with_content_sha256(Some("aaa".into())),
+                SyncedFile::new("b.md", None),
+            ]
+        );
+        assert_eq!(
+            client
+                .pending_count(&scope, &tokens(&["a.md", "b.md", "c.md", "d.md"]))
+                .await
+                .unwrap(),
+            2
+        );
+        // The writer-status verbs read state files, never the database.
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].1, serde_json::json!({"tenant": "homelab"}));
+            assert_eq!(
+                seen[1].1,
+                serde_json::json!({"entity": "Unbound", "limit": 9, "tenant": "homelab"})
+            );
+        }
+        // A corrupt state is an error through the facade too.
+        write(
+            &dir.0.join("-root-ASCP").join("insert_state.json"),
+            "{broken",
+        );
+        assert!(client.synced_files(&scope).await.is_err());
+        assert!(client.pending_count(&scope, &[]).await.is_err());
+    }
+
+    /// The facade batches by tenant: four scopes of two tenants, three of them
+    /// sharing one, cost one statement pair per tenant, and the answers come back in
+    /// the caller's order.
+    #[tokio::test]
+    async fn the_facade_sends_one_statement_pair_per_tenant_and_keeps_order() {
+        let dir = TempDir::new("facade-evidence");
+        write_done(&dir, "-root", r#"{"a.md": "ep-1", "gone.md": "ep-3"}"#);
+        write_done(&dir, "-proj", r#"{"c.md": "ep-4"}"#);
+        write_done(&dir, "-solo", r#"{"z.md": "ep-9"}"#);
+        write(&dir.0.join("-bad").join("insert_state.json"), "{broken");
+        let (cypher, seen) = fake_routes(|statement, parameters| {
+            let wanted = |uuid: &str| {
+                parameters["uuids"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|candidate| candidate == uuid))
+            };
+            if statement == GRAPHITI_EPISODES_PRESENT {
+                let present: Vec<serde_json::Value> = ["ep-1", "ep-4", "ep-9"]
+                    .into_iter()
+                    .filter(|uuid| wanted(uuid))
+                    .map(|uuid| serde_json::json!([uuid]))
+                    .collect();
+                rows(serde_json::Value::Array(present))
+            } else if statement == GRAPHITI_EVIDENCE_EDGES {
+                rows(serde_json::json!([
+                    ["Traefik", "gateway", ["ep-1"]],
+                    ["Unbound", "gateway", ["ep-4"]],
+                    ["Solo", "Other", ["ep-9"]]
+                ]))
+            } else {
+                panic!("unexpected statement {statement}")
+            }
+        })
+        .await;
+        let client = GraphClient::from(GraphitiGraph::with_transport(cypher, dir.0.clone()));
+        let scopes = [
+            GraphScope::unchecked("homelab", "-root"),
+            GraphScope::unchecked("other", "-solo"),
+            GraphScope::unchecked("homelab", "-bad"),
+            GraphScope::unchecked("homelab", "-proj"),
+        ];
+        let answers = client.evidence(&scopes).await;
+        assert_eq!(answers.len(), 4);
+        assert_eq!(
+            answers[0].as_ref().unwrap(),
+            &vec![
+                FileEvidence::new(
+                    "a.md",
+                    EvidenceState::Indexed,
+                    tokens(&["Traefik", "gateway"])
+                ),
+                FileEvidence::new("gone.md", EvidenceState::Partial, Vec::new()),
+            ]
+        );
+        assert_eq!(
+            answers[1].as_ref().unwrap(),
+            &vec![FileEvidence::new(
+                "z.md",
+                EvidenceState::Indexed,
+                tokens(&["Other", "Solo"])
+            )]
+        );
+        assert!(
+            matches!(&answers[2], Err(GraphError::Database(message))
+                if message.starts_with("unreadable writer state")),
+            "{:?}",
+            answers[2]
+        );
+        assert_eq!(
+            answers[3].as_ref().unwrap(),
+            &vec![FileEvidence::new(
+                "c.md",
+                EvidenceState::Indexed,
+                tokens(&["Unbound", "gateway"])
+            )]
+        );
+
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 4, "one statement pair for each of two tenants");
+            for tenant in ["homelab", "other"] {
+                let of_tenant: Vec<&(String, serde_json::Value)> = seen
+                    .iter()
+                    .filter(|(_, parameters)| parameters["tenant"] == tenant)
+                    .collect();
+                assert_eq!(of_tenant.len(), 2, "{tenant}");
+                let expected = if tenant == "homelab" {
+                    serde_json::json!(["ep-1", "ep-3", "ep-4"])
+                } else {
+                    serde_json::json!(["ep-9"])
+                };
+                for (_, parameters) in of_tenant {
+                    assert_eq!(parameters["uuids"], expected, "{tenant}");
+                }
+            }
+        }
+
+        // No scopes, no query; the answer count always equals the scope count.
+        assert!(client.evidence(&[]).await.is_empty());
+    }
+
+    #[test]
+    fn the_graphiti_facade_futures_are_send() {
+        fn send<T: Send>(_: T) {}
+        let cypher =
+            CypherHttp::new("http://127.0.0.1:1/x".into(), "u".into(), "p".into(), None).unwrap();
+        let client = GraphClient::from(GraphitiGraph::with_transport(cypher, PathBuf::from("/s")));
+        let scope = scope();
+        send(client.stats(&scope));
+        send(client.neighbors(&scope, "e", 1));
+        send(client.synced_files(&scope));
+        send(client.pending_count(&scope, &[]));
+        send(client.evidence(std::slice::from_ref(&scope)));
+    }
+
     #[test]
     fn an_empty_password_refuses_to_open() {
         let mut creds = GraphCredentials {
