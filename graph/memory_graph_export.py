@@ -6,12 +6,14 @@ canonical episode stores its verbatim source_md, so export is byte-identical to
 the original. Writes to a SEPARATE export dir (never the live store) until you
 choose to cut over.
 
+--verify compares the group's episodes with the union of every store the tenant owns
+(graph_maint.group_store_dirs), not just this run's own store.
+
 Usage:
   python3 memory_graph_export.py [--dir PATH] [--verify] [--no-git]
 """
 import asyncio
 import logging
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +22,7 @@ logging.getLogger("neo4j").setLevel(logging.ERROR)
 logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
 
 from mg_config import build_graphiti, group_from_argv
+import graph_maint   # group_store_dirs(): which stores share this run's group
 
 # The Graphiti group_id for the identity this run belongs to, resolved once.
 # Was the shared literal CANONICAL_GROUP, which is why one project's
@@ -27,7 +30,6 @@ from mg_config import build_graphiti, group_from_argv
 CANONICAL_GROUP = group_from_argv()
 
 DEFAULT_EXPORT = Path(__file__).resolve().parent / "export"
-LIVE_DIR = Path.home() / ".claude" / "projects" / (os.environ.get("CLAUDE_MEMORY_SLUG") or str(Path.home()).replace("/", "-")) / "memory"
 
 
 async def fetch_canonical(g):
@@ -37,6 +39,27 @@ async def fetch_canonical(g):
         g=CANONICAL_GROUP,
     )
     return [(r["file"], r["md"]) for r in recs if r["file"]]
+
+
+def verify_rows(rows, store_dirs):
+    """(identical, differ, missing, differing file names) of the group's episodes
+    against the union of the live stores in `store_dirs`.
+
+    The episodes are the whole group (every store the tenant owns), so judging them
+    against one store's directory reported every sibling store's memory as missing.
+    A name present in several stores is identical when ANY copy matches."""
+    ok = diff = miss = 0
+    differing = []
+    for file, md in rows:
+        copies = [d / file for d in store_dirs if (d / file).is_file()]
+        if not copies:
+            miss += 1
+        elif any(c.read_text() == md for c in copies):
+            ok += 1
+        else:
+            diff += 1
+            differing.append(file)
+    return ok, diff, miss, differing
 
 
 async def main():
@@ -55,17 +78,9 @@ async def main():
     print(f"[export] wrote {len(rows)} memories -> {export_dir}")
 
     if verify:
-        ok = diff = miss = 0
-        for file, md in rows:
-            lf = LIVE_DIR / file
-            if not lf.exists():
-                miss += 1
-                continue
-            if lf.read_text() == md:
-                ok += 1
-            else:
-                diff += 1
-                print(f"  DIFF round-trip: {file}")
+        ok, diff, miss, differing = verify_rows(rows, graph_maint.group_store_dirs())
+        for file in differing:
+            print(f"  DIFF round-trip: {file}")
         print(f"[verify] identical={ok}  differ={diff}  live-missing={miss}  (of {len(rows)})")
 
     if do_git:

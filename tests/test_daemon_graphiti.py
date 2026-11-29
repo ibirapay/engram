@@ -9,8 +9,9 @@ graphiti selected:
     second sync; no banner, no refresh;
   * Neo4j down, or the footprint (venv python + graph_sync.py) missing, defers (False) and
     runs nothing; ENGRAM_GRAPH_PYTHON replaces the venv python and is not second-guessed;
-  * `task_export` / `task_reconcile` run graph_sync.py --export --verify / --reconcile the
-    same way, per tenant.
+  * `task_reconcile` runs graph_sync.py --reconcile the same way, per tenant; `task_export`
+    runs --export --verify only when `daemon.graphiti_export` is true (off by default: a
+    permanent stamped skip that spawns nothing).
 Anything else:
   * sqlite is unchanged (the Rust sync only, graph_sync.py never run);
   * export/reconcile are a permanent skip (None, silent, nothing run), not a failure.
@@ -350,8 +351,13 @@ def maintenance_argv(env, flags, slug="-store", tenant=None):
     return argv + flags
 
 
+def exporting(conf):
+    """`conf` with the opt-in `daemon.graphiti_export: true`."""
+    return {**conf, "daemon": {**conf.get("daemon", {}), "graphiti_export": True}}
+
+
 def test_export_and_reconcile_run_under_graphiti(tmp):
-    env = Env(tmp, selects("graphiti"))
+    env = Env(tmp, exporting(selects("graphiti")))
     env.rust = Path("/never/run/engram-graph-sync")
     check("task_export", env.d.task_export(), True)
     check("task_reconcile", env.d.task_reconcile(), True)
@@ -359,7 +365,7 @@ def test_export_and_reconcile_run_under_graphiti(tmp):
                             maintenance_argv(env, ["--reconcile"])])
     check("add-on python, never sys.executable", any(c[0] == sys.executable for c in env.ran), False)
 
-    conf = {**selects("graphiti"), "tenants": {"a": {"slugs": ["-a1"]}, "b": {"slugs": ["-b1"]}}}
+    conf = {**exporting(selects("graphiti")), "tenants": {"a": {"slugs": ["-a1"]}, "b": {"slugs": ["-b1"]}}}
     env = Env(tmp, conf)
     check("tenanted export", env.d.task_export(), True)
     check("one pass per tenant", env.ran, [maintenance_argv(env, ["--export", "--verify"], "-a1", "a"),
@@ -369,7 +375,7 @@ def test_export_and_reconcile_run_under_graphiti(tmp):
 
     # A tenant with several stores is exported and reconciled ONCE: both children act on
     # the tenant's whole group, so a pass per slug would re-export it N times.
-    conf = {**selects("graphiti"), "tenants": {"a": {"slugs": ["-a1", "-a2"]}, "b": {"slugs": ["-b1"]}}}
+    conf = {**exporting(selects("graphiti")), "tenants": {"a": {"slugs": ["-a1", "-a2"]}, "b": {"slugs": ["-b1"]}}}
     env = Env(tmp, conf)
     check("multi-store tenant export", env.d.task_export(), True)
     check("one export per tenant, not per slug", env.ran,
@@ -382,14 +388,52 @@ def test_export_and_reconcile_run_under_graphiti(tmp):
            maintenance_argv(env, ["--reconcile"], "-b1", "b")])
 
 
+def test_export_is_off_by_default_and_runs_nothing(tmp):
+    base = {**selects("graphiti"), "tenants": {"a": {"slugs": ["-a1"]}, "b": {"slugs": ["-b1"]}}}
+    for label, conf in (("unset", selects("graphiti")), ("tenanted, unset", base),
+                        ("false", {**selects("graphiti"), "daemon": {"graphiti_export": False}}),
+                        ("empty daemon block", {**selects("graphiti"), "daemon": None}),
+                        ("null", {**selects("graphiti"), "daemon": {"graphiti_export": None}}),
+                        ("quoted true", {**selects("graphiti"), "daemon": {"graphiti_export": "true"}}),
+                        ("1", {**selects("graphiti"), "daemon": {"graphiti_export": 1}})):
+        env = Env(tmp, conf)
+        check(f"{label}: a skip (None), not a failure", env.d.task_export(), None)
+        check(f"{label}: no child spawned", env.ran, [])
+        check(f"{label}: Neo4j not probed", env.probes, 0)
+        check(f"{label}: the reason is logged", env.logged,
+              ["export: graphiti export is off; set daemon.graphiti_export: true to enable"])
+        check(f"{label}: no export dir", (env.graph / "export").exists(), False)
+        # reconcile is unaffected by the key
+        check(f"{label}: reconcile still runs", env.d.task_reconcile() is not None, True)
+        check(f"{label}: ...and spawns its child", [c[-1] for c in env.ran][:1], ["--reconcile"])
+
+    # The skip is stamped: off is permanent, so the tick neither fails nor retries it, and
+    # a missing footprint or a down Neo4j does not turn it into a deferral.
+    env = Env(tmp, selects("graphiti"), footprint=False)
+    env.neo4j = False
+    env.d.STATE = env.bin / "daemon_state.json"
+    env.d.ORDER = ["export"]
+    check("off + no footprint + Neo4j down: the tick has no failures", env.d.tick(), [])
+    check("...and export is stamped", sorted(json.loads(env.d.STATE.read_text())), ["export"])
+    check("...with nothing run", env.ran, [])
+
+    # On: today's behaviour, and the child is given the per-tenant directory.
+    conf = exporting({**selects("graphiti"), "tenants": {"a": {"slugs": ["-a1"]}}})
+    env = Env(tmp, conf)
+    check("on: task_export", env.d.task_export(), True)
+    check("on: one child, graph_sync --export --verify for the tenant", env.ran,
+          [maintenance_argv(env, ["--export", "--verify"], "-a1", "a")])
+    check("on: the reason is not logged", any("graphiti export is off" in l for l in env.logged), False)
+
+
 def test_export_and_reconcile_defer_without_neo4j_or_footprint(tmp):
-    env = Env(tmp, selects("graphiti"))
+    env = Env(tmp, exporting(selects("graphiti")))
     env.neo4j = False
     check("export, Neo4j down", env.d.task_export(), False)
     check("reconcile, Neo4j down", env.d.task_reconcile(), False)
     check("nothing ran", env.ran, [])
 
-    env = Env(tmp, selects("graphiti"), footprint=False)
+    env = Env(tmp, exporting(selects("graphiti")), footprint=False)
     check("export, no footprint", env.d.task_export(), False)
     check("reconcile, no footprint", env.d.task_reconcile(), False)
     check("nothing ran", env.ran, [])
@@ -415,7 +459,7 @@ def test_export_and_reconcile_are_a_permanent_skip_otherwise(tmp):
     check("the tick has no failures under sqlite", env.d.tick(), [])
     stamped = json.loads(env.d.STATE.read_text())
     check("both stamped", sorted(stamped), ["export", "reconcile"])
-    env = Env(tmp, selects("graphiti"))
+    env = Env(tmp, exporting(selects("graphiti")))
     env.neo4j = False
     env.d.STATE = env.bin / "daemon_state.json"
     env.d.ORDER = ["export", "reconcile"]

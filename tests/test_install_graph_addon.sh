@@ -385,9 +385,26 @@ grep -q "MCP servers are registered in $T/c1/ccg (CLAUDE_CONFIG_DIR is set)" "$T
 grep -q "an engram-graph entry in $T/c1/home/.claude.json is not seen by this run" "$T/c1/out" && ok "CLAUDE_CONFIG_DIR set: warns that \$HOME/.claude.json is not seen" || bad "no .claude.json warning: $(grep -i warn "$T/c1/out" | head -3)"
 [[ "$(grep -c 'MCP servers are registered in' "$T/c1/out")" == 1 ]] && ok "the config-dir note is printed once" || bad "the note is repeated"
 grep -q 'MCP servers are registered in\|not seen by this run' "$T/g1/out" && bad "the notes are printed with CLAUDE_CONFIG_DIR unset" || ok "no config-dir notes when CLAUDE_CONFIG_DIR is unset"
+# The .claude.json warning is for a run that actually adds or removes the entry (design 4.7),
+# not for every run that has CLAUDE_CONFIG_DIR set.
+cfg c1b "$(selects_graphiti)"; fake_venv c1b ok; mkdir -p "$(cl c1b)/graph"; echo 'NEO4J_PASSWORD=k' > "$(cl c1b)/graph/.env"
+run_i c1b STUB_ALWAYS_COMPILED=1 CLAUDE_CONFIG_DIR="$T/c1b/ccg" CLAUDE_LIST="engram-graph: already registered" -- >/dev/null 2>&1
+grep -q 'engram-graph MCP already registered' "$T/c1b/out" && ! grep -q '^claude mcp add .*engram-graph' "$T/c1b/tools.log" \
+    && ok "entry already registered: nothing is added" || bad "c1b added or missed the entry: $(grep -i 'engram-graph' "$T/c1b/out")"
+grep -q 'not seen by this run' "$T/c1b/out" && bad "registered entry, no change: the .claude.json warning is printed" || ok "no .claude.json warning when the run adds nothing"
+grep -q 'MCP servers are registered in' "$T/c1b/out" && ok "...but the config-dir note still says where servers are registered" || bad "c1b: no config-dir note"
+grep -q '^claude mcp add .*engram-graph' "$T/c1/tools.log" && ok "the adding run did register the entry" || bad "c1 did not add the entry"
 cfg c2 $'backend: claude\naddons:\n  graph: sqlite'
-run_i c2 CLAUDE_CONFIG_DIR="$T/c2/ccg" -- >/dev/null 2>&1
-grep -q 'not seen by this run' "$T/c2/out" && ok "the retire path warns the same way" || bad "retire path: no warning"
+run_i c2 CLAUDE_CONFIG_DIR="$T/c2/ccg" CLAUDE_LIST="engram-graph: /x/mg_mcp_server.py" CLAUDE_GET="Args: mg_mcp_server.py" -- >/dev/null 2>&1
+grep -q '^claude mcp remove .*engram-graph' "$T/c2/tools.log" && ok "the retire path removes the Graphiti entry" || bad "c2 did not remove: $(grep claude "$T/c2/tools.log")"
+grep -q "an engram-graph entry in $T/c2/home/.claude.json is not seen by this run" "$T/c2/out" && ok "the retire path warns when it removes" || bad "retire path: no warning"
+cfg c3 $'backend: claude\naddons:\n  graph: sqlite'
+run_i c3 CLAUDE_CONFIG_DIR="$T/c3/ccg" -- >/dev/null 2>&1
+grep -q '^claude mcp remove' "$T/c3/tools.log" && bad "c3 removed an entry that is not there" || ok "retire with no entry: nothing is removed"
+grep -q 'not seen by this run' "$T/c3/out" && bad "retire with nothing to remove: the warning is printed" || ok "retire with nothing to remove: no .claude.json warning"
+cfg c4 $'backend: claude\naddons:\n  graph: sqlite'
+run_i c4 CLAUDE_CONFIG_DIR="$T/c4/ccg" CLAUDE_LIST="engram-graph: /x/other-server" CLAUDE_GET="Args: other-server" -- >/dev/null 2>&1
+grep -q 'not seen by this run' "$T/c4/out" && bad "retire leaving a foreign engram-graph alone: the warning is printed" || ok "retire leaving a foreign entry alone: no .claude.json warning"
 
 # ── 10. --graph-addon ─────────────────────────────────────────────────────────
 sel() { python3 -c 'import sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons as a

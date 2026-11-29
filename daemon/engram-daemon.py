@@ -484,16 +484,32 @@ def _graphiti_maintenance(label: str, *graph_sync_args: str):
     # Once per TENANT, not per store: both children operate on the tenant's whole
     # Graphiti group (export writes every episode of the group into a per-tenant dir,
     # reconcile reads the group), so one pass per slug would repeat the same work.
-    # The pass carries the tenant's first slug, which only affects export's --verify:
-    # that compares the group against that one store's live dir, so files that belong
-    # to a sibling store are reported live-missing. An unscoped pass would operate on
-    # whichever store the environment names and report success for the rest.
+    # The pass carries the tenant's first slug; export's --verify compares the group
+    # with the union of all the tenant's stores (graph_maint.group_store_dirs), so the
+    # slug does not narrow it. An unscoped pass would operate on whichever store the
+    # environment names and report success for the rest.
     return _per_tenant(label, lambda tenant, slug: _run(_scoped(
         [py, str(ENGRAM_GRAPH / "graph_sync.py")], tenant, slug)
         + list(graph_sync_args)) == 0, once_per_tenant=True)
 
 
+def _graphiti_export_enabled() -> bool:
+    """daemon.graphiti_export, off unless the operator wrote a literal `true`.
+
+    Export writes a verbatim copy of every memory of the tenant's group into a git repo
+    under <graph>/export/<tenant>/, so only an explicit opt-in turns it on: anything
+    else (unset, false, a quoted "true", a number) stays off."""
+    return (cfg().get("daemon") or {}).get("graphiti_export") is True
+
+
 def task_export():
+    if not _graphiti_selected():
+        return None   # not the graphiti add-on: nothing to export (see _graphiti_maintenance)
+    if not _graphiti_export_enabled():
+        # A PERMANENT skip (None is stamped), never a failure; spawns no child and
+        # creates no directory or git repo.
+        log("export: graphiti export is off; set daemon.graphiti_export: true to enable")
+        return None
     return _graphiti_maintenance("export", "--export", "--verify")
 
 

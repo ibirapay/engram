@@ -58,13 +58,14 @@ def store_files(mem_dir=None):
             if p.name not in ("MEMORY.md", "MEMORY_FULL.md")}
 
 
-def group_files():
-    """Every memory file in every store that shares this run's graph group.
+def group_store_dirs():
+    """The memory directory of every store that shares this run's graph group.
 
     Episodic nodes carry the group (the tenant), not the store, and one tenant
     owns several stores. Judging the group's episodes against ONE store's files
     made every sibling store's memories look deleted: a `--prune-stale` for
     `-root` removed the episodes of `-root-ASCP`, `-root-algazarra`, ... too.
+    memory_graph_export.py's --verify uses the same rule for its drift check.
     """
     import memory_ai
     import engram_tenant
@@ -74,9 +75,14 @@ def group_files():
         slugs = engram_tenant.resolve(cfg, CANONICAL_GROUP).slugs
     else:   # pre-tenancy: every store writes the one shared group
         slugs = [p.name for p in projects.iterdir() if (p / "memory").is_dir()]
+    return [projects / slug / "memory" for slug in slugs]
+
+
+def group_files():
+    """Every memory file name in every store that shares this run's graph group."""
     files = set()
-    for slug in slugs:
-        files |= set(store_files(projects / slug / "memory"))
+    for mem_dir in group_store_dirs():
+        files |= set(store_files(mem_dir))
     return files
 
 

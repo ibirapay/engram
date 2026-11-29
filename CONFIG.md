@@ -129,7 +129,9 @@ What the daemon tasks do beyond the obvious:
   `engram-native-graph-sync` for sqlite, `graph_sync.py --insert` in the add-on venv for
   graphiti (and `daemon.graph_sync_limit` defaults to 25 there, every pending memory for sqlite).
   `export` and `reconcile` (default 79200 s) exist only for graphiti and are a silent permanent
-  skip under any other add-on. See "The graphiti add-on".
+  skip under any other add-on. `export` is also **off by default** under graphiti: it runs only
+  with `daemon.graphiti_export: true`, and writes a verbatim copy of the memories (see below). See
+  "The graphiti add-on".
 
 ## Vector store (Qdrant) — optional
 A semantic index over the `.md` store for dense recall + fast (ANN) dedup. **Off by
@@ -342,7 +344,7 @@ no dependency, and with it off nothing here runs.
 | Prompt hook (fast mode) | one Cypher read, natively in Rust over Neo4j's HTTP endpoint: facts of the entities whose name equals a query token (up to 32 tokens of 4+ characters, stopwords removed), live facts only. |
 | MCP tools | `engram-graph` (`graph/mg_mcp_server.py`): `memory_search_facts`, `memory_neighbors`, `memory_stats`, registered by the installer. |
 | Neo4j | `graph/docker-compose.yml`: `neo4j:5.26-community`, container `memgraph-neo4j`, bound to `127.0.0.1:7474` (HTTP) and `127.0.0.1:7687` (Bolt). |
-| On disk | everything lives under `~/.claude/graph/`: the scripts, `venv/`, `.env`, `state/`, `neo4j/data`, and `export/<tenant>/` (written by the daemon's `export` task: a verbatim copy of every memory in the tenant's group, as a git repo with one commit per changing run; it is a derived copy and safe to delete) |
+| On disk | everything lives under `~/.claude/graph/`: the scripts, `venv/`, `.env`, `state/`, `neo4j/data`, and `export/<tenant>/` (written by the daemon's `export` task only when `daemon.graphiti_export: true`, off by default: a verbatim copy of every memory in the tenant's group, as a git repo with one commit per changing run; it is a derived copy and safe to delete) |
 
 **Install.** On a fresh box: `./install.sh --graph-addon graphiti` (or `ENGRAM_GRAPH_ADDON=graphiti`)
 writes `addons.graph: graphiti` into the new `engram.yaml`. An existing `engram.yaml` is never edited:
@@ -450,12 +452,24 @@ registry row, `install.sh` and the daemon each repeat.
 - `export` runs `graph_sync.py --export --verify` and `reconcile` runs `graph_sync.py --reconcile`,
   once per tenant (both operate on the tenant's whole group), default interval 79200 s like the other
   daily tasks. They are restored from the 1.x line and gated on graphiti: under any other selection
-  they are a **permanent skip** (stamped, silent), not a failure. `export` is not read-only: each run
-  rewrites every memory of the tenant's group verbatim into `~/.claude/graph/export/<tenant>/`
-  (plain `~/.claude/graph/export/` when there is no tenant), a git repo that gets one commit per run
-  that changed something, so it grows without bound; it then reports drift (`--verify`) against
-  one store's dir. `reconcile` reports facts the graph marks superseded, which stays empty while
-  the writer never sets `invalid_at`.
+  they are a **permanent skip** (stamped, silent), not a failure. `reconcile` reports facts the graph
+  marks superseded, which stays empty while the writer never sets `invalid_at`.
+- **`daemon.graphiti_export`** (bool, default `false`) is the opt-in for `export`. Off (or unset, or
+  anything but a literal `true`), `export` is a **permanent skip** (stamped, never a failure) that
+  logs `export: graphiti export is off; set daemon.graphiti_export: true to enable` and runs nothing:
+  no child process, no directory, no git repo. `reconcile` is unaffected. **What turning it on
+  writes:** every run rewrites a **verbatim copy of every memory in the tenant's Graphiti group**
+  (each stored `.md`, byte for byte, secrets and private notes included) into
+  `~/.claude/graph/export/<tenant>/` (plain `~/.claude/graph/export/` when there is no tenant),
+  `git init`s that directory on the first run, and makes **one git commit per run that changed
+  something**, so the history keeps every past version and grows without bound. Nothing leaves the
+  machine, but it is a second plaintext copy of the whole store under `~/.claude/graph/`, so enable it
+  only when you want that copy. It is derived data: deleting `export/<tenant>/` loses nothing. After writing, the run
+  reports drift (`--verify`): it compares the group's episodes with the **union of every memory file
+  of every store the tenant owns** (`tenants.<name>.slugs`; with tenancy off, every store under
+  `~/.claude/projects/`), the same rule `graph_maint.py` uses, and prints
+  `[verify] identical=N differ=N live-missing=N`. `live-missing` therefore means a memory that is in
+  the graph but in none of the tenant's stores.
 - Under graphiti each of the three defers (returns failure, nothing runs) when the footprint is missing
   (`graph: addons.graph selects graphiti, but its Python footprint is not installed here (<graph
   dir>/venv, graph_sync.py); run install.sh`) or when Neo4j is down (a TCP probe of `NEO4J_URI`, else

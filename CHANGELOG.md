@@ -112,7 +112,11 @@ Local carries merged on top of upstream 1.9.2.
     unset (a run killed while extracting commits nothing). A missing footprint or Neo4j down defers the
     task; it never falls back to `sys.executable` or the SQLite sync. The `export` (`--export --verify`)
     and `reconcile` tasks are restored for graphiti, once per tenant, and are a silent permanent skip
-    under any other add-on. `health` reports `neo4j`. Stale `export` / `reconcile` keys in
+    under any other add-on. `export` is also opt-in (`daemon.graphiti_export: true`, default false):
+    it writes a verbatim copy of every memory of the tenant's group plus a git commit per run under
+    `~/.claude/graph/export/<tenant>/`, so it is a permanent stamped skip until enabled. Its
+    `--verify` drift check compares the whole group with the union of all of the tenant's stores
+    (it used to compare with the first store only, so sibling stores showed as missing). `health` reports `neo4j`. Stale `export` / `reconcile` keys in
     `daemon_state.json` are harmless.
   - **Installer.** `--graph-addon sqlite|neo4j|graphiti` (`ENGRAM_GRAPH_ADDON`) writes `addons.graph`
     into a **new** `engram.yaml` only; on an existing config that selects something else it exits 2

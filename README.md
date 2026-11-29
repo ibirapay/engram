@@ -351,7 +351,7 @@ only the older native `Engram*` Neo4j graphs and would leave an empty SQLite cop
 Select the opt-in **graphiti add-on** instead (`addons.graph: graphiti`, built with the `graphiti`
 Cargo feature, which `install.sh` turns on for you). Neo4j stays the store; Rust reads it for the
 prompt hook, a Python child in the add-on venv serves full recall, and the daemon runs the Python
-writer (plus its `export` report, which also writes a verbatim git-versioned copy of the memories under `~/.claude/graph/export/`, and its `reconcile` report). Graphiti recall fails closed and keeps its own
+writer (plus its `reconcile` report, and an `export` report that is off unless you set `daemon.graphiti_export: true`: it writes a verbatim git-versioned copy of the memories under `~/.claude/graph/export/`). Graphiti recall fails closed and keeps its own
 ordering instead of fusing with the keyword and vector legs. Atlas graph views read `graph.db` and are
 empty on such a box. Details, limits and the install steps are in
 [CONFIG.md](CONFIG.md#the-graphiti-add-on) and [ARCHITECTURE.md](ARCHITECTURE.md#4a-bis-the-graphiti-add-on-cargo-feature-graphiti).

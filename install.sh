@@ -724,7 +724,8 @@ claude_config_note(){
 }
 
 # graph_mcp_config_warn — the engram-graph entry this run would add or remove lives in
-# CLAUDE_CONFIG_DIR's config; one in $HOME/.claude.json is a different file.
+# CLAUDE_CONFIG_DIR's config; one in $HOME/.claude.json is a different file. Called only
+# immediately before an add or a remove (design §4.7), never on a run that changes nothing.
 graph_mcp_config_warn(){
   [[ -n "${CLAUDE_CONFIG_DIR:-}" && "${CLAUDE_CONFIG_DIR%/}" != "${HOME%/}" ]] || return 0
   warn "an engram-graph entry in $HOME/.claude.json is not seen by this run (CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR); re-run without CLAUDE_CONFIG_DIR to change it"
@@ -800,10 +801,10 @@ install_graphiti_addon(){
   # 4. the engram-graph MCP server (the tools: memory_search_facts, memory_neighbors, memory_stats)
   if command -v claude >/dev/null; then
     claude_config_note
-    graph_mcp_config_warn
     if claude mcp list 2>/dev/null | grep -q '^engram-graph'; then
       say "engram-graph MCP already registered"
     else
+      graph_mcp_config_warn   # only when this run actually adds the entry
       claude mcp add --scope user engram-graph \
         -e "ENGRAM_BIN=$CLAUDE" -e "ENGRAM_CONFIG=$CLAUDE/engram.yaml" -e "ENGRAM_GRAPH=$gdir" \
         -- "$venv/bin/python" "$gdir/mg_mcp_server.py" \
@@ -823,9 +824,9 @@ install_graphiti_addon(){
 retire_graphiti_mcp(){
   command -v claude >/dev/null || return 0
   claude_config_note
-  graph_mcp_config_warn
   if claude mcp list 2>/dev/null | grep -q '^engram-graph'; then
     if claude mcp get engram-graph 2>/dev/null | grep -q 'mg_mcp_server'; then
+      graph_mcp_config_warn   # only when this run actually removes the entry
       claude mcp remove --scope user engram-graph >/dev/null 2>&1 \
         && say "removed the old engram-graph (Graphiti) MCP server" \
         || warn "could not remove the old engram-graph MCP server (claude mcp remove engram-graph)"

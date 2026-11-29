@@ -73,6 +73,14 @@ daemon:
     vector: 86400       # vector_sync.py --insert           (once/day)
     maintenance: 86400  # nightly fixate + light-pass pipeline (distill gated inside the cron)
     # logs: 79200       # rotate ~/.claude/logs/*.log (code default: 22 h, like the other daily tasks; see logs: below)
+  # Graphiti add-on only (addons.graph: graphiti), and OFF unless you set it to true. When on, the
+  # daemon's `export` task runs graph_sync.py --export --verify once per tenant. WHAT THAT WRITES: a
+  # verbatim copy of EVERY memory in the tenant's Graphiti group, as plain .md files under
+  # ~/.claude/graph/export/<tenant>/ (~/.claude/graph/export/ with no tenants), plus one git commit per
+  # run that changed anything in that directory's own git repo (the history only grows). It is a
+  # derived copy, safe to delete, and it holds everything the memories hold, secrets included. Off,
+  # the task is a stamped permanent skip: no child process, no directory, no git repo.
+  # graphiti_export: false
 
 # ── Log rotation (daemon `logs` task, every 22 h by default) ───────────────────────────────
 # Plain-text logs over max_mb are renamed to <name>.1.gz, older generations shift

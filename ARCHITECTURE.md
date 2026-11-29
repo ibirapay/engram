@@ -167,9 +167,10 @@ add-on's own: Rust reads, Python writes.
   The scripts live in `~/.claude/graph/` beside their own venv, `.env`, `state/` and the Neo4j data
   directory; core engram never imports them and the installer never recreates or deletes any of it.
 - **Daemon.** `task_graph` dispatches on the selection: graphiti runs the writer per tenant and store
-  and refreshes edited memories; sqlite runs `engram-native-graph-sync`. `export` (writes the group's
-  memories verbatim into `~/.claude/graph/export/<tenant>/`, a git repo with one commit per changing
-  run, then reports byte-exact round-trip drift) and `reconcile` (superseded-fact report) exist only under graphiti and are a
+  and refreshes edited memories; sqlite runs `engram-native-graph-sync`. `export` (opt-in: only with
+  `daemon.graphiti_export: true`; writes the group's memories verbatim into
+  `~/.claude/graph/export/<tenant>/`, a git repo with one commit per changing run, then reports
+  byte-exact round-trip drift against all of the tenant's stores) and `reconcile` (superseded-fact report) exist only under graphiti and are a
   permanent skip otherwise. Missing footprint or Neo4j down defers the task; it never falls back to
   another writer. `health` reports Neo4j.
 - **Authority and limits.** The `.md` store stays authoritative; the Graphiti graph is a rebuildable
@@ -305,7 +306,7 @@ A supervisor that runs tasks on independent cadences (a due-check against
 writer: `engram-native-graph-sync`, or `graph_sync.py --insert` under graphiti) ·
 `vector` (`vector_sync --insert`, when enabled) · `maintenance` (light pass + pipeline,
 gated) · `backup` · `curate` · `export` / `reconcile` (graphiti only: a silent permanent
-skip otherwise) · `logs` (daily rotation of `~/.claude/logs/*.log`,
+skip otherwise; `export` also needs `daemon.graphiti_export: true`) · `logs` (daily rotation of `~/.claude/logs/*.log`,
 `logs.max_mb`/`logs.keep`). Two shapes: **systemd** user timer (`--once`)
 or the **claude-only loop container** (`--loop`, `daemon/docker-compose.yml`).
 Respects `local_enabled` and the dry-run gates.
