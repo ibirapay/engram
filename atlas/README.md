@@ -56,7 +56,8 @@ the Pending page as unmeasured ("—", never a green "all clear"). A store no te
     writer state; for a graph that records only a sync time, the file's mtime).
   - **Incomplete**: the graph has a record of the memory but not its content (an
     interrupted sync or a missing episode); the next graph sync or
-    `graph_maint --reinsert-missing` repairs it. Pending does not count these.
+    `graph_maint --reinsert-missing` repairs it. On a graphiti install Pending does not
+    count these (the writer state calls them done); on sqlite it does (no sync marker).
   - **Unknown**: no tenant owns the store, or the graph could not be queried (the
     snapshot carries a warning for the second case).
 - Semantic similarity is not represented as evidence.

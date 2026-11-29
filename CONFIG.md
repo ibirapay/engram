@@ -275,9 +275,35 @@ unless memories, facts, embedded facts and triples all match) and set `addons.gr
 by the graphiti add-on (see below).
 
 The Atlas and `engram-app` config editors show the selected value as written (the
-environment is not part of it: they edit the file) and save it where the file keeps it: into
-`addons.graph` when the file already has that key, otherwise into `graph.backend` (a save
-never creates an `addons:` block). They still refuse to save anything but `sqlite`.
+environment is not part of it: they edit the file) and can change it:
+
+- The editor lists the graph add-ons (`graph_addons` in the Rust editor's response, `graphAddons`
+  in Atlas: name, summary, `compiled`, `selected`, `feature`). The value you send may be a name or a
+  legacy alias, and comes back as the canonical name when this build knows it.
+- **An unchanged selection** (the same value, or two spellings of one add-on, including an unknown
+  or unbuilt current value) saves, and no graph key is written, so every other field is saveable
+  on any box.
+- **A change** needs confirmation: validate returns `graph_switch: {from, to}` and `warnings`, and
+  save must carry `confirm_graph_switch` naming the target (Atlas shows a checkbox). The server
+  checks it after the revision check, so a request without it is a 400. An unknown target is
+  refused. A target that is not built and has no Cargo feature (`neo4j`) is refused ("not
+  available in this engram version"). A target that is not built but names a feature (`graphiti`
+  on a default build) is accepted with a warning: it takes effect after `install.sh` rebuilds with
+  that feature, and until then the graph leg is off.
+- **What is written**, on a change only: the key the readers use. `addons.graph` gets the canonical
+  name, and a non-default `graph.backend` already in the file is rewritten too, with the legacy
+  spelling (`sqlite`, `native`, `graphiti_compat`), so the two keys keep resolving equal. When the
+  file has no `addons.graph`, the legacy spelling goes into `graph.backend`. A save never creates
+  an `addons:` block, and never creates `graph.backend` when `addons.graph` is in use.
+- **Rust API down.** Atlas falls back to editing the file itself. It then accepts only an unchanged
+  selection (and writes no graph key) and answers a change with 400 "changing the graph add-on
+  needs the Rust API, which is unreachable". The select is disabled, with "restart engram-api to
+  change the graph add-on", when the API sends no `graph_addons` (the fallback, or a Rust API that
+  predates this).
+- A save changes only the selection. It moves no data between add-ons (see `engram-graph-to-sqlite`
+  above), and a change to a graph add-on that is not built takes effect only once `install.sh`
+  has rebuilt.
+
 `install.sh` warns about a legacy selection in an existing `engram.yaml` with the same
 wording; it ignores `ENGRAM_GRAPH_BACKEND`, which belongs to the services' environment, not
 the installer's. When the selected add-on is `graphiti` and the built `engram-app` has it, the
@@ -333,6 +359,59 @@ recall:
     max_facts: 6                 # 1-hop graph facts per injection
     timeout_ms: 2500             # per-leg HTTP budget
 ```
+
+### Graph views: Atlas, the API and the TUI
+
+Atlas, `engram_api.py` and `engram-tui.py` never open the graph. They run `engram-graph-query`
+(through `bin/engram_graph_query.py`), which answers for whichever add-on is selected, so their
+graph views work on a sqlite box and on a graphiti box. Design: ARCHITECTURE.md 4a-ter.
+
+- **Where the binary is.** `$ENGRAM_GRAPH_QUERY`, else `<ENGRAM_BIN or ~/.claude>/rust/engram-graph-query`;
+  nothing else is tried. Atlas loads the helper from `ENGRAM_BIN` only. If either is missing or
+  older than the helper, the view says so and `install.sh` is the fix (see below). There is no
+  fallback to reading `graph.db`.
+- **Scope.** Every read names stores, and each store is read as its owning tenant. A store no
+  tenant owns is not queried: it is `unknown` on the Atlas map and `graph_scope: false` on the
+  Pending page, with no warning. With no `tenants:` block every store is owned by the legacy tenant
+  and is queried.
+- **`GET /api/graph/stats`** (the one-store API and, through it, Atlas): `?scope=store` (the default)
+  is the active store, `{episodes, entities, facts, addon, scope: {tenant, slug, granularity}}`;
+  `?scope=all` sums every store on disk (`totals`, `stores`, `skipped`) and answers 503
+  `graph unavailable: <why>` when any store could not be asked, never a partial sum.
+  **Behaviour change:** the default used to be every store in the graph file, and is now one store.
+  On graphiti the count is the tenant's whole Graphiti group (`granularity: tenant`), live facts only.
+  `?scope=all` restores a whole-install total, with `entities` summed per store (sqlite) or per tenant
+  (graphiti) and rows no tenant owns left out. `GET /api/graph/neighbors` is scoped the same way
+  (on graphiti: live edges of the tenant's group, at most 50, ordered). `/api/health` reports the
+  selected add-on name under `graph` (it was the literal `sqlite`); it has no `neo4j` key.
+- **Atlas memory-map coverage** is `indexed`, `unindexed`, `stale` (edited since the sync: the file's
+  sha256 against the writer state, or its mtime against the sync time where only that is recorded),
+  `incomplete` and `unknown`. `incomplete` means the graph has a record of the memory but not its
+  content: on graphiti an episode the writer's state calls done but the group lacks (`graph_maint
+  --reinsert-missing` repairs it), on sqlite a memory row without its sync marker. **Change:** on
+  sqlite that row used to be drawn `stale`. On the Pending page a graphiti `incomplete` file is not
+  counted as pending (the state calls it done); a sqlite one is, because it has no marker.
+  `unknown` means no tenant owns the store or the graph could not be asked (the snapshot then carries
+  a warning). The stale count is live for every store; where neither a sha nor a sync time is
+  recorded it is reported as `stale_unmeasured` and never counted as stale.
+- **Time budgets.** The map's graph read has the snapshot's 15 s cache. The Pending page's read has a
+  4 s budget and a 15 s cache, so its 5 s poll asks the graph at most once per 15 s. The TUI's has
+  3 s. The binary's own budget is `--timeout-ms` (default 10 000); on graphiti each request
+  also keeps `recall.timeout_ms` (floor 250 ms, default 15 000). Neo4j down, or a request over
+  budget, is a warning and `unknown` coverage, never a zero.
+- **The TUI** reads the active store: `N memories, E entities, F facts (<addon> graph[, tenant-wide])`.
+  An installed `engram_tenant.py` that predates `pinned_slug` makes it exit with instructions when
+  `engram.env` pins a store, instead of a traceback; re-run `install.sh`.
+- **Atlas is deployed by hand.** `install.sh` does not install, build or restart it. Atlas serves
+  only the `atlas/dist` of the checkout whose `atlas_api.py` the unit runs (the unit's `ENGRAM_UI_DIR`
+  is overridden). The installer warns, and changes nothing, when an `engram-*.service` unit runs an
+  `atlas_api.py` outside this checkout's `atlas/`, or when `atlas/dist/index.html` is missing: repoint
+  `ExecStart` (keep its `ENGRAM_BIN` and `ENGRAM_GRAPH` lines), run `cd atlas && npm ci && npm run build`,
+  `systemctl daemon-reload`, restart the unit, and reload open browser tabs.
+- **Upgrade order.** `install.sh` places the Python files before the Rust binaries; a Python helper
+  that finds an older binary says "re-run install.sh" and answers nothing, so the views are
+  unavailable rather than wrong. After an install, restart `engram-api` first (a running pre-2.0 API
+  accepts a graph-add-on change with no confirmation), then Atlas.
 
 ### The graphiti add-on
 
@@ -481,8 +560,7 @@ registry row, `install.sh` and the daemon each repeat.
   `graph.neo4j_uri`). The daemon never falls back to `sys.executable` or the SQLite sync.
 - `health` adds `neo4j: true|false` when graphiti is selected.
 
-**Not covered.** The Atlas and `engram_api.py` read `graph.db`, so their graph views are empty on a
-graphiti box. `engram-graph-to-sqlite` is never the answer for a Graphiti graph (it copies only
+**Not covered.** `engram-graph-to-sqlite` is never the answer for a Graphiti graph (it copies only
 native `Engram*` graphs). The installer does not edit an existing `engram.yaml`, an existing
 `~/.claude.json` or any Hermes profile. The opt-in live tests (`tests/test_graphiti_live.py`,
 `crates/engram-graph/tests/graphiti_live.rs`, workflow `graphiti-live.yml`) need a throwaway Neo4j

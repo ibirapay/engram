@@ -138,8 +138,8 @@ Local carries merged on top of upstream 1.9.2.
     graphiti. `hermes_register` matches a whole server name (a substring match let `engram` hide behind
     an existing `engram-graph`).
   - **Not done here.** Atlas and `engram_api.py` still read `graph.db`, so their graph views are empty
-    on a graphiti box. `engram-graph-to-sqlite` is never advised for a Graphiti graph. The installer
-    never edits an existing `engram.yaml`.
+    on a graphiti box (done in "The Python seam" below). `engram-graph-to-sqlite` is never advised for a
+    Graphiti graph. The installer never edits an existing `engram.yaml`.
   - **CI and tests.** Matrix legs `graphiti` and `default + graphiti` (clippy, tests, no new
     dependency, a partly enabled feature must not compile, the row follows the feature); an opt-in
     workflow `graphiti-live.yml` runs the writer, recall, MCP tools and the Rust reads against a throwaway
@@ -151,6 +151,90 @@ Local carries merged on top of upstream 1.9.2.
     restored graph tests (`test_graph_sync_state.py` now resolves the modules from the checkout and skips
     only when a third-party package is missing). Docs: CONFIG.md "The graphiti add-on", ARCHITECTURE.md
     4a-bis, README.
+- **The Python seam: Atlas, the one-store API and the TUI read the graph through `engram-graph-query`
+  (every graph add-on, scoped by tenant and store).** They used to open `graph.db` with their own SQL.
+  None of it filtered by tenant (`engram_api.py` counted the whole file, Atlas filtered by slug only, the
+  TUI not at all), and on a graphiti box all of it was empty. They now run one Rust binary through one
+  stdlib helper, so there is a single implementation of the scoped reads. Design and the contract:
+  ARCHITECTURE.md 4a-ter; behaviour and operator notes: CONFIG.md "Graph views: Atlas, the API and the
+  TUI" and "Add-ons".
+  - **`engram-graph-query`** (shipped by every build, installed with the other binaries): `stats`,
+    `neighbors`, `synced-files` and `evidence` for stores the caller names with a repeatable
+    `--slug=<s>`, each read as the tenant that owns it, as one JSON document with `contract: 1`
+    (`tests/fixtures/graph_query_docs.json` pins it on both sides). Exit 0 all rows ok; 2 unusable
+    invocation; 3 the selected add-on cannot answer (a graphiti selection in a build without the feature
+    is exit 3 with the not-built hint); 4 a row failed. `--tenant` is a cross-check only and has no
+    `ENGRAM_TENANT` binding, so a multi-tenant call is never narrowed by the environment. `--timeout-ms`
+    (default 10 000) bounds the whole call. A sqlite install with no `graph.db` answers empty and creates
+    nothing.
+  - **`GraphClient`** gains `stats`, `neighbors`, `synced_files`, `pending_count` and `evidence` for both
+    add-ons, and `GraphRead::evidence` with the new capability `evidence` (graphiti now lists 10
+    capabilities when built). Graphiti evidence reads the writer's done map and asks Neo4j with two
+    statements per tenant, however many stores it owns, scoped by `group_id` and never by slug.
+  - **`bin/engram_graph_query.py`** (stdlib, Python 3.9): finds the binary at `$ENGRAM_GRAPH_QUERY`, else
+    `<ENGRAM_BIN or ~/.claude>/rust/engram-graph-query`, sets `ENGRAM_BIN` for the child when the parent
+    has none, and turns every failure (no binary, a binary older than the helper, a crash, a timeout,
+    non-JSON, a contract mismatch) into an explicit exception. Nothing falls back to reading `graph.db`.
+  - **`/api/graph/stats` and `/api/graph/neighbors` are scoped (behaviour change).** The default is the
+    active store, not the whole file; `?scope=all` sums every store on disk and answers 503 rather than a
+    partial sum when any store cannot be asked. On graphiti the default is the tenant's whole group
+    (`scope.granularity: tenant`, live facts only) and neighbours are live edges of that group, at most
+    50. `/api/health` reports the selected add-on under `graph` and has no `neo4j` key.
+  - **Atlas shows per-store coverage for every store a tenant owns**, not the one store `engram.env`
+    pins (`_graph_project` and its `-root` fallback are gone, so an installed `engram_tenant.py` without
+    `pinned_slug` no longer matters). Stores no tenant owns are `unknown` with no warning. A new
+    `incomplete` status marks a memory the graph records but does not hold, and **a sqlite memory row
+    without its sync marker is now `incomplete`, where it was `stale`**, so `stale` means edited since the
+    sync on both pages. Stale is live for every store (sha256 against the per-store writer state);
+    where nothing is recorded it is `stale_unmeasured`, never stale. Shared-entity edges stay inside one
+    store. Pending makes one `synced-files` call per 15 s. A graph that cannot be asked is a warning and
+    `unknown`/unmeasured, never zero. The System card reads `Graph · <add-on>` from `?scope=all`; its
+    numbers on a graphiti box are per-tenant live-fact totals, not the old whole-database card.
+  - **The TUI** reads the active store through the helper with a 3 s budget (`N memories, E entities, F
+    facts (<addon> graph[, tenant-wide])`) and exits with instructions, instead of a traceback, when an
+    installed `engram_tenant.py` predates `pinned_slug` and `engram.env` pins a store.
+  - **The config editors can switch the graph add-on.** The Rust editor and Atlas list the add-ons; an
+    unchanged selection saves and writes no graph key (so every other field saves on a graphiti box); a
+    change needs `confirm_graph_switch` naming the target, checked server-side, and writes only the key in
+    use (`addons.graph` canonical, or `graph.backend` in its legacy spelling, kept equal when both exist;
+    `addons.graph` is never created). `neo4j` is refused until it has a feature; `graphiti` on a build
+    without the feature is accepted with a warning that it takes effect after `install.sh` rebuilds. The
+    Python fallback (Rust API down) saves an unchanged selection only. Restart `engram-api` after an
+    install: a running pre-2.0 API accepts a change with no confirmation.
+  - **`engram.env` refuses assignments to shell-reserved variables** (`UID`, `EUID`, `PPID`,
+    `SHELLOPTS`, `BASHOPTS`, `BASH_VERSINFO`, `POSIXLY_CORRECT`) in Python and Rust, so the file is
+    unsupported like any other out-of-grammar one; the first six abort a `set -e` shell that sources
+    it and the last switches it to POSIX mode. A bare `export UID` stays supported. `install.sh` checks
+    an existing `engram.env` before it places any file and exits 1 naming the line.
+  - **Installer.** `engram-graph-query` joins the installed binaries. `install.sh` now warns (and
+    changes nothing) when an `engram-*.service` unit runs an `atlas_api.py` outside this checkout's
+    `atlas/`, or this checkout has no `atlas/dist/index.html`: Atlas serves only its own checkout's
+    bundle and nothing builds, places or restarts it.
+  - **Deviations (from the plan and from earlier designs).** No stdlib `sqlite3` fast path (a spawn
+    is about 11 ms; a second copy of the scoped SQL is what the unscoped reads were). `--slug` is
+    repeatable instead of one scope per call, and each slug resolves to its owning tenant. A missing
+    SQLite graph answers empty instead of an error. Unlike the other eight binaries, `--tenant` has no
+    `ENGRAM_TENANT` binding. Phase-2 section 1.6 ("Atlas must not spawn a process per request"): Atlas
+    still resolves the selection with the pure functions, but its graph reads spawn the binary, once per
+    snapshot cache miss and at most once per 15 s for Pending. Phase-2 section 9 ("editors accept all
+    three add-ons"): neo4j is refused until phase 7 gives its row a feature. Not added: a
+    `pending-count` verb, an `info` verb, an HTTP route for add-ons, a `neo4j` key in `/api/health`.
+    Also: Pending gains per-store `graph_known`, `graph_unknown_stores` in the totals and each tenant
+    rollup, and `stale_unmeasured`; the Python fallback shows canonical add-on names; the installer's
+    `engram.env` check embeds a short Python call to `engram_tenant.parse_env_pin`.
+  - **Known limits.** A synchronous SQLite call cannot be interrupted by the budget: the 5 s busy
+    timeout and the helper's subprocess timeout bound it. Graphiti evidence scans the group's live
+    edges once per tenant, a cost not measured on a large graph; a graph too big for the budget
+    degrades to `unknown` plus a warning. An open browser tab keeps the old bundle until reloaded. The
+    UI service must be able to execute `rust/engram-graph-query` (SELinux labels were not checked).
+    A guarded `import engram_graph_query` in the TUI can pick up a checkout's helper when run from a
+    checkout.
+  - **Tests.** `tests/test_graph_query_helper.py`, `tests/test_graph_query_cli.sh`,
+    `tests/test_api_graph_scope.py`, `tests/test_atlas_graph_coverage.py`, `tests/test_tui_graph.py`,
+    `tests/test_addons_config.py`, `tests/test_engram_env_pin_readers.py`,
+    `tests/test_engram_env_pins.py`, `tests/test_install_env_reserved.sh`,
+    `tests/test_install_rust_build.sh`, `crates/engram-app/tests/graph_query_cli.rs` and the new
+    `engram-graph`, `engram-addons` and `engram-app` unit tests.
 - **`install.sh` builds the Rust binaries before it places any file, and a failed build stops
   the install.** It used to build after the engine was copied and only warn on failure, so a
   box whose build failed (for example the `engram-embed` link, below) kept every old Rust binary

@@ -159,8 +159,13 @@ def main():
                    and "only graph add-on built into this engram today" not in doc)
     check_true("CONFIG.md no longer says the neo4j_* keys are read only by the copy tool",
                "read only by that command" not in config_f)
-    check_true("README no longer says the graph is always graph.db",
-               "Atlas graph views read `graph.db`" in readme_f)
+    check_true("README says Atlas, the API and the TUI read the graph through engram-graph-query",
+               "Atlas graph views read `graph.db`" not in readme_f
+               and "through `engram-graph-query`" in readme_f)
+    check_true("CONFIG.md and ARCHITECTURE.md no longer say Atlas and the API read graph.db",
+               "Atlas and `engram_api.py` read `graph.db`" not in config_f
+               and "Atlas and\n  `engram_api.py` still read `graph.db`" not in arch_f
+               and "still read `graph.db`" not in arch_f)
 
     if FAILURES:
         print("FAIL")
