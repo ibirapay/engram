@@ -119,7 +119,7 @@ jobs:
       # (Codex flag wiring) and SKIPs unless they are built.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked -p engram-app --bin engram-mcp --bin engram-recall-hook
+      - run: cargo build --locked -p engram-app --bin engram-mcp --bin engram-recall-hook --bin engram-graph-query
       - run: bash tests/run_all.sh --python
 
   portability:
@@ -135,10 +135,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the shipped binaries
         run: cargo build --release --locked -p engram-app --bins
-      - name: Assert all ten shipped binaries were built
+      - name: Assert all eleven shipped binaries were built
         run: |
           set -euo pipefail
-          for b in engram-app engram-embed engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall-hook engram-recall engram-wiki-index; do
+          for b in engram-app engram-embed engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall-hook engram-recall engram-wiki-index; do
             test -x "target/release/$b" || { echo "::error::target/release/$b was not built"; exit 1; }
           done
       - name: The add-on registry is reachable from the shipped binary

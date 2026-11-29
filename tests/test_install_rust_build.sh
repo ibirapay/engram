@@ -40,7 +40,7 @@ BIN="$T/bin"; mkdir -p "$BIN"
 
 # ── the cargo stub ────────────────────────────────────────────────────────────
 # Appends its arguments to $CARGO_LOG. Exits $STUB_CARGO_RC (default 0). On success it
-# "builds" the nine always-built binaries into $CARGO_TARGET_DIR/release, plus
+# "builds" the ten always-built binaries into $CARGO_TARGET_DIR/release, plus
 # engram-embed only when --features embed-onnx was passed (as the real manifest does).
 cat > "$BIN/cargo" <<'STUB'
 #!/usr/bin/env bash
@@ -51,7 +51,7 @@ if [[ "${STUB_CARGO_RC:-0}" != 0 ]]; then
   exit "$STUB_CARGO_RC"
 fi
 out="${CARGO_TARGET_DIR:?}/release"; mkdir -p "$out"
-for b in engram-app engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp \
+for b in engram-app engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp \
          engram-native-graph-sync engram-recall engram-recall-hook engram-wiki-index; do
   printf 'BUILT\n' > "$out/$b"; chmod 755 "$out/$b"
 done
@@ -194,6 +194,7 @@ if run_install def --; then ok "default build installs"; else bad "default insta
 [[ "$(log def)" == "build --release -q -p engram-app --bins --no-default-features" ]] \
     && ok "fresh install builds with --no-default-features and no --features" || bad "default args: $(log def)"
 [[ -x "$(cl def)/rust/engram-app" ]] && ok "engram-app is installed from the build" || bad "engram-app not installed"
+[[ -x "$(cl def)/rust/engram-graph-query" ]] && ok "engram-graph-query is installed from the build" || bad "engram-graph-query not installed"
 [[ ! -e "$(cl def)/rust/engram-embed" ]] && ok "a stale target/release/engram-embed is not installed" \
     || bad "installed a stale engram-embed"
 

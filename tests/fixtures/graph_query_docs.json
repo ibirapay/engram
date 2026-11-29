@@ -1,0 +1,820 @@
+{
+ "doc": "Golden documents of engram-graph-query (the graph kind's out-of-process contract, engram_addons::graph::GRAPH_CONTRACT_VERSION; any bump of that constant must update this file and `contract` below). Rust produces every case: runner 'cli' is the real binary over a SQLite graph built by crates/engram-app/tests/graph_query_cli.rs (`<config>` in a string stands for the temp config path, a numeric synced_at is pinned to 1700000000, `world: empty` means no graph.db, `config` names tenants|neo4j|missing); runner 'graphiti' is the binary's unit tests over a fake Cypher endpoint and writer state (feature graphiti); runner 'unit' is a document built in the binary's unit tests. The Python helper parses every document. argv is what follows `engram-graph-query --config <cfg>`. Tenancy: homelab owns -root and -srv-a, bbhost owns -srv-b. The sqlite world: homelab/-root a.md (synced) and b.md (never committed), homelab/-srv-a c.md, bbhost/-srv-b d.md; each file has one triple 'Traefik hosts <file>'. The graphiti world: -root done {a.md: ep-1, b.md: ep-2} with sync shas aaa and bbb, -srv-a done {c.md: ep-3}, episodes ep-1 and ep-3 exist in group homelab, group counts homelab 3/7/5 and bbhost 1/2/1. Row keys per verb: stats `stats`, neighbors `entity` and `edges`, synced-files and evidence `files`; stats documents carry `totals`; error documents carry `error: {kind, message}` and exit 2 (usage, config, tenant), 3 (addon_unavailable, unsupported) or 4 (a row kind: unowned_store, foreign_slug, invalid_slug, backend, timeout, contract); the top-level error of an exit-4 document repeats the first failed row's kind.",
+ "contract": 1,
+ "cases": [
+  {
+   "name": "sqlite stats",
+   "runner": "cli",
+   "addon": "sqlite",
+   "argv": [
+    "stats",
+    "--slug=-root",
+    "--slug=-srv-a",
+    "--slug=-srv-b"
+   ],
+   "exit": 0,
+   "document": {
+    "addon": "sqlite",
+    "contract": 1,
+    "granularity": "slug",
+    "ok": true,
+    "rows": [
+     {
+      "group": "homelab",
+      "ok": true,
+      "slug": "-root",
+      "stats": {
+       "entities": 3,
+       "episodes": 2,
+       "facts": 2
+      },
+      "tenant": "homelab"
+     },
+     {
+      "group": "homelab",
+      "ok": true,
+      "slug": "-srv-a",
+      "stats": {
+       "entities": 2,
+       "episodes": 1,
+       "facts": 1
+      },
+      "tenant": "homelab"
+     },
+     {
+      "group": "bbhost",
+      "ok": true,
+      "slug": "-srv-b",
+      "stats": {
+       "entities": 2,
+       "episodes": 1,
+       "facts": 1
+      },
+      "tenant": "bbhost"
+     }
+    ],
+    "tool": "engram-graph-query",
+    "totals": {
+     "entities": 7,
+     "episodes": 4,
+     "facts": 4
+    },
+    "verb": "stats"
+   }
+  },
+  {
+   "name": "sqlite neighbors",
+   "runner": "cli",
+   "addon": "sqlite",
+   "argv": [
+    "neighbors",
+    "--slug=-root",
+    "--slug=-srv-b",
+    "--entity=traefik"
+   ],
+   "exit": 0,
+   "document": {
+    "addon": "sqlite",
+    "contract": 1,
+    "granularity": "slug",
+    "ok": true,
+    "rows": [
+     {
+      "edges": [
+       {
+        "fact": "Traefik hosts a.md",
+        "other": "a.md",
+        "rel": "hosts"
+       },
+       {
+        "fact": "Traefik hosts b.md",
+        "other": "b.md",
+        "rel": "hosts"
+       }
+      ],
+      "entity": "traefik",
+      "group": "homelab",
+      "ok": true,
+      "slug": "-root",
+      "tenant": "homelab"
+     },
+     {
+      "edges": [
+       {
+        "fact": "Traefik hosts d.md",
+        "other": "d.md",
+        "rel": "hosts"
+       }
+      ],
+      "entity": "traefik",
+      "group": "bbhost",
+      "ok": true,
+      "slug": "-srv-b",
+      "tenant": "bbhost"
+     }
+    ],
+    "tool": "engram-graph-query",
+    "verb": "neighbors"
+   }
+  },
+  {
+   "name": "sqlite synced-files",
+   "runner": "cli",
+   "addon": "sqlite",
+   "argv": [
+    "synced-files",
+    "--slug=-root",
+    "--slug=-srv-a"
+   ],
+   "exit": 0,
+   "document": {
+    "addon": "sqlite",
+    "contract": 1,
+    "granularity": "slug",
+    "ok": true,
+    "rows": [
+     {
+      "files": [
+       {
+        "file": "a.md",
+        "synced_at": 1700000000
+       }
+      ],
+      "group": "homelab",
+      "ok": true,
+      "slug": "-root",
+      "tenant": "homelab"
+     },
+     {
+      "files": [
+       {
+        "file": "c.md",
+        "synced_at": 1700000000
+       }
+      ],
+      "group": "homelab",
+      "ok": true,
+      "slug": "-srv-a",
+      "tenant": "homelab"
+     }
+    ],
+    "tool": "engram-graph-query",
+    "verb": "synced-files"
+   }
+  },
+  {
+   "name": "sqlite evidence",
+   "runner": "cli",
+   "addon": "sqlite",
+   "argv": [
+    "evidence",
+    "--slug=-root",
+    "--slug=-srv-b"
+   ],
+   "exit": 0,
+   "document": {
+    "addon": "sqlite",
+    "contract": 1,
+    "granularity": "slug",
+    "ok": true,
+    "rows": [
+     {
+      "files": [
+       {
+        "entities": [
+         "Traefik",
+         "a.md"
+        ],
+        "file": "a.md",
+        "state": "indexed",
+        "synced_at": 1700000000
+       },
+       {
+        "entities": [
+         "Traefik",
+         "b.md"
+        ],
+        "file": "b.md",
+        "state": "partial",
+        "synced_at": null
+       }
+      ],
+      "group": "homelab",
+      "ok": true,
+      "slug": "-root",
+      "tenant": "homelab"
+     },
+     {
+      "files": [
+       {
+        "entities": [
+         "Traefik",
+         "d.md"
+        ],
+        "file": "d.md",
+        "state": "indexed",
+        "synced_at": 1700000000
+       }
+      ],
+      "group": "bbhost",
+      "ok": true,
+      "slug": "-srv-b",
+      "tenant": "bbhost"
+     }
+    ],
+    "tool": "engram-graph-query",
+    "verb": "evidence"
+   }
+  },
+  {
+   "name": "sqlite stats without a graph.db",
+   "runner": "cli",
+   "addon": "sqlite",
+   "world": "empty",
+   "argv": [
+    "stats",
+    "--slug=-root",
+    "--slug=-srv-b"
+   ],
+   "exit": 0,
+   "document": {
+    "addon": "sqlite",
+    "contract": 1,
+    "granularity": "slug",
+    "ok": true,
+    "rows": [
+     {
+      "group": "homelab",
+      "ok": true,
+      "slug": "-root",
+      "stats": {
+       "entities": 0,
+       "episodes": 0,
+       "facts": 0
+      },
+      "tenant": "homelab"
+     },
+     {
+      "group": "bbhost",
+      "ok": true,
+      "slug": "-srv-b",
+      "stats": {
+       "entities": 0,
+       "episodes": 0,
+       "facts": 0
+      },
+      "tenant": "bbhost"
+     }
+    ],
+    "tool": "engram-graph-query",
+    "totals": {
+     "entities": 0,
+     "episodes": 0,
+     "facts": 0
+    },
+    "verb": "stats"
+   }
+  },
+  {
+   "name": "rows that failed",
+   "runner": "cli",
+   "addon": "sqlite",
+   "argv": [
+    "stats",
+    "--slug=-root",
+    "--slug=-nobody",
+    "--slug=a/b"
+   ],
+   "exit": 4,
+   "document": {
+    "addon": "sqlite",
+    "contract": 1,
+    "error": {
+     "kind": "unowned_store",
+     "message": "2 of 3 rows failed; first, -nobody: no tenant owns memory store '-nobody', so there is no identity to act as here; add it to a tenant's `slugs:` in engram.yaml (tenants: bbhost, homelab) or pass --tenant explicitly"
+    },
+    "granularity": "slug",
+    "ok": false,
+    "rows": [
+     {
+      "group": "homelab",
+      "ok": true,
+      "slug": "-root",
+      "stats": {
+       "entities": 3,
+       "episodes": 2,
+       "facts": 2
+      },
+      "tenant": "homelab"
+     },
+     {
+      "error": {
+       "kind": "unowned_store",
+       "message": "no tenant owns memory store '-nobody', so there is no identity to act as here; add it to a tenant's `slugs:` in engram.yaml (tenants: bbhost, homelab) or pass --tenant explicitly"
+      },
+      "group": null,
+      "ok": false,
+      "slug": "-nobody",
+      "tenant": null
+     },
+     {
+      "error": {
+       "kind": "invalid_slug",
+       "message": "memory store 'a/b' is not a single directory name"
+      },
+      "group": null,
+      "ok": false,
+      "slug": "a/b",
+      "tenant": null
+     }
+    ],
+    "tool": "engram-graph-query",
+    "totals": {
+     "entities": 3,
+     "episodes": 2,
+     "facts": 2
+    },
+    "verb": "stats"
+   }
+  },
+  {
+   "name": "foreign slug",
+   "runner": "cli",
+   "addon": "sqlite",
+   "argv": [
+    "stats",
+    "--tenant=homelab",
+    "--slug=-root",
+    "--slug=-srv-b"
+   ],
+   "exit": 4,
+   "document": {
+    "addon": "sqlite",
+    "contract": 1,
+    "error": {
+     "kind": "foreign_slug",
+     "message": "1 of 2 rows failed; first, -srv-b: tenant 'homelab' does not own memory store '-srv-b'; it belongs to another identity"
+    },
+    "granularity": "slug",
+    "ok": false,
+    "rows": [
+     {
+      "group": "homelab",
+      "ok": true,
+      "slug": "-root",
+      "stats": {
+       "entities": 3,
+       "episodes": 2,
+       "facts": 2
+      },
+      "tenant": "homelab"
+     },
+     {
+      "error": {
+       "kind": "foreign_slug",
+       "message": "tenant 'homelab' does not own memory store '-srv-b'; it belongs to another identity"
+      },
+      "group": null,
+      "ok": false,
+      "slug": "-srv-b",
+      "tenant": null
+     }
+    ],
+    "tool": "engram-graph-query",
+    "totals": {
+     "entities": 3,
+     "episodes": 2,
+     "facts": 2
+    },
+    "verb": "stats"
+   }
+  },
+  {
+   "name": "unknown tenant",
+   "runner": "cli",
+   "addon": null,
+   "argv": [
+    "stats",
+    "--tenant=nobody",
+    "--slug=-root"
+   ],
+   "exit": 2,
+   "document": {
+    "contract": 1,
+    "error": {
+     "kind": "tenant",
+     "message": "unknown tenant 'nobody'; configured tenants are bbhost, homelab"
+    },
+    "ok": false,
+    "tool": "engram-graph-query",
+    "verb": "stats"
+   }
+  },
+  {
+   "name": "config does not load",
+   "runner": "cli",
+   "addon": null,
+   "config": "missing",
+   "argv": [
+    "stats",
+    "--slug=-root"
+   ],
+   "exit": 2,
+   "document": {
+    "contract": 1,
+    "error": {
+     "kind": "config",
+     "message": "cannot load <config>: could not read config: No such file or directory (os error 2)"
+    },
+    "ok": false,
+    "tool": "engram-graph-query",
+    "verb": "stats"
+   }
+  },
+  {
+   "name": "add-on not built",
+   "runner": "cli",
+   "addon": "neo4j",
+   "config": "neo4j",
+   "argv": [
+    "evidence",
+    "--slug=-root"
+   ],
+   "exit": 3,
+   "document": {
+    "addon": "neo4j",
+    "contract": 1,
+    "error": {
+     "kind": "addon_unavailable",
+     "message": "graph add-on 'neo4j' is not built into this engram; copy it once with `engram-graph-to-sqlite`, then set addons.graph: sqlite"
+    },
+    "ok": false,
+    "tool": "engram-graph-query",
+    "verb": "evidence"
+   }
+  },
+  {
+   "name": "graphiti stats",
+   "runner": "graphiti",
+   "addon": "graphiti",
+   "argv": [
+    "stats",
+    "--slug=-root",
+    "--slug=-srv-a",
+    "--slug=-srv-b"
+   ],
+   "exit": 0,
+   "document": {
+    "contract": 1,
+    "tool": "engram-graph-query",
+    "verb": "stats",
+    "ok": true,
+    "addon": "graphiti",
+    "granularity": "tenant",
+    "rows": [
+     {
+      "slug": "-root",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": true,
+      "stats": {
+       "episodes": 3,
+       "entities": 7,
+       "facts": 5
+      }
+     },
+     {
+      "slug": "-srv-a",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": true,
+      "stats": {
+       "episodes": 3,
+       "entities": 7,
+       "facts": 5
+      }
+     },
+     {
+      "slug": "-srv-b",
+      "tenant": "bbhost",
+      "group": "bbhost",
+      "ok": true,
+      "stats": {
+       "episodes": 1,
+       "entities": 2,
+       "facts": 1
+      }
+     }
+    ],
+    "totals": {
+     "episodes": 4,
+     "entities": 9,
+     "facts": 6
+    }
+   }
+  },
+  {
+   "name": "graphiti neighbors",
+   "runner": "graphiti",
+   "addon": "graphiti",
+   "argv": [
+    "neighbors",
+    "--slug=-root",
+    "--slug=-srv-a",
+    "--entity=traefik"
+   ],
+   "exit": 0,
+   "document": {
+    "contract": 1,
+    "tool": "engram-graph-query",
+    "verb": "neighbors",
+    "ok": true,
+    "addon": "graphiti",
+    "granularity": "tenant",
+    "rows": [
+     {
+      "slug": "-root",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": true,
+      "entity": "traefik",
+      "edges": [
+       {
+        "rel": "hosts",
+        "other": "gateway",
+        "fact": "Traefik hosts gateway"
+       }
+      ]
+     },
+     {
+      "slug": "-srv-a",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": true,
+      "entity": "traefik",
+      "edges": [
+       {
+        "rel": "hosts",
+        "other": "gateway",
+        "fact": "Traefik hosts gateway"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "graphiti synced-files",
+   "runner": "graphiti",
+   "addon": "graphiti",
+   "argv": [
+    "synced-files",
+    "--slug=-root",
+    "--slug=-srv-a"
+   ],
+   "exit": 0,
+   "document": {
+    "contract": 1,
+    "tool": "engram-graph-query",
+    "verb": "synced-files",
+    "ok": true,
+    "addon": "graphiti",
+    "granularity": "slug",
+    "rows": [
+     {
+      "slug": "-root",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": true,
+      "files": [
+       {
+        "file": "a.md",
+        "synced_at": null,
+        "content_sha256": "aaa"
+       },
+       {
+        "file": "b.md",
+        "synced_at": null,
+        "content_sha256": "bbb"
+       }
+      ]
+     },
+     {
+      "slug": "-srv-a",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": true,
+      "files": [
+       {
+        "file": "c.md",
+        "synced_at": null
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "graphiti evidence",
+   "runner": "graphiti",
+   "addon": "graphiti",
+   "argv": [
+    "evidence",
+    "--slug=-root",
+    "--slug=-srv-a"
+   ],
+   "exit": 0,
+   "document": {
+    "contract": 1,
+    "tool": "engram-graph-query",
+    "verb": "evidence",
+    "ok": true,
+    "addon": "graphiti",
+    "granularity": "slug",
+    "rows": [
+     {
+      "slug": "-root",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": true,
+      "files": [
+       {
+        "file": "a.md",
+        "state": "indexed",
+        "entities": [
+         "Traefik",
+         "Unbound",
+         "gateway"
+        ],
+        "synced_at": null,
+        "content_sha256": "aaa"
+       },
+       {
+        "file": "b.md",
+        "state": "partial",
+        "entities": [],
+        "synced_at": null,
+        "content_sha256": "bbb"
+       }
+      ]
+     },
+     {
+      "slug": "-srv-a",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": true,
+      "files": [
+       {
+        "file": "c.md",
+        "state": "indexed",
+        "entities": [
+         "Traefik",
+         "Unbound"
+        ],
+        "synced_at": null
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "usage error",
+   "runner": "unit",
+   "addon": null,
+   "exit": 2,
+   "document": {
+    "contract": 1,
+    "tool": "engram-graph-query",
+    "verb": null,
+    "ok": false,
+    "error": {
+     "kind": "usage",
+     "message": "error: the following required arguments were not provided:\n  --slug <SLUGS>\n\nUsage: engram-graph-query stats --slug <SLUGS>"
+    }
+   }
+  },
+  {
+   "name": "verb unsupported",
+   "runner": "unit",
+   "addon": "neo4j",
+   "exit": 3,
+   "document": {
+    "contract": 1,
+    "tool": "engram-graph-query",
+    "verb": "evidence",
+    "ok": false,
+    "addon": "neo4j",
+    "error": {
+     "kind": "unsupported",
+     "message": "graph add-on 'neo4j' does not support evidence"
+    }
+   }
+  },
+  {
+   "name": "backend rows",
+   "runner": "unit",
+   "addon": "graphiti",
+   "exit": 4,
+   "document": {
+    "contract": 1,
+    "tool": "engram-graph-query",
+    "verb": "stats",
+    "ok": false,
+    "addon": "graphiti",
+    "granularity": "tenant",
+    "rows": [
+     {
+      "slug": "-root",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": false,
+      "error": {
+       "kind": "backend",
+       "message": "no Neo4j password (set NEO4J_PASSWORD or <graph dir>/.env)"
+      }
+     },
+     {
+      "slug": "-srv-b",
+      "tenant": "bbhost",
+      "group": "bbhost",
+      "ok": false,
+      "error": {
+       "kind": "backend",
+       "message": "no Neo4j password (set NEO4J_PASSWORD or <graph dir>/.env)"
+      }
+     }
+    ],
+    "totals": {
+     "episodes": 0,
+     "entities": 0,
+     "facts": 0
+    },
+    "error": {
+     "kind": "backend",
+     "message": "2 of 2 rows failed; first, -root: no Neo4j password (set NEO4J_PASSWORD or <graph dir>/.env)"
+    }
+   }
+  },
+  {
+   "name": "timeout row",
+   "runner": "unit",
+   "addon": "sqlite",
+   "exit": 4,
+   "document": {
+    "contract": 1,
+    "tool": "engram-graph-query",
+    "verb": "synced-files",
+    "ok": false,
+    "addon": "sqlite",
+    "granularity": "slug",
+    "rows": [
+     {
+      "slug": "-root",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": false,
+      "error": {
+       "kind": "timeout",
+       "message": "the graph did not answer within the 0 ms budget"
+      }
+     }
+    ],
+    "error": {
+     "kind": "timeout",
+     "message": "1 of 1 rows failed; first, -root: the graph did not answer within the 0 ms budget"
+    }
+   }
+  },
+  {
+   "name": "contract row",
+   "runner": "unit",
+   "addon": "graphiti",
+   "exit": 4,
+   "document": {
+    "contract": 1,
+    "tool": "engram-graph-query",
+    "verb": "evidence",
+    "ok": false,
+    "addon": "graphiti",
+    "granularity": "slug",
+    "rows": [
+     {
+      "slug": "-root",
+      "tenant": "homelab",
+      "group": "homelab",
+      "ok": false,
+      "error": {
+       "kind": "contract",
+       "message": "graph add-on 'graphiti' replied with contract 2, but this engram expects 1; the add-on's scripts and this binary are out of step, re-run install.sh"
+      }
+     }
+    ],
+    "error": {
+     "kind": "contract",
+     "message": "1 of 1 rows failed; first, -root: graph add-on 'graphiti' replied with contract 2, but this engram expects 1; the add-on's scripts and this binary are out of step, re-run install.sh"
+    }
+   }
+  }
+ ]
+}
