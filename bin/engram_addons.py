@@ -254,6 +254,11 @@ def _tenants(cfg) -> dict:
     return tenants if isinstance(tenants, dict) else {}
 
 
+def wiki_vaults(cfg) -> list:
+    """Sorted names of the tenants that declare a vault, whatever the mode says."""
+    return sorted(str(name) for name, tenant in _tenants(cfg).items() if _has_vault(tenant))
+
+
 def wiki_tenants(cfg) -> list:
     """Sorted names of the tenants the wiki is on for: the mode is not off AND the
     tenant has a vault. [] when the wiki is off, the mode is unknown, there are no
@@ -263,7 +268,7 @@ def wiki_tenants(cfg) -> list:
     mode = wiki_mode(cfg)
     if mode not in ("auto", "true"):
         return []
-    return sorted(str(name) for name, tenant in _tenants(cfg).items() if _has_vault(tenant))
+    return wiki_vaults(cfg)
 
 
 def wiki_on(cfg, tenant) -> bool:

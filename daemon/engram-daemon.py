@@ -68,6 +68,8 @@ DEFAULT_INTERVALS = {"health": 300, "approvals": 300, "harvest": 3600,
                      "logs": 79200}
 ORDER = ["health", "approvals", "harvest", "graph", "vector", "wiki", "maintenance",
          "backup", "curate", "export", "reconcile", "logs"]
+# engram-wiki-index's exit code for "the wiki is off for this tenant" (Tenant::wiki_gate).
+WIKI_REFUSED = 4
 
 
 def cfg():
@@ -268,9 +270,10 @@ def _task_timeout():
     return t if t > 0 else None
 
 
-def _run(cmd, timeout="task", output=None) -> int:
+def _run(cmd, timeout="task", output=None, errors=None) -> int:
     """Run a child, logging its stdout. A caller that acts on what the child printed
-    passes a list as `output` and gets the stdout appended to it. Kept on this one
+    passes a list as `output` and gets the stdout appended to it, and one that needs
+    the reason for a refusal passes `errors` for the stderr. Kept on this one
     primitive so a test that fakes `_run` fakes every child process."""
     if timeout == "task":
         timeout = _task_timeout()
@@ -283,6 +286,8 @@ def _run(cmd, timeout="task", output=None) -> int:
             log(f"  exit {r.returncode}: {(r.stderr or '')[-500:]}")
         if output is not None:
             output.append(r.stdout or "")
+        if errors is not None:
+            errors.append(r.stderr or "")
         return r.returncode
     except Exception as e:
         log(f"  ERROR: {e}")
@@ -355,6 +360,13 @@ def task_health():
         h["graph_error"] = graph_error
     if _graphiti_selected():
         h["neo4j"] = _neo4j_up()
+    # The wiki's state is reported here, so a permanent-off problem (task_wiki returns
+    # None for it) stays visible every 300 s without failing a task.
+    h["wiki"] = {"mode": engram_addons.wiki_raw(cfg()),
+                 "tenants": len(engram_addons.wiki_tenants(cfg()))}
+    wiki_problem = engram_addons.wiki_problem(cfg())
+    if wiki_problem:
+        h["wiki_problem"] = wiki_problem
     if _vector_enabled():
         h["qdrant"] = _qdrant_up()
     log(f"health: {json.dumps(h)}")
@@ -530,36 +542,68 @@ def task_vector():
     return _run([_vector_python(), str(ENGRAM_VECTOR / "vector_sync.py"), "--insert"]) == 0
 
 def task_wiki():
-    """Index each tenant's Obsidian vault.
+    """Index each wiki-on tenant's Obsidian vault.
 
-    Per TENANT, not per store: a vault belongs to an identity, and several of a
-    tenant's memory stores would otherwise each trigger a full re-walk of the
-    same vault. Tenants with no `vault:` are skipped silently — that is the
-    normal state for an identity that only keeps memories.
+    Follows `addons.wiki` through engram_addons, the Python reader pinned to the Rust
+    resolver by a shared fixture: the task spawns the indexer only for the tenants it
+    says are on (a mode that is not off AND a non-blank `vault:`). Per TENANT, not per
+    store: a vault belongs to an identity, and several of a tenant's memory stores would
+    otherwise each trigger a full re-walk of the same vault.
 
-    Needs the Rust indexer; there is no Python wiki path, so when the binary is
-    absent or the provider is one it cannot serve, this is a no-op rather than a
-    fallback to something that would write a different index.
+    Return values (tick() stamps anything but False):
+      * None is a PERMANENT skip, retried at the next 1800 s interval and never listed
+        as failed: an unrecognised mode, `false`, no tenant with a vault, the vectors
+        off, or an embedding provider the Rust indexer cannot serve. A problem is logged
+        once per run and is also in task_health ("wiki_problem").
+      * False is a deferral or a failure: a config that does not load, a missing
+        indexer, Qdrant down, a child that failed, or a child that refused (exit 4: the
+        two parsers disagree, or the config changed during the pass).
+
+    Needs the Rust indexer; there is no Python wiki path, so a provider it cannot serve
+    is a no-op rather than a fallback to something that would write a different index.
     """
-    if not _vector_enabled():
-        return
+    config = cfg()
+    error = engram_addons.config_error(config)
+    if error:
+        # As task_graph: nothing Rust runs would honour this file.
+        log("wiki: %s" % error)
+        return False
+    mode = engram_addons.wiki_mode(config)
+    if mode is None:
+        log("wiki: %s" % engram_addons.wiki_problem(config))
+        return None
+    if mode == "false":
+        vaults = engram_addons.wiki_vaults(config)
+        if vaults:
+            log("wiki: off by addons.wiki: false; %d vault(s) are not indexed" % len(vaults))
+        return None
+    names = engram_addons.wiki_tenants(config)
+    if not names:
+        if mode == "true":
+            log("wiki: %s" % engram_addons.wiki_problem(config))
+        return None
+    if not _vector_enabled() or not rust_embedding_supported():
+        return None
     rust_wiki = _rust("engram-wiki-index")
-    if not rust_wiki or not rust_embedding_supported():
-        return
+    if not rust_wiki:
+        log("wiki: the wiki is on for %d tenant(s) but engram-wiki-index is not installed "
+            "(%s); run install.sh" % (len(names), ENGRAM_BIN / "rust" / "engram-wiki-index"))
+        return False
     if not _qdrant_up():
         log("wiki: Qdrant down — skipping")
         return False
-    config = cfg()
-    declared = (config.get("tenants") or {}) if isinstance(config, dict) else {}
-    vaulted = [name for name in sorted(declared)
-               if ((declared[name] or {}).get("vault") or "").strip()]
-    if not vaulted:
-        return
     results = []
-    for name in vaulted:
+    for name in names:
         try:
-            results.append(_run([str(rust_wiki), "--config", str(ENGRAM_CONFIG),
-                                 "--tenant", name]) == 0)
+            errors = []
+            code = _run([str(rust_wiki), "--config", str(ENGRAM_CONFIG),
+                         "--tenant", name], errors=errors)
+            if code == WIKI_REFUSED:
+                # The daemon spawns only tenants it read as on, so a refusal is a
+                # parser disagreement or a config edited mid-pass: a failure, never a skip.
+                log("wiki: engram-wiki-index refused %s, which the daemon read as on: %s"
+                    % (name, "".join(errors).strip() or "no reason given"))
+            results.append(code == 0)
         except Exception as error:
             log("wiki: %s failed: %s" % (name, error))
             results.append(False)
