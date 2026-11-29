@@ -84,7 +84,10 @@ async fn main() {
     let at_start = loaded
         .as_ref()
         .map(|loaded| listing(loaded, &tenant))
-        .unwrap_or(Listing { wiki: false });
+        .unwrap_or(Listing {
+            wiki: false,
+            graphiti: false,
+        });
     let default_slug = args.slug.clone().unwrap_or(derived);
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
@@ -137,18 +140,43 @@ async fn main() {
 const WIKI_TOOLS: [&str; 3] = ["wiki_search", "wiki_fetch", "wiki_write"];
 
 /// What `tools/list` advertises: the two recall tools always, the wiki tools where
-/// the wiki is on for this tenant.
+/// the wiki is on for this tenant, and a `memory_recall` description that says what
+/// the selected graph add-on does to a recall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Listing {
     wiki: bool,
+    /// Graphiti answers recalls on this install: it is selected and built in, which
+    /// is exactly when `engram-hybrid` suppresses the local legs.
+    graphiti: bool,
 }
+
+/// `memory_recall` as upstream 1.9.2 describes it: every leg runs and is fused.
+const RECALL_DESCRIPTION: &str =
+    "Primary memory recall: keyword index, vector search and the SQLite graph, fused.";
+
+/// `memory_recall` as `pre-2.0-local` describes it, true where the Graphiti add-on
+/// answers: the keyword and vector legs are suppressed and Graphiti's order is
+/// returned (`engram_hybrid`'s `graphiti_mode`).
+const RECALL_DESCRIPTION_GRAPHITI: &str = "Primary memory recall. Uses the configured graph backend; Graphiti compatibility preserves Graphiti ordering exactly.";
 
 /// The listing `config` calls for, for the tenant this process resolved at startup.
 /// The wiki is listed exactly where [`engram_tenant::Tenant::wiki_gate`] would serve it.
 fn listing(config: &engram_config::Config, tenant: &engram_tenant::Tenant) -> Listing {
     Listing {
         wiki: tenant.wiki_gate(config).is_ok(),
+        graphiti: graphiti_answers(
+            &config.graph_selection(),
+            engram_addons::GraphAddon::Graphiti.is_compiled(),
+        ),
     }
+}
+
+/// Whether the Graphiti add-on answers recalls: selected, and built into this binary.
+/// The same two conditions as `engram-hybrid`'s `graphiti_mode`, so the description
+/// is false in neither build: a binary without the add-on runs the local legs
+/// whatever the config selects.
+fn graphiti_answers(selection: &engram_config::GraphSelection, compiled: bool) -> bool {
+    compiled && selection.addon == Ok(engram_addons::GraphAddon::Graphiti)
 }
 
 /// Whether the wiki may be served right now, judged on the config as it is on disk.
@@ -170,10 +198,16 @@ fn wiki_gate(config: &Path, tenant: &engram_tenant::Tenant) -> Result<(), String
 /// annotations in place.
 ///
 /// An install without a wiki lists exactly the two recall tools, byte for byte what
-/// 1.9.2 listed: upstream removed the wiki tools until a host has a vault.
+/// 1.9.2 listed: upstream removed the wiki tools until a host has a vault. A
+/// Graphiti install with a vault lists exactly what `pre-2.0-local` listed.
 fn tool_list(listing: Listing) -> Value {
+    let recall = if listing.graphiti {
+        RECALL_DESCRIPTION_GRAPHITI
+    } else {
+        RECALL_DESCRIPTION
+    };
     let mut tools = vec![
-        json!({"name":"memory_recall","description":"Primary memory recall: keyword index, vector search and the SQLite graph, fused.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
+        json!({"name":"memory_recall","description":recall,"inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
         json!({"name":"memory_recall_hybrid","description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"slug":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":20}},"required":["q"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
     ];
     if listing.wiki {
@@ -374,8 +408,26 @@ mod tests {
     /// names, descriptions, schemas and annotations.
     const WIKI_TOOLS_PRE_2_0: &str = r#"[{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Search this agent's Obsidian vault. Returns matching SECTIONS with their breadcrumb and path; use wiki_fetch to read the surrounding document.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"}},"required":["q"],"type":"object"},"name":"wiki_search"},{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Read a vault document, or one of its sections, within a character budget. Use after wiki_search to get full context rather than a fragment.","inputSchema":{"properties":{"heading":{"description":"optional section name to narrow to","type":"string"},"max_chars":{"maximum":200000,"minimum":500,"type":"integer"},"path":{"description":"vault-relative path, as returned by wiki_search","type":"string"}},"required":["path"],"type":"object"},"name":"wiki_fetch"},{"annotations":{"destructiveHint":true,"openWorldHint":false,"readOnlyHint":false},"description":"File a note into this agent's own writable area of the vault. Only paths under the agent subtree are permitted; curated pages are read-only. Markdown only. Credentials are redacted before the file is written.","inputSchema":{"properties":{"content":{"type":"string"},"mode":{"description":"create (default) refuses to overwrite; append adds; replace overwrites","enum":["create","append","replace"],"type":"string"},"path":{"description":"vault-relative path under the agent subtree, ending in .md","type":"string"}},"required":["path","content"],"type":"object"},"name":"wiki_write"}]"#;
 
-    const OFF: Listing = Listing { wiki: false };
-    const ON: Listing = Listing { wiki: true };
+    /// `tools/list` as the `pre-2.0-local` server serialised it, all five tools:
+    /// what a Graphiti install with a vault listed before 2.0 and must list now.
+    const LIST_PRE_2_0_LOCAL: &str = r#"{"tools":[{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Primary memory recall. Uses the configured graph backend; Graphiti compatibility preserves Graphiti ordering exactly.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"},"slug":{"type":"string"}},"required":["q"],"type":"object"},"name":"memory_recall"},{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"},"slug":{"type":"string"}},"required":["q"],"type":"object"},"name":"memory_recall_hybrid"},{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Search this agent's Obsidian vault. Returns matching SECTIONS with their breadcrumb and path; use wiki_fetch to read the surrounding document.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"}},"required":["q"],"type":"object"},"name":"wiki_search"},{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Read a vault document, or one of its sections, within a character budget. Use after wiki_search to get full context rather than a fragment.","inputSchema":{"properties":{"heading":{"description":"optional section name to narrow to","type":"string"},"max_chars":{"maximum":200000,"minimum":500,"type":"integer"},"path":{"description":"vault-relative path, as returned by wiki_search","type":"string"}},"required":["path"],"type":"object"},"name":"wiki_fetch"},{"annotations":{"destructiveHint":true,"openWorldHint":false,"readOnlyHint":false},"description":"File a note into this agent's own writable area of the vault. Only paths under the agent subtree are permitted; curated pages are read-only. Markdown only. Credentials are redacted before the file is written.","inputSchema":{"properties":{"content":{"type":"string"},"mode":{"description":"create (default) refuses to overwrite; append adds; replace overwrites","enum":["create","append","replace"],"type":"string"},"path":{"description":"vault-relative path under the agent subtree, ending in .md","type":"string"}},"required":["path","content"],"type":"object"},"name":"wiki_write"}]}"#;
+
+    const OFF: Listing = Listing {
+        wiki: false,
+        graphiti: false,
+    };
+    const ON: Listing = Listing {
+        wiki: true,
+        graphiti: false,
+    };
+    const GRAPHITI: Listing = Listing {
+        wiki: false,
+        graphiti: true,
+    };
+    const GRAPHITI_WITH_WIKI: Listing = Listing {
+        wiki: true,
+        graphiti: true,
+    };
 
     #[test]
     fn an_install_without_a_vault_lists_exactly_the_1_9_2_tools() {
@@ -407,8 +459,83 @@ mod tests {
     }
 
     #[test]
+    fn a_graphiti_install_with_a_vault_lists_exactly_the_pre_2_0_local_tools() {
+        assert_eq!(
+            tool_list(GRAPHITI_WITH_WIKI).to_string(),
+            LIST_PRE_2_0_LOCAL
+        );
+    }
+
+    #[test]
+    fn graphiti_changes_only_the_memory_recall_description() {
+        for (plain, graphiti) in [(OFF, GRAPHITI), (ON, GRAPHITI_WITH_WIKI)] {
+            let mut plain = tool_list(plain);
+            let graphiti = tool_list(graphiti);
+            let tools = plain["tools"].as_array_mut().unwrap();
+            assert_eq!(tools[0]["name"], json!("memory_recall"));
+            assert_eq!(tools[0]["description"], json!(RECALL_DESCRIPTION));
+            assert_eq!(
+                graphiti["tools"][0]["description"],
+                json!(RECALL_DESCRIPTION_GRAPHITI)
+            );
+            tools[0]["description"] = json!(RECALL_DESCRIPTION_GRAPHITI);
+            assert_eq!(plain, graphiti);
+        }
+    }
+
+    #[test]
+    fn graphiti_without_a_vault_lists_the_two_recall_tools_with_its_description() {
+        let list = tool_list(GRAPHITI);
+        let tools = list["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(
+            tools[0]["description"],
+            json!(
+                "Primary memory recall. Uses the configured graph backend; Graphiti compatibility preserves Graphiti ordering exactly."
+            )
+        );
+        assert_eq!(
+            tools[1]["description"],
+            json!("Alias for memory_recall, retained for existing callers.")
+        );
+    }
+
+    fn selection(yaml: &str, env: Option<&str>) -> engram_config::GraphSelection {
+        serde_yaml::from_str::<engram_config::Config>(yaml)
+            .expect("a config")
+            .graph_selection_from(env)
+    }
+
+    #[test]
+    fn the_description_follows_the_selection_and_whether_it_is_built_in() {
+        let graphiti = "addons:\n  graph: graphiti\n";
+        for (yaml, env, selected) in [
+            ("", None, false),
+            ("addons:\n  graph: sqlite\n", None, false),
+            ("addons:\n  graph: neo4j\n", None, false),
+            ("addons:\n  graph: nonsense\n", None, false),
+            (graphiti, None, true),
+            // The spellings the registry resolves, and the environment switch.
+            ("addons:\n  graph: graphiti_compat\n", None, true),
+            ("graph:\n  backend: graphiti\n", None, true),
+            ("", Some("graphiti"), true),
+            (graphiti, Some("sqlite"), false),
+        ] {
+            let selection = selection(yaml, env);
+            assert_eq!(
+                graphiti_answers(&selection, true),
+                selected,
+                "{yaml:?} {env:?}"
+            );
+            // A binary without the add-on runs the local legs whatever is selected,
+            // so the 1.9.2 text is the true one there.
+            assert!(!graphiti_answers(&selection, false), "{yaml:?} {env:?}");
+        }
+    }
+
+    #[test]
     fn only_wiki_write_is_not_read_only() {
-        for listing in [OFF, ON] {
+        for listing in [OFF, ON, GRAPHITI, GRAPHITI_WITH_WIKI] {
             let list = tool_list(listing);
             let tools = list["tools"].as_array().expect("tools array");
             assert!(!tools.is_empty());

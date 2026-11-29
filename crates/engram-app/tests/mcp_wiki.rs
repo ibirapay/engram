@@ -628,3 +628,56 @@ fn wiki_arguments_are_checked_when_the_wiki_is_on() {
         assert_eq!(reply["error"]["message"], message, "{tool}");
     }
 }
+
+/// The `memory_recall` description a listing carries.
+fn recall_description(mcp: &mut Mcp) -> String {
+    let reply = mcp.request("tools/list", Value::Null);
+    let tool = &reply["result"]["tools"][0];
+    assert_eq!(tool["name"], "memory_recall");
+    tool["description"].as_str().unwrap().to_string()
+}
+
+const UPSTREAM_RECALL: &str =
+    "Primary memory recall: keyword index, vector search and the SQLite graph, fused.";
+const GRAPHITI_RECALL: &str = "Primary memory recall. Uses the configured graph backend; Graphiti compatibility preserves Graphiti ordering exactly.";
+
+/// `addons.graph` is the add-on the description follows, and a listing reads it afresh.
+/// Graphiti's text appears only where Graphiti answers: selected and built in, which is
+/// `engram-hybrid`'s condition for suppressing the local legs.
+#[test]
+fn memory_recall_describes_the_selected_graph_addon() {
+    let env = single("recall-description");
+    let tenants = tenants(&[tenant_block("alpha", "-a", Some(&env.vault))]);
+    let with_graph = |graph: &str| {
+        format!("vector_store:\n  enabled: false\naddons:\n  graph: {graph}\n{tenants}")
+    };
+    let graphiti_text = if cfg!(feature = "graphiti") {
+        GRAPHITI_RECALL
+    } else {
+        UPSTREAM_RECALL
+    };
+
+    std::fs::write(&env.config, with_graph("graphiti")).unwrap();
+    let mut mcp = Mcp::start(&env.root, &env.config, Some("alpha"));
+    assert_eq!(recall_description(&mut mcp), graphiti_text);
+    // A graphiti install with a vault still lists all five tools.
+    assert_eq!(mcp.tool_names(), all_five());
+
+    std::fs::write(&env.config, with_graph("sqlite")).unwrap();
+    assert_eq!(recall_description(&mut mcp), UPSTREAM_RECALL);
+
+    std::fs::write(&env.config, with_graph("graphiti")).unwrap();
+    assert_eq!(recall_description(&mut mcp), graphiti_text);
+
+    // A config that stops loading keeps what the session started with (graphiti here).
+    std::fs::write(&env.config, "tenants: [unterminated\n").unwrap();
+    assert_eq!(recall_description(&mut mcp), graphiti_text);
+}
+
+/// Nothing selected is upstream's text, with and without a vault.
+#[test]
+fn the_default_install_keeps_the_upstream_recall_description() {
+    let env = single("recall-default");
+    let mut mcp = Mcp::start(&env.root, &env.config, Some("alpha"));
+    assert_eq!(recall_description(&mut mcp), UPSTREAM_RECALL);
+}
