@@ -224,8 +224,8 @@ wiki row (`selected` is whether the wiki is on for at least one tenant) and a `c
 block (`null` when no config loaded): `mode` (`auto`/`true`/`false`, `null` for a value that is
 not a mode), `raw` (the canonical word, else the trimmed text), `source`, `effective`,
 `tenants` (every tenant, `true` where the wiki is on) and `problem`. The table output adds one
-line such as `wiki: auto (default): on for homelab; off for smoke (no vault)`. The MCP tools
-follow in a later change.
+line such as `wiki: auto (default): on for homelab; off for smoke (no vault)`. What the switch
+does everywhere is under "The wiki add-on switch" in the wiki chapter below.
 
 ```json
 "config": { "loaded": true, "graph": { "addon": "sqlite", "raw": "sqlite",
@@ -783,6 +783,93 @@ Freshness is per document, keyed on content **plus** the embedding space **plus*
 `CHUNKER_VERSION`. Changing chunk parameters therefore invalidates stored chunks
 rather than leaving documents looking current.
 
+### The wiki add-on switch
+
+```yaml
+addons:
+  wiki: auto                     # auto (default) | true | false
+```
+
+`addons.wiki` is one install-wide switch, resolved per tenant:
+
+| `addons.wiki` | install with no `tenants:` | tenant with a `vault:` | tenant without one |
+|---|---|---|---|
+| absent or `auto` | off | **on** | off |
+| `true` | off | **on** | off |
+| `false` | off | off | off |
+| anything else | off | off | off |
+
+- `auto` and `true` serve the same tenants. They differ in one way: `true` on an install where
+  no tenant declares a vault is reported as a problem, and `auto` is silent.
+- "Has a vault" is a fact about the config: a non-blank `vault:`. An existing but empty vault
+  directory is on.
+- The words are YAML's boolean words, so an unquoted `yes` or `on` (a boolean to PyYAML, a
+  string to the Rust parser) means `true`, and `no` or `off` means `false`. Only `auto`,
+  `true`/`True`/`TRUE`, `yes`/`Yes`/`YES`, `on`/`On`/`ON` and the `false`/`no`/`off` spellings
+  are modes (the string is trimmed first); `Auto`, `y`, `maybe`, a number, a list or a mapping
+  is **not a mode**. It never stops the config loading: the wiki is off everywhere, and the
+  value is reported as a problem by `engram-app addons list`, `install.sh`, the daemon's
+  health line and Atlas. Off is the safe side, because the wiki writes files.
+- There is no per-tenant key, no environment override and no legacy spelling: a tenant is off
+  by having no `vault:`. The wiki code is always built, so there is no Cargo feature either.
+- An engram 1.9.x ignores `addons.wiki` (it never listed the MCP tools, and its daemon
+  indexes any tenant that has a vault).
+
+What the switch controls, each from the same reading of `engram.yaml`:
+
+| where | wiki on for the tenant | wiki off |
+|---|---|---|
+| MCP server (`engram-mcp`) | lists and serves `wiki_search`, `wiki_fetch`, `wiki_write` | lists exactly the two recall tools; a wiki call is refused (see Tools) |
+| Daemon `wiki` task | runs `engram-wiki-index --tenant <name>` once per wiki-on tenant | no child process |
+| `engram-wiki-index` | indexes | exits **4** with the reason before any switch, provider or Qdrant check, so `--rebuild` and `--dry-run` cannot create or recreate a collection |
+| `install.sh` | installs `engram-wiki-index`; `--silverbullet` provisions the editors | a fresh install does not install `engram-wiki-index`; `--silverbullet` exits 2 |
+| Atlas | the tenant row has `wiki: true` and a `wiki_url`; the "Open wiki" link shows | the tenant row has `wiki: false` and `wiki_url: null`; no "Open wiki" link, and its Wiki collection reads "off". Off for every tenant, the Wiki nav item and the wiki suffix in the Tenants heading are hidden as well |
+| Codex `AGENTS.md` | the same text on every install (see below) | the same text |
+
+Switching the wiki off **never deletes anything**: not a vault, not an `engram_wiki__<tenant>`
+collection, not a running SilverBullet editor, `silverbullet.env`, the Traefik route file, nor an
+installed `engram-wiki-index` (an existing copy is refreshed by a later install, never removed).
+Recall, the prompt hook and the vector MCP server never read the wiki corpus, so they do not
+change either way.
+
+**Daemon.** `task_wiki` follows the switch through `bin/engram_addons.py`, which a shared
+fixture (`tests/fixtures/addon_aliases.json`) keeps equal to the Rust reading. It does nothing
+and is not listed as failed (a stamped skip, retried at the next 1800 s interval) when the value
+is not a mode (one log line with the problem), when the mode is `false` (one log line, only if
+a tenant has a vault), when no tenant is on (one log line under `true`, none under `auto`), and
+when the vectors are off or the embedding provider is one the Rust indexer cannot serve. It
+returns failure (retried at the next tick) when `engram.yaml` does not load, when the wiki is on
+and `engram-wiki-index` is not installed (the log says to run `install.sh`; this used to be a
+silent skip), when Qdrant is down, when a child fails, and when a child exits 4: the daemon
+only starts tenants it read as on, so a refusal means the two parsers disagree or the config
+changed during the pass, and the log line is `wiki: engram-wiki-index refused <tenant>, which
+the daemon read as on: <reason>`. The health line carries `wiki` (`mode` and the count of
+tenants it is on for) and, when there is one, `wiki_problem`.
+
+**Installer.** `install.sh` asks the `engram-app` it just built (`addons list --json`, the
+`config.wiki` block), or `bin/engram_addons.py` when there is no usable build, and has no shell
+parser for the value; a fresh install has no config, so the mode is `auto`, no tenant has a
+vault and the wiki is off. It reads the switch before it places any file:
+`--silverbullet` while the wiki is off exits 2 with "--silverbullet, but the wiki add-on is off
+(<reason>). Nothing was installed or changed." and a problem (an unrecognised value, or `true`
+with no vault) is a warning. `engram-wiki-index` is installed when the wiki is on for a tenant,
+when a copy is already there (refreshed) or when the installer could not read the switch, and
+is not installed on a fresh install with the wiki off. The run ends with `wiki: on for N
+tenant(s): <names>` or `wiki: off (<reason>)`.
+
+**Atlas.** `GET /api/atlas/tenants` returns, on every shape, an install-wide `wiki` block
+(`mode`, `raw`, `effective`, `problem`) and, per tenant, `wiki` (whether the wiki is on for it)
+and `wiki_url` (the SilverBullet URL when it is on, else `null`). Atlas shows the mode and
+never edits it; the config editors keep `addons.wiki` as written. A helper `engram_addons.py`
+that predates the wiki (an Atlas newer than the installed scripts) makes Atlas treat the wiki as
+on wherever a tenant has a vault, with `mode` and `raw` null.
+
+**Codex.** The `AGENTS.md` block that `engram_codex.py` writes is a pure function of the
+install paths: it says to use `memory_recall` for decisions, preferences, infrastructure and
+project facts and, "where the server also lists `wiki_search` and `wiki_fetch`", those for
+runbooks and notes. The sentence is the same whether or not a vault exists, so adding or
+removing one cannot make `engram_codex.py status` report drift. `wiki_write` is not named.
+
 ### Tools
 
 | tool | purpose |
@@ -803,13 +890,28 @@ usually list tools once, so after a switch-off a running session still shows the
 the call carries the refusal. Only `wiki_write` is not read-only; under Codex's `writes`
 approval mode it prompts in an interactive session and is refused under `codex exec`.
 
+`memory_recall`'s own description follows the selected graph add-on, because the two differ in
+what a recall does. Under `graphiti` (selected and built in) it reads "Primary memory recall.
+Uses the configured graph backend; Graphiti compatibility preserves Graphiti ordering exactly."
+(the keyword and vector legs are suppressed there); with any other graph it reads "Primary
+memory recall: keyword index, vector search and the SQLite graph, fused."
+
 `wiki_fetch` is what makes the feature useful: search finds the section, fetch
 returns the surrounding document. A truncated fragment is what the memory path
 already gives for a long document.
 
+**What the read tools return is redacted.** A vault is hand-written and synced from elsewhere,
+so nothing screened it when it was saved. `wiki_search` redacts the title, breadcrumb and text of
+every hit it returns (ranking still runs on the raw text, so a credential-shaped word can still
+find its page; it is never printed). `wiki_fetch` already printed a redacted document; it now
+also matches the `heading` argument against each heading part as written **or** as redacted, so
+a heading copied from `wiki_search` or `wiki_fetch` output still resolves, and its "no section
+matching" error lists redacted breadcrumbs. This is a behaviour change from 1.x, where the
+search result carried the raw text.
+
 ### Agent writes
 
-Only under `<vault>/<agent_subtree>` (default `_agent/`). Four independent guards:
+Only under `<vault>/<agent_subtree>` (default `_agent/`). Four independent guards, then one more check on the path itself:
 
 1. **Containment** — must resolve inside the vault, symlinks and `..` included.
 2. **Subtree** — and inside the agent subtree, so curated pages cannot be touched.
@@ -817,6 +919,12 @@ Only under `<vault>/<agent_subtree>` (default `_agent/`). Four independent guard
 3. **Markdown only** — a sync client propagates whatever is in the vault.
 4. **Redaction before the write**, not merely before indexing. A credential in a
    synced vault has left the box whatever the index holds.
+
+A fifth, narrower check sits in front of the four: a **path that looks like a credential is
+refused** (`the path looks like it contains a secret; choose a path without credentials or long
+token-like strings`), without echoing it, because a file name is not content and the redaction
+above does not cover it. Each path segment is tested on its own, so an ordinary long nested path
+is not mistaken for a token. It runs after the `.md` extension check.
 
 Writes are temp-file + fsync + rename, so Obsidian never renders a half-written
 page. `mode` is `create` (default, refuses to overwrite), `append`, or `replace`.
@@ -897,6 +1005,13 @@ you edit them from any browser on the tailnet without a sync layer, because it i
 server-first — it serves the directory directly. engram keeps indexing the same
 files; SilverBullet is just the human's editor. `./install.sh --silverbullet`
 stands it up; `silverbullet/README.md` is the full guide.
+
+The editors belong to the wiki add-on: `--silverbullet` needs the wiki **on** (a tenant with a
+`vault:` and `addons.wiki` at `auto` or `true`). While it is off the installer exits 2 before it
+places a file, and says why and what to change. That is a behaviour change: on an install with
+no vault `--silverbullet` used to warn and carry on. Turning the wiki off later does not stop
+or remove a running editor, `silverbullet.env` or the Traefik route (see "The wiki add-on
+switch").
 
 - **One instance per tenant**, each mounting only its own vault AND on its own
   Docker network — so a compromised or mistaken editor can reach neither another

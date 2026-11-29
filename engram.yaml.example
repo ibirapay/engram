@@ -246,8 +246,21 @@ embed:
 #
 # A fresh install selects sqlite explicitly, so a later build that includes another graph
 # add-on never changes what a new install uses.
+#
+# addons.wiki is the wiki add-on's switch: auto | true | false (an unquoted yes/on/no/off
+# reads as the matching word; anything else loads with the wiki off and `addons list`
+# reports it). The wiki is served for a tenant when the switch is not false AND the
+# tenant declares a non-blank `vault:` (see tenants: above). `auto` and `true` behave the
+# same, except that `true` with no vault anywhere is reported as a problem. When it is on
+# for a tenant: the MCP server lists wiki_search / wiki_fetch / wiki_write for it, the
+# daemon's `wiki` task indexes its vault (needs vectors), `engram-wiki-index` is installed
+# and Atlas links its SilverBullet editor. When it is off none of that happens, and
+# nothing is deleted: vaults, `engram_wiki__*` collections, running editors and an
+# installed engram-wiki-index stay where they are. An install with no tenants has no
+# vault, so auto leaves the wiki off. An engram 1.9.x ignores this key.
 addons:
   graph: sqlite
+  wiki: auto
 
 graph:
   # Legacy selector, from before add-ons: sqlite | native | graphiti_compat. Leave it

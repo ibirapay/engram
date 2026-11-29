@@ -230,7 +230,13 @@ def test_shipped_example_selects_sqlite():
     check("example source", addons.graph_source(cfg), "addons")
     check("example addon", addons.graph_addon(cfg), "sqlite")
     check("example is not refused", addons.graph_refusal(cfg, {}), None)
-    check("example addons keys", sorted(cfg["addons"]), ["graph"])
+    check("example addons keys", sorted(cfg["addons"]), ["graph", "wiki"])
+    # the wiki switch ships as `auto`: on only where a tenant declares a vault
+    check("example addons.wiki", cfg["addons"]["wiki"], "auto")
+    check("example wiki mode", addons.wiki_mode(cfg), "auto")
+    check("example wiki source", addons.wiki_source(cfg), "addons")
+    check("example wiki problem", addons.wiki_problem(cfg), None)
+    check("example serves no wiki without tenants", addons.wiki_tenants(cfg), [])
 
 
 # ---- the operator hint -------------------------------------------------------

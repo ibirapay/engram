@@ -131,6 +131,9 @@ jobs:
     # must come from engram-paths, which derives from $HOME/$ENGRAM_* at runtime.
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the shipped binaries
@@ -152,7 +155,56 @@ jobs:
           assert doc["registry_version"] == 1, doc["registry_version"]
           rows = [r for r in doc["addons"] if r["kind"] == "graph" and r["name"] == "sqlite"]
           assert rows and rows[0]["compiled"] is True, rows
+          wiki = [r for r in doc["addons"] if r["kind"] == "wiki" and r["name"] == "vault"]
+          assert wiki and wiki[0]["compiled"] is True, wiki
+          # A missing config reports no wiki mode at all (not "off", not "auto").
+          assert doc["config"]["loaded"] is False, doc["config"]
+          assert doc["config"]["wiki"] is None, doc["config"]["wiki"]
           '
+      - name: The wiki mode is read the same by the binary and by engram_addons.py
+        run: |
+          set -euo pipefail
+          # The one place both real authorities meet: install.sh, the daemon and Atlas read
+          # addons.wiki through bin/engram_addons.py (PyYAML), the binary through serde_yaml,
+          # and an unquoted `on` is a boolean to the first and a string to the second.
+          # `raw` is the canonical word on both sides, so the two must print the same text.
+          python -m pip install --quiet pyyaml
+          work="$(mktemp -d)"
+          mkdir -p "$work/vault"
+          for value in on off yes no auto true false; do
+            cat > "$work/engram.yaml" <<EOF
+          addons:
+            wiki: $value
+          tenants:
+            home:
+              slugs: ['-home']
+              vault: $work/vault
+            bare:
+              slugs: ['-bare']
+          EOF
+            out="$(HOME="$(mktemp -d)" target/release/engram-app --config "$work/engram.yaml" addons list --json)"
+            printf '%s' "$out" | python3 -c '
+          import json, sys
+          import yaml
+          sys.path.insert(0, "bin")
+          import engram_addons as a
+          doc = json.load(sys.stdin)
+          path, value = sys.argv[1], sys.argv[2]
+          assert doc["config"]["loaded"] is True, doc["config"]
+          binary = doc["config"]["wiki"]
+          cfg = yaml.safe_load(open(path))
+          assert binary["mode"] == a.wiki_mode(cfg), (value, binary, a.wiki_mode(cfg))
+          assert binary["raw"] == a.wiki_raw(cfg), (value, binary, a.wiki_raw(cfg))
+          assert binary["source"] == a.wiki_source(cfg), (value, binary)
+          assert binary["problem"] == a.wiki_problem(cfg), (value, binary)
+          on = a.wiki_tenants(cfg)
+          assert binary["tenants"] == {"bare": "bare" in on, "home": "home" in on}, (value, binary, on)
+          assert binary["effective"] is bool(on), (value, binary, on)
+          # the word the user typed, resolved: on/yes/true/auto serve the vault, off/no/false do not
+          assert binary["tenants"]["home"] is (value not in ("off", "no", "false")), (value, binary)
+          assert binary["tenants"]["bare"] is False, (value, binary)
+          ' "$work/engram.yaml" "$value"
+          done
       - name: The graphiti row follows the feature
         run: |
           set -euo pipefail

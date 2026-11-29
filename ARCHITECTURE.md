@@ -330,6 +330,17 @@ them into one ranking with **RRF** (`bin/memory_fusion.py`): each memory scores
 
 ## 4d. The wiki corpus (Obsidian) — OPTIONAL
 
+The wiki is an **add-on** (`wiki/vault` in the registry, §4a), always built and switched by
+`addons.wiki` (`auto` | `true` | `false`). Unlike the graph add-ons it is a mode, not a
+selection, and it resolves per tenant: `on(tenant) = mode in {auto, true} AND the tenant
+declares a vault`. One rule, read by four authorities that a shared fixture
+(`tests/fixtures/addon_aliases.json`) keeps equal: `Config::wiki_selection` / `Tenant::wiki_gate`
+(Rust: the MCP server, the indexer and `addons list`), and `bin/engram_addons.py` (the daemon,
+Atlas and the installer's fallback). The reading never fails a config load: a value that is not
+a mode puts the wiki off and is reported. The switch takes effect without a restart where a
+process re-reads the config (the MCP server on each call, the daemon on each tick), and turning
+it off deletes nothing: vaults, collections, editors and binaries stay.
+
 A **third** index, over a different shape of document. Memories are atomic facts,
 one file one vector. A wiki page is the opposite: long, sectioned, and useless as a
 single vector — the memory indexer truncates a body at 1,500 bytes, so the rest of
@@ -350,10 +361,21 @@ a 4,000-word runbook is simply not indexed.
   boundary change invalidates stored chunks instead of leaving them stale.
 - **How Claude consumes it**: `wiki_search` finds sections, `wiki_fetch` returns
   the surrounding document within a budget, `wiki_write` files a note into the
-  agent subtree (redacted before the bytes reach disk). The three tools are
-  listed by `engram-mcp` only where the wiki is on for the tenant, and each call
-  re-checks the gate against the config as it is then. Memory recall is
+  agent subtree (redacted before the bytes reach disk, and a path that looks like
+  a credential is refused). The three tools are listed by `engram-mcp` only where
+  the wiki is on for the tenant, and each call re-checks the gate against the
+  config as it is then; an install with no vault lists exactly the two recall
+  tools. What `wiki_search` and `wiki_fetch` return is redacted too: the vault is
+  hand-written and was never screened at save time. Memory recall is
   untouched — wiki is retrieved on demand, never injected per prompt.
+- **Who follows the switch.** `engram-wiki-index` runs `Tenant::wiki_gate` before it
+  opens a socket and exits 4 while the wiki is off for the tenant, so no manual run
+  can create or recreate a collection. The daemon's `wiki` task spawns it only for
+  wiki-on tenants; a child exit 4 is a parser disagreement and a failure, never a
+  skip. `install.sh` reads the switch before it places a file, refuses
+  `--silverbullet` while it is off, and installs `engram-wiki-index` only where the
+  wiki is on or a copy exists. Atlas reports `wiki` per tenant and returns a
+  `wiki_url` only for a tenant it is on for.
 
 ## 4d-bis. The editor layer (SilverBullet) — OPTIONAL
 

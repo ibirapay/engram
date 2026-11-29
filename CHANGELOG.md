@@ -324,6 +324,69 @@ Local carries merged on top of upstream 1.9.2.
 - **`install.sh` skips the per-user units on a system install.** When a system-level
   `engram-daemon.service` is enabled, the per-user `engram.timer` and `engram-api.service` are
   left off (and disabled if a previous install enabled them).
+- **The wiki add-on (`addons.wiki`): `wiki_search` / `wiki_fetch` / `wiki_write` are MCP tools
+  again, opt-in.** The `wiki/vault` row joins the registry (always built, no Cargo feature;
+  `engram-app addons list` shows it). `21770b2` (merged as `53fada3`) took the three tools out of
+  the MCP server because an install with no vault could only answer "has no vault configured", and
+  said to bring them back "when a host actually has a vault". This is that, reversed as an opt-in
+  rather than as the old always-on: the tools are listed and served only where the wiki is on for
+  the tenant, and **an install with no vault lists exactly the two 1.9.2 tools, byte for byte**.
+  - **`addons.wiki: auto | true | false`** (default `auto`). On for a tenant when the value is not
+    `false` and the tenant declares a non-blank `vault:`; `auto` and `true` serve the same tenants
+    (`true` with no vault anywhere is reported as a problem, `auto` is silent). An unquoted
+    `yes`/`on`/`no`/`off` reads as the matching word. A value that is not a mode (`Auto`, `y`, a
+    number, a list, a mapping) **loads** with the wiki off and is reported, so a config that carries
+    it keeps loading on every 2.x binary and on a 1.9.x (which ignores `addons.wiki`). Rust
+    (`Config::wiki_selection`, `Tenant::wiki_gate`) and `bin/engram_addons.py` read it the same;
+    the shared fixture's `wiki_modes`, `wiki_footprint` and `wiki_cases` pin the words, the
+    footprint and the problem texts, and CI runs the real binary and the Python helper on one
+    `addons: {wiki: on}` config and compares them. `engram.yaml.example` gains `wiki: auto` under
+    `addons:`. An `install.sh` from before this change stops on `addons.wiki` as an unknown key.
+  - **`engram-app addons list`** reports the wiki row (`selected` is whether it is on for at least
+    one tenant) and a `config.wiki` block: `mode` (`null` for a value that is not a mode), `raw`,
+    `source`, `effective`, `tenants` (every tenant, true where on) and `problem`. It is `null` when
+    no config loaded. Additive: `registry_version` stays 1.
+  - **MCP.** The tools come back from `pre-2.0-local` (schemas, annotations and handlers; nothing
+    else of that file). `tools/list` reloads the config and falls back to the session's start-up
+    answer if it cannot be read; each call re-checks the gate, so `addons.wiki: false`, a removed
+    `vault:` or a removed tenant stops the tools on the next call without a restart, and a moved
+    vault or changed `agent_subtree:` stops them and asks for a new session. A refused call is a
+    tool error (`wiki_search is not available: <reason>`). Only `wiki_write` is not read-only.
+    `memory_recall` describes the selected graph add-on: the `pre-2.0-local` text under `graphiti`
+    (where the local legs are suppressed), the 1.9.2 text otherwise.
+  - **Redaction (behaviour change).** `wiki_search` redacts title, breadcrumb and text of what it
+    returns (it returned the raw text; ranking still uses the raw text); `wiki_fetch` matches
+    `heading` as written or as redacted, so a heading copied from search output resolves, and its
+    "no section matching" error lists redacted breadcrumbs; `wiki_write` refuses a path for which
+    `looks_secret` is true (each segment tested alone, so a long ordinary path passes), without
+    echoing it.
+  - **Daemon.** The `wiki` task spawns `engram-wiki-index` only for wiki-on tenants, one per
+    tenant. A mode that is not a mode, `false`, no tenant on, the vectors off or an unsupported
+    provider are stamped skips (not listed as failed). **Behaviour change:** the wiki on with
+    `engram-wiki-index` not installed was a silent skip and is now a failed task (the log says to
+    run `install.sh`). A child that exits 4 is a failure with its own log line, not a skip. `health`
+    reports `wiki` (`mode`, `tenants`) and `wiki_problem`.
+  - **`engram-wiki-index`** runs `Tenant::wiki_gate` first and exits **4** with the reason while the
+    wiki is off or the tenant has no vault, before any switch, provider or Qdrant check (it
+    replaces the old no-vault error), so `--rebuild` and `--dry-run` cannot create or recreate a
+    collection while off.
+  - **Installer.** `--silverbullet` while the wiki is off exits 2 and places nothing; **behaviour
+    change:** on an install with no vault it used to warn and carry on. `engram-wiki-index` is
+    installed where the wiki is on or a copy exists (refreshed, never deleted) and is not installed
+    on a fresh install with the wiki off. The selection is read from the built `engram-app addons
+    list --json`, else `bin/engram_addons.py`; there is no shell parser. The run ends with `wiki: on
+    for N tenant(s)` or `wiki: off (<reason>)`. Switching the wiki off never deletes a vault, an
+    `engram_wiki__*` collection, a running editor, `silverbullet.env`, the Traefik route or an
+    installed binary.
+  - **Atlas.** `/api/atlas/tenants` gains a per-tenant `wiki` and an install-wide `wiki` block
+    (`mode`, `raw`, `effective`, `problem`); `wiki_url` is `null` where the wiki is off, and the
+    UI hides the Wiki nav item (off everywhere), the "Open wiki" link and the wiki suffix, and
+    shows the mode read-only. The config editors preserve `addons.wiki`.
+  - **Codex.** The `AGENTS.md` block names `wiki_search` then `wiki_fetch` "where the server also
+    lists" them: one static sentence, so the block still reads no config and `status` cannot drift
+    when a vault is added or removed.
+  - Not changed: the SilverBullet path still hard-codes `homelab|mjsv|bbhost|dseclab`, and Atlas
+    still builds a link for a tenant that has no editor container.
 
 ## 1.9.2 — power-cut safe writes
 

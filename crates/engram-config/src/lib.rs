@@ -1382,6 +1382,14 @@ mod tests {
             config.graph.backend, "sqlite",
             "the example sets no graph.backend"
         );
+        // The wiki switch ships as `auto` (written, not defaulted): on only where a
+        // tenant declares a vault, and the example declares none.
+        let wiki = config.wiki_selection();
+        assert_eq!(wiki.mode, Ok(WikiMode::Auto));
+        assert_eq!(wiki.raw, "auto");
+        assert_eq!(wiki.source, WikiSource::Addons);
+        assert_eq!(config.wiki_problem(), None);
+        assert!(config.wiki_tenants().is_empty());
         let selection = config.graph_selection_from(None);
         assert_eq!(selection.addon, Ok(GraphAddon::Sqlite));
         assert_eq!(selection.source, GraphSource::Addons);
