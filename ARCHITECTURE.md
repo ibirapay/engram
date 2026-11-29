@@ -215,7 +215,7 @@ helper, `bin/engram_graph_query.py`, so the scoped reads have a single implement
   is created (a sqlite box before its first sync). An existing file is opened the way recall opens it.
 - **The document** is one JSON object on stdout: `contract` (`GRAPH_CONTRACT_VERSION`, 1; additive
   keys do not bump it), `tool`, `verb`, `ok`, `addon`, `granularity`, `rows`. Each row has `slug`,
-  `tenant`, `group`, `ok`, then `stats`, `edges`, or `files`, or an `error {kind, message}`. Exit
+  `tenant`, `group`, `ok`, then `stats`, `entity` + `edges` (neighbors), or `files`, or an `error {kind, message}`. Exit
   codes: 0 every row ok; 2 unusable invocation (`usage`, `config`, `tenant`); 3 the selected add-on
   cannot answer (`addon_unavailable`, `unsupported`: unknown, not built, or verb unsupported);
   4 document complete but a row failed (`unowned_store`, `foreign_slug`, `invalid_slug`,

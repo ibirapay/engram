@@ -480,7 +480,7 @@ def _tenant_arg():
     return (os.environ.get("ENGRAM_TENANT") or "").strip() or None
 
 
-def _graph_query(call, *args, **kwargs):
+def _graph_verb(call, *args, **kwargs):
     """Run one engram_graph_query verb, mapping its exceptions to HTTP errors:
     usage gives 400, a refusal (add-on not built, verb unsupported) 501, anything
     that means the graph cannot be asked 503."""
@@ -555,7 +555,7 @@ def graph_stats(scope: str = "store"):
     if scope == "all":
         return _graph_stats_all()
     slug = _slug()
-    doc = _graph_query("stats", [slug], tenant=_tenant_arg())
+    doc = _graph_verb("stats", [slug], tenant=_tenant_arg())
     row = _gq.rows_by_slug(doc).get(slug)
     if row is None:
         raise HTTPException(503, "graph unavailable: engram-graph-query returned no row for '%s'" % slug)
@@ -572,7 +572,7 @@ def _graph_stats_all() -> dict:
     if not slugs:                       # nothing on disk: a truthful zero, no spawn
         return {"totals": {"episodes": 0, "entities": 0, "facts": 0}, "addon": _graph_addon_name(),
                 "scope": "all", "stores": [], "skipped": []}
-    doc = _graph_query("stats", slugs)  # never --tenant: this call spans tenants
+    doc = _graph_verb("stats", slugs)  # never --tenant: this call spans tenants
     stores, skipped = [], []
     for row in doc.get("rows", []):
         if row.get("ok") is True:
@@ -597,7 +597,7 @@ def graph_neighbors(entity: str):
     """Live relationships of `entity` in the active store's scope (the same scope as
     `/api/graph/stats`), at most 50."""
     slug = _slug()
-    row = _graph_query("neighbors", slug, entity, 50, tenant=_tenant_arg())
+    row = _graph_verb("neighbors", slug, entity, 50, tenant=_tenant_arg())
     if row.get("ok") is not True:
         _raise_row(row)
     edges = row.get("edges")

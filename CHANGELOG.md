@@ -199,7 +199,9 @@ Local carries merged on top of upstream 1.9.2.
     use (`addons.graph` canonical, or `graph.backend` in its legacy spelling, kept equal when both exist;
     `addons.graph` is never created). `neo4j` is refused until it has a feature; `graphiti` on a build
     without the feature is accepted with a warning that it takes effect after `install.sh` rebuilds. The
-    Python fallback (Rust API down) saves an unchanged selection only. Restart `engram-api` after an
+    Python fallback (Rust API down) saves an unchanged selection only. Add-on names in an edit are
+    case-sensitive (`SQLite` is refused as unknown; the editor no longer lowercases `graph.backend`), so
+    an unchanged unknown value sent back as shown still compares equal. Restart `engram-api` after an
     install: a running pre-2.0 API accepts a change with no confirmation.
   - **`engram.env` refuses assignments to shell-reserved variables** (`UID`, `EUID`, `PPID`,
     `SHELLOPTS`, `BASHOPTS`, `BASH_VERSINFO`, `POSIXLY_CORRECT`) in Python and Rust, so the file is
