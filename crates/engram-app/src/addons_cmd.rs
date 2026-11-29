@@ -6,8 +6,9 @@
 //! invalid (the failure is part of the report, not an error of the command).
 
 use engram_addons::{ADDONS, AddonDescriptor, AddonKind, GraphAddon, REGISTRY_VERSION};
-use engram_config::{Config, GraphSelection, GraphSource};
+use engram_config::{Config, GraphSelection, GraphSource, WikiSource};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Serialize)]
@@ -22,8 +23,9 @@ pub struct AddonsReport {
 pub struct AddonRow {
     #[serde(flatten)]
     pub descriptor: &'static AddonDescriptor,
-    /// `true`/`false` on graph rows when a config loaded; `null` otherwise, and on
-    /// every kind that has no selection key yet.
+    /// `true`/`false` on graph rows when a config loaded, and on the wiki row (the
+    /// wiki is on for at least one tenant); `null` otherwise, and on every kind that
+    /// has no selection key yet.
     pub selected: Option<bool>,
 }
 
@@ -34,6 +36,8 @@ pub struct ConfigReport {
     pub error: Option<String>,
     /// `null` when no config loaded.
     pub graph: Option<GraphReport>,
+    /// `null` when no config loaded.
+    pub wiki: Option<WikiReport>,
     /// Keys under `addons:` this binary does not know.
     pub unknown_keys: Vec<String>,
 }
@@ -53,6 +57,26 @@ pub struct GraphReport {
     /// Why the selected add-on would be refused at runtime; `null` when it opens.
     #[serde(skip)]
     pub refusal: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WikiReport {
+    /// `auto`, `true` or `false`; `null` for a value that is not a mode (the wiki is
+    /// then off everywhere and `problem` says why).
+    pub mode: Option<&'static str>,
+    /// The canonical word whenever the value is recognised, else the trimmed text
+    /// (a number as text, `(a list)`, `(a mapping)`): the same text the installer's
+    /// Python fallback prints.
+    pub raw: String,
+    /// `addons` (a value was written) or `default`.
+    pub source: &'static str,
+    /// The wiki is on for at least one tenant.
+    pub effective: bool,
+    /// Every tenant, by name: whether the wiki is on for it (a vault and a mode that
+    /// is not off).
+    pub tenants: BTreeMap<String, bool>,
+    /// Why the wiki cannot do what `addons.wiki` asks; `null` when nothing is wrong.
+    pub problem: Option<String>,
 }
 
 fn source_name(source: GraphSource) -> &'static str {
@@ -76,26 +100,29 @@ pub fn addons_report(config_path: &Path) -> AddonsReport {
 /// environment.
 pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport {
     let loaded = Config::load(config_path);
-    let (graph, unknown_keys, error) = match &loaded {
+    let (graph, wiki, unknown_keys, error) = match &loaded {
         Ok(config) => {
             let selection = config.graph_selection_from(env);
             (
                 Some(graph_report(config, &selection)),
+                Some(wiki_report(config)),
                 config.addons.unknown.clone(),
                 None,
             )
         }
-        Err(error) => (None, Vec::new(), Some(error.to_string())),
+        Err(error) => (None, None, Vec::new(), Some(error.to_string())),
     };
     let selected_graph = graph
         .as_ref()
         .map(|report| report.addon.clone().unwrap_or_default());
+    let wiki_effective = wiki.as_ref().map(|report| report.effective);
     let addons = ADDONS
         .iter()
         .map(|descriptor| AddonRow {
             descriptor,
             selected: match (descriptor.kind, &selected_graph) {
                 (AddonKind::Graph, Some(name)) => Some(descriptor.name == name),
+                (AddonKind::Wiki, _) => wiki_effective,
                 _ => None,
             },
         })
@@ -108,6 +135,7 @@ pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport
             loaded: loaded.is_ok(),
             error,
             graph,
+            wiki,
             unknown_keys,
         },
     }
@@ -129,6 +157,57 @@ fn graph_report(config: &Config, selection: &GraphSelection) -> GraphReport {
         ignored_graph_backend: ignored,
         refusal: engram_graph::selection_refusal(selection),
     }
+}
+
+fn wiki_report(config: &Config) -> WikiReport {
+    let selection = config.wiki_selection();
+    let on = config.wiki_tenants();
+    let tenants: BTreeMap<String, bool> = config
+        .tenants
+        .keys()
+        .map(|name| (name.clone(), on.contains(&name.as_str())))
+        .collect();
+    WikiReport {
+        mode: selection.mode.as_ref().ok().map(|mode| mode.name()),
+        raw: selection.raw,
+        source: match selection.source {
+            WikiSource::Addons => "addons",
+            WikiSource::Default => "default",
+        },
+        effective: !on.is_empty(),
+        tenants,
+        problem: config.wiki_problem(),
+    }
+}
+
+/// The one-line wiki summary: the mode, where it came from, and who it is on for.
+fn wiki_line(wiki: &WikiReport) -> String {
+    let head = format!("wiki: {} ({})", wiki.raw, wiki.source);
+    let names = |on: bool| -> Vec<&str> {
+        wiki.tenants
+            .iter()
+            .filter(|(_, state)| **state == on)
+            .map(|(name, _)| name.as_str())
+            .collect()
+    };
+    if wiki.mode.is_none() {
+        return format!("{head}: off everywhere (not a mode)");
+    }
+    if wiki.tenants.is_empty() {
+        return format!("{head}: off (no tenants)");
+    }
+    let (on, off) = (names(true), names(false));
+    if wiki.mode == Some("false") {
+        return format!("{head}: off for {}", off.join(", "));
+    }
+    let mut parts = Vec::new();
+    if !on.is_empty() {
+        parts.push(format!("on for {}", on.join(", ")));
+    }
+    if !off.is_empty() {
+        parts.push(format!("off for {} (no vault)", off.join(", ")));
+    }
+    format!("{head}: {}", parts.join("; "))
 }
 
 /// The report as one pretty JSON document.
@@ -202,6 +281,13 @@ pub fn render_human(report: &AddonsReport) -> String {
             ));
         }
     }
+    if let Some(wiki) = &config.wiki {
+        out.push_str(&wiki_line(wiki));
+        out.push('\n');
+        if let Some(problem) = &wiki.problem {
+            out.push_str(&format!("{problem}\n"));
+        }
+    }
     for key in &config.unknown_keys {
         out.push_str(&format!(
             "unknown key under addons: '{key}' (this build does not use it)\n"
@@ -252,6 +338,7 @@ mod tests {
         assert!(!report.config.loaded);
         assert!(report.config.error.is_some());
         assert!(report.config.graph.is_none());
+        assert!(report.config.wiki.is_none());
         assert!(report.addons.iter().all(|row| row.selected.is_none()));
         let json = json_of(&report);
         assert_eq!(json["config"]["loaded"], false);
@@ -261,6 +348,7 @@ mod tests {
         let human = render_human(&report);
         assert!(human.contains("config not loaded"), "{human}");
         assert!(human.contains("sqlite"), "{human}");
+        assert!(!human.contains("wiki:"), "{human}");
 
         // An invalid config is reported the same way, not raised.
         let path = config("invalid", "graph: {backend: kuzu}\n");
@@ -423,6 +511,184 @@ mod tests {
         }
     }
 
+    /// A fixture case's YAML with its `/vaults/x` paths pointed at real directories
+    /// under `root`, because `Config::load` requires a vault to exist.
+    fn with_real_vaults(yaml: &str, root: &Path) -> String {
+        let mut out = String::new();
+        for line in yaml.lines() {
+            match line.split_once("vault: ") {
+                Some((head, path)) if path.starts_with("/v") => {
+                    let real = root.join(path.trim_start_matches('/'));
+                    fs::create_dir_all(&real).unwrap();
+                    out += &format!("{head}vault: {}\n", real.display());
+                }
+                _ => out += &format!("{line}\n"),
+            }
+        }
+        out
+    }
+
+    /// Every row of the shared fixture reports the same mode, raw text, source,
+    /// per-tenant state and problem as the config model, in JSON and in the human
+    /// text, and the wiki row's `selected` follows `effective`.
+    #[test]
+    fn addons_list_reports_the_wiki_mode_and_per_tenant_state() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/addon_aliases.json"))
+                .unwrap();
+        let cases = fixture["wiki_cases"].as_array().unwrap();
+        assert!(cases.len() >= 30, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let path = config("wiki-case", "");
+            let root = path.parent().unwrap();
+            fs::write(
+                &path,
+                with_real_vaults(case["yaml"].as_str().unwrap(), root),
+            )
+            .unwrap();
+            let report = addons_report_with(&path, None);
+            assert!(report.config.loaded, "{name}: {:?}", report.config.error);
+            let json = json_of(&report);
+            let wiki = &json["config"]["wiki"];
+            assert_eq!(wiki["raw"], case["expected_raw"], "{name}");
+            assert_eq!(wiki["mode"], case["expected_mode"], "{name}");
+            assert_eq!(wiki["source"], case["expected_source"], "{name}");
+            assert_eq!(wiki["problem"], case["expected_problem"], "{name}");
+            let on: Vec<&str> = wiki["tenants"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, state)| **state == true)
+                .map(|(tenant, _)| tenant.as_str())
+                .collect();
+            assert_eq!(
+                serde_json::json!(on),
+                case["expected_tenants"],
+                "{name}: {wiki}"
+            );
+            let effective = !on.is_empty();
+            assert_eq!(wiki["effective"], effective, "{name}");
+            let row = row(&json, "wiki", "vault");
+            assert_eq!(row["selected"], effective, "{name}");
+            assert_eq!(row["compiled"], true, "{name}");
+
+            let human = render_human(&report);
+            assert!(
+                human.contains(&format!(
+                    "wiki: {} ({})",
+                    case["expected_raw"].as_str().unwrap(),
+                    case["expected_source"].as_str().unwrap()
+                )),
+                "{name}: {human}"
+            );
+            match case["expected_problem"].as_str() {
+                Some(problem) => assert!(human.contains(problem), "{name}: {human}"),
+                None => assert!(!human.contains("addons.wiki"), "{name}: {human}"),
+            }
+            fs::remove_dir_all(root).ok();
+        }
+    }
+
+    /// The design's example: the mode, the source and one line naming who the wiki is
+    /// on for and why it is off for the others.
+    #[test]
+    fn the_wiki_line_names_the_tenants_and_why() {
+        let path = config("wiki-line", "");
+        let root = path.parent().unwrap();
+        let body = "backend: ollama\ntenants:\n  smoke:\n    slugs: [s]\n  homelab:\n    slugs: [h]\n    vault: /vaults/homelab\n";
+        fs::write(&path, with_real_vaults(body, root)).unwrap();
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        assert_eq!(
+            json["config"]["wiki"],
+            serde_json::json!({
+                "mode": "auto", "raw": "auto", "source": "default", "effective": true,
+                "tenants": {"homelab": true, "smoke": false}, "problem": null
+            })
+        );
+        let human = render_human(&report);
+        assert!(
+            human.contains("wiki: auto (default): on for homelab; off for smoke (no vault)\n"),
+            "{human}"
+        );
+        assert!(
+            human.lines().any(|line| line.starts_with("wiki")
+                && line.contains("vault")
+                && line.contains("wiki_fetch")),
+            "{human}"
+        );
+
+        // Off by switch says so without blaming the vault; a stray value is off
+        // everywhere and reported.
+        fs::write(
+            &path,
+            with_real_vaults(&format!("addons: {{wiki: off}}\n{body}"), root),
+        )
+        .unwrap();
+        let human = render_human(&addons_report_with(&path, None));
+        assert!(
+            human.contains("wiki: false (addons): off for homelab, smoke\n"),
+            "{human}"
+        );
+        fs::write(
+            &path,
+            with_real_vaults(&format!("addons: {{wiki: maybe}}\n{body}"), root),
+        )
+        .unwrap();
+        let human = render_human(&addons_report_with(&path, None));
+        assert!(
+            human.contains("wiki: maybe (addons): off everywhere (not a mode)\n"),
+            "{human}"
+        );
+        assert!(human.contains("unrecognised value 'maybe'"), "{human}");
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// No config means no wiki claim at all: `null`, an unselected row, no line.
+    #[test]
+    fn a_missing_config_reports_no_wiki() {
+        let missing = std::env::temp_dir().join("engram-addons-cmd-absent-wiki/engram.yaml");
+        let report = addons_report_with(&missing, None);
+        let json = json_of(&report);
+        assert!(json["config"]["wiki"].is_null());
+        assert!(row(&json, "wiki", "vault")["selected"].is_null());
+        assert_eq!(row(&json, "wiki", "vault")["compiled"], true);
+        let human = render_human(&report);
+        assert!(!human.contains("wiki:"), "{human}");
+        assert!(human.contains("config not loaded"), "{human}");
+    }
+
+    /// `true` while no tenant has a vault loads, selects nothing and says so; `auto`
+    /// in the same config is silent.
+    #[test]
+    fn true_without_a_vault_is_a_problem() {
+        let path = config(
+            "wiki-true",
+            "backend: ollama\naddons: {wiki: true}\ntenants:\n  a:\n    slugs: [s]\n",
+        );
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        let wiki = &json["config"]["wiki"];
+        assert_eq!(wiki["mode"], "true");
+        assert_eq!(wiki["effective"], false);
+        assert_eq!(wiki["tenants"], serde_json::json!({"a": false}));
+        assert_eq!(
+            wiki["problem"],
+            "addons.wiki is true but no tenant declares a vault, so the wiki has nothing to serve"
+        );
+        assert_eq!(row(&json, "wiki", "vault")["selected"], false);
+        let human = render_human(&report);
+        assert!(human.contains("nothing to serve"), "{human}");
+        assert!(human.contains("off for a (no vault)"), "{human}");
+
+        fs::write(&path, "backend: ollama\ntenants:\n  a:\n    slugs: [s]\n").unwrap();
+        let report = addons_report_with(&path, None);
+        assert!(report.config.wiki.as_ref().unwrap().problem.is_none());
+        assert!(!render_human(&report).contains("nothing to serve"));
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
     #[test]
     fn the_table_lists_every_row_with_its_columns() {
         let path = config("table", "backend: ollama\n");
@@ -433,7 +699,13 @@ mod tests {
         for column in ["NAME", "BUILT", "SELECTED", "CONTRACT", "CAPABILITIES"] {
             assert!(lines[0].contains(column), "{human}");
         }
-        assert_eq!(lines.len(), 1 + ADDONS.len(), "{human}");
+        // The header, one line per row, then the wiki summary of a loaded config.
+        assert_eq!(lines.len(), 2 + ADDONS.len(), "{human}");
+        assert_eq!(
+            lines[1 + ADDONS.len()],
+            "wiki: auto (default): off (no tenants)",
+            "{human}"
+        );
         assert!(
             lines.iter().any(|line| line.starts_with("graph")
                 && line.contains("sqlite")

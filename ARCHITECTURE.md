@@ -127,7 +127,8 @@ add-on is a new row plus its code in the same PR, and the registry is closed at 
   refuses a graphiti selection (`native_write_refusal`) once the add-on is compiled, and an
   unbuilt selection still reaches `connect` to get its not-built hint.
 - **`engram-app addons list [--json]`** prints the registry, the build's `compiled` flags and
-  the selection, and works with no config and no API token.
+  the graph selection and the wiki mode with its per-tenant state, and works with no config and
+  no API token.
 - **Embed.** `engram-embed` is the `onnx` embed add-on, built behind the `embed-onnx` feature
   (default on in `engram-app`; `install.sh` turns it off unless asked, because the prebuilt
   onnxruntime needs a newer glibc than EL9 has). Nothing selects it from `engram.yaml`.

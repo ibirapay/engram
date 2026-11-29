@@ -39,6 +39,16 @@ fn addons_list_json_runs_without_a_config_or_a_token() {
         .expect("a sqlite row");
     assert_eq!(sqlite["compiled"], true);
     assert_eq!(json["config"]["loaded"], false);
+    // A missing config reports no wiki, but the row is there and built.
+    assert!(json["config"]["wiki"].is_null());
+    let wiki = json["addons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "wiki" && row["name"] == "vault")
+        .expect("a wiki row");
+    assert_eq!(wiki["compiled"], true);
+    assert!(wiki["selected"].is_null());
 }
 
 #[test]

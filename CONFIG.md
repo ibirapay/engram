@@ -219,8 +219,13 @@ The `wiki` kind (row `wiki/vault`) is always built and is a mode, not a selectio
 `addons.wiki` is `auto`, `true` or `false` (an unquoted `yes`/`on`/`no`/`off` reads as the
 matching word), and a tenant is served when the mode is not `false` and the tenant declares a
 `vault:`. Its capabilities are `scope:tenant`, `wiki_search`, `wiki_fetch` and `wiki_write`.
-A value that is not a mode loads with the wiki off and is reported. The MCP tools and the
-`addons list` report follow in later changes.
+A value that is not a mode loads with the wiki off and is reported. `addons list` shows the
+wiki row (`selected` is whether the wiki is on for at least one tenant) and a `config.wiki`
+block (`null` when no config loaded): `mode` (`auto`/`true`/`false`, `null` for a value that is
+not a mode), `raw` (the canonical word, else the trimmed text), `source`, `effective`,
+`tenants` (every tenant, `true` where the wiki is on) and `problem`. The table output adds one
+line such as `wiki: auto (default): on for homelab; off for smoke (no vault)`. The MCP tools
+follow in a later change.
 
 ```json
 "config": { "loaded": true, "graph": { "addon": "sqlite", "raw": "sqlite",
