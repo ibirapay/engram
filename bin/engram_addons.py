@@ -140,7 +140,11 @@ def graph_refusal(cfg: dict, env=None):
     """Why the graph leg cannot run on this config, or None for sqlite.
 
     A config whose `addons:` block Rust refuses to load (config_error) is refused first.
-    The Python side builds no add-on, so anything but sqlite is refused. The wording
+    The Python side builds no add-on, so anything but sqlite is refused. The daemon
+    does not call this for a graphiti selection: it serves that add-on itself, with the
+    Python writer in the add-on venv (daemon `task_graph`), and asks here only for
+    every other selection. The graphiti text below is the Rust hint's twin, for a caller
+    that wants to say what a binary built without the feature does. The wording
     mirrors crates/engram-graph `not_built` (the Rust hint) and is source-aware:
 
     * a Graphiti graph is never pointed at `engram-graph-to-sqlite`, which copies only

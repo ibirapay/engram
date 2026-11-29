@@ -109,6 +109,38 @@ def main():
         check("reconcile is the reconcile script", spawned[1][1].endswith("memory_graph_reconcile.py"), True)
         check("never sys.executable", any(a[0] == sys.executable for a in spawned), False)
 
+        # 2b. export/reconcile are pointed at THIS run's store and tenant (the daemon's
+        #     per-tenant passes), and their exit status is the child's
+        class Failed:
+            returncode = 3
+
+        kwargs = []
+        gs.subprocess.run = lambda argv, **kw: (spawned.append(list(argv)), kwargs.append(kw), Failed())[2]
+        del spawned[:]
+        argv = sys.argv
+        sys.argv = ["graph_sync.py", "--slug", "-s", "--tenant", "acme", "--export"]
+        try:
+            check("export returns the child's exit code", gs.cmd_export(verify=True), 3)
+            check("reconcile returns the child's exit code", gs.cmd_reconcile(), 3)
+        finally:
+            sys.argv = argv
+        check("export gets --tenant and its own per-tenant dir", spawned[0][2:],
+              ["--verify", "--tenant", "acme", "--dir", str(gs.HERE / "export" / "acme")])
+        check("reconcile gets --tenant", spawned[1][2:], ["--tenant", "acme"])
+        check("the child sees the store slug", kwargs[0]["env"]["CLAUDE_MEMORY_SLUG"], gs._SLUG)
+        check("...for reconcile too", kwargs[1]["env"]["CLAUDE_MEMORY_SLUG"], gs._SLUG)
+        # two tenants never share an export dir, and a hostile name cannot escape export/
+        dirs = []
+        for name in ("acme", "beta", "..", "a/b", "../x"):
+            sys.argv = ["graph_sync.py", "--slug", "-s", "--tenant", name, "--export"]
+            del spawned[:]
+            gs.cmd_export()
+            dirs.append(Path(spawned[0][spawned[0].index("--dir") + 1]))
+        sys.argv = argv
+        check("per-tenant export dirs are distinct", len(set(dirs)), len(dirs))
+        check("export dirs stay under export/", all(d.parent == gs.HERE / "export" for d in dirs), True)
+        gs.subprocess.run = lambda argv, **kw: (spawned.append(list(argv)), Done())[1]
+
         # 3. insert: nothing pending needs no venv; pending work fails BEFORE extraction
         store = tmp / "store"
         store.mkdir()

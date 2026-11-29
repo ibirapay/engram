@@ -273,16 +273,21 @@ def test_daemon_task_graph_refuses_a_non_sqlite_selection(claude):
             os.environ.pop("ENGRAM_GRAPH_BACKEND", None)
         return result, "\n".join(logged)
 
+    # graphiti is served by the daemon itself (the Python writer in the add-on venv), not
+    # refused as "not built". With no venv or graph_sync.py in this throwaway home the
+    # task defers with the footprint text and runs nothing.
+    footprint = "addons.graph selects graphiti, but its Python footprint is not installed here"
+    os.environ.pop("ENGRAM_GRAPH_PYTHON", None)
+    mod._neo4j_up = lambda: (_ for _ in ()).throw(AssertionError("probed Neo4j without a footprint"))
     result, text = task("backend: ollama\naddons:\n  graph: graphiti\n")
     check("addons graphiti returns False", result, False)
-    assert "not built into this engram" in text and "addons.graph: sqlite" in text, text
-    assert "engram-graph-to-sqlite" not in text, text
-    assert "not read, written or changed" in text, text
+    assert footprint in text and "run install.sh" in text, text
+    assert "not built into this engram" not in text and "engram-graph-to-sqlite" not in text, text
 
-    # graph.backend graphiti_compat: the same not-built / graph-untouched wording.
+    # graph.backend graphiti_compat is the same selection.
     result, text = task("backend: ollama\ngraph:\n  backend: graphiti_compat\n")
     check("graph.backend graphiti_compat returns False", result, False)
-    assert "not built into this engram" in text and "engram-graph-to-sqlite" not in text, text
+    assert footprint in text and "engram-graph-to-sqlite" not in text, text
 
     # graph.backend native: the copy-tool advice survives.
     result, text = task("backend: ollama\ngraph:\n  backend: native\n")
@@ -293,12 +298,10 @@ def test_daemon_task_graph_refuses_a_non_sqlite_selection(claude):
     check("addons neo4j returns False", result, False)
     assert "engram-graph-to-sqlite" in text and "addons.graph: sqlite" in text, text
 
-    # Under the env override the hint names the variable, not a key it would override.
+    # The env override selects graphiti too (and beats addons.graph: sqlite).
     result, text = task("backend: ollama\naddons: {graph: sqlite}\n", env="graphiti")
     check("env graphiti returns False", result, False)
-    assert "unset ENGRAM_GRAPH_BACKEND" in text, text
-    # (the Graphiti tail names addons.graph as the way to GET the add-on, not to switch)
-    assert "engram-graph-to-sqlite" not in text and "set addons.graph" not in text, text
+    assert footprint in text and "not built into this engram" not in text, text
 
     result, text = task("backend: ollama\naddons: {graph: kuzu}\n")
     check("unknown returns False", result, False)

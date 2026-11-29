@@ -215,17 +215,39 @@ def cmd_insert(limit=None):
     print("[sync] insert complete")
 
 
+def _child_scope():
+    """(extra argv, env) that point an export/reconcile child at THIS run's store and tenant.
+
+    The children resolve their Graphiti group from `--tenant` and their live store from
+    CLAUDE_MEMORY_SLUG, and used to be spawned with neither: on a tenanted install they
+    refused to start (no tenant) while this script exited 0, so the daemon's export and
+    reconcile tasks logged success and did nothing. With no tenant the argv is unchanged.
+    """
+    t = _tenant()
+    return (["--tenant", t] if t else []), {**os.environ, "CLAUDE_MEMORY_SLUG": _SLUG}
+
+
 def cmd_export(verify=False, no_git=False):
     args = [_graph_py(), str(HERE / "memory_graph_export.py")]
     if verify:
         args.append("--verify")
     if no_git:
         args.append("--no-git")
-    subprocess.run(args)
+    scope, env = _child_scope()
+    t = _tenant()
+    if t:
+        # The export child fetches the tenant's whole group, so each tenant gets its own
+        # directory (and git repo): sharing the default dir mixed every tenant's verbatim
+        # memories together and overwrote same-named files.
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", t).lstrip(".") or "_"
+        scope += ["--dir", str(HERE / "export" / safe)]
+    return subprocess.run(args + scope, env=env).returncode
 
 
 def cmd_reconcile():
-    subprocess.run([_graph_py(), str(HERE / "memory_graph_reconcile.py")])
+    scope, env = _child_scope()
+    return subprocess.run([_graph_py(), str(HERE / "memory_graph_reconcile.py")] + scope,
+                          env=env).returncode
 
 
 def cmd_status():
@@ -253,14 +275,13 @@ def main():
         lim = int(a[a.index("--limit") + 1]) if "--limit" in a else None
         return cmd_insert(lim)
     if "--export" in a:
-        return cmd_export("--verify" in a, "--no-git" in a)
+        sys.exit(cmd_export("--verify" in a, "--no-git" in a))
     if "--reconcile" in a:
-        return cmd_reconcile()
+        sys.exit(cmd_reconcile())
     if "--all" in a:
         cmd_insert()
-        cmd_export(verify=True)
-        cmd_reconcile()
-        return
+        rcs = (cmd_export(verify=True), cmd_reconcile())
+        sys.exit(next((rc for rc in rcs if rc), 0))
     print(__doc__)
 
 
