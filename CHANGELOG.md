@@ -330,7 +330,8 @@ Local carries merged on top of upstream 1.9.2.
   the MCP server because an install with no vault could only answer "has no vault configured", and
   said to bring them back "when a host actually has a vault". This is that, reversed as an opt-in
   rather than as the old always-on: the tools are listed and served only where the wiki is on for
-  the tenant, and **an install with no vault lists exactly the two 1.9.2 tools, byte for byte**.
+  the tenant, and **an install with no vault lists exactly the two recall tools 1.9.2 listed** (same names,
+  descriptions and schemas; the Codex read-only annotations are the only addition).
   - **`addons.wiki: auto | true | false`** (default `auto`). On for a tenant when the value is not
     `false` and the tenant declares a non-blank `vault:`; `auto` and `true` serve the same tenants
     (`true` with no vault anywhere is reported as a problem, `auto` is silent). An unquoted
@@ -358,7 +359,8 @@ Local carries merged on top of upstream 1.9.2.
     returns (it returned the raw text; ranking still uses the raw text); `wiki_fetch` matches
     `heading` as written or as redacted, so a heading copied from search output resolves, and its
     "no section matching" error lists redacted breadcrumbs; `wiki_write` refuses a path for which
-    `looks_secret` is true (each segment tested alone, so a long ordinary path passes), without
+    `looks_secret` is true (each segment tested alone, and an `sk-` inside a word such as `task-` does not count, so a long
+    ordinary path passes), without
     echoing it.
   - **Daemon.** The `wiki` task spawns `engram-wiki-index` only for wiki-on tenants, one per
     tenant. A mode that is not a mode, `false`, no tenant on, the vectors off or an unsupported

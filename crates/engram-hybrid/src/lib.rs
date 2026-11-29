@@ -1427,6 +1427,18 @@ mod tests {
             !vault.join(&path).exists(),
             "the file was written despite the refusal"
         );
+        // an `sk-` key at a segment start, after a separator, or later in a
+        // segment that also holds an embedded `sk-` is still refused
+        for keyed in [
+            "_agent/sk-abcdefghijklmnopqrstuvwx.md",
+            "_agent/openai_sk-abcdefghijklmnopqrstuvwx.md",
+            "_agent/task-list sk-abcdefghijklmnopqrstuvwx.md",
+            "_agent/task-planning-sk-abcdefghijklmnopqrstuvwx.md",
+        ] {
+            let error = wiki_write(&tenant, keyed, "# note\n", WriteMode::Create).expect_err(keyed);
+            assert!(error.contains("secret"), "{keyed}: {error}");
+            assert!(!vault.join(keyed).exists(), "{keyed} was written");
+        }
         // an ordinary name still writes
         wiki_write(&tenant, "_agent/notes.md", "# note\n", WriteMode::Create).unwrap();
         // and so does a long, ordinary nested path: the long-token pattern
@@ -1435,6 +1447,11 @@ mod tests {
             "_agent/runbooks/kubernetes/ingress/troubleshooting.md",
             "_agent/Projects/Infrastructure/Networking/Firewall.md",
             "_agent/sessions/2026/11/29/dseclab/notes/summary.md",
+            // `sk-` inside an ordinary word is not a key
+            "_agent/task-management-and-planning.md",
+            "_agent/disk-usage-investigation-notes.md",
+            "_agent/risk-assessment-for-the-new-cluster.md",
+            "_agent/Desk-setup-and-peripherals-inventory.md",
         ] {
             wiki_write(&tenant, ordinary, "# note\n", WriteMode::Create)
                 .unwrap_or_else(|error| panic!("{ordinary} was refused: {error}"));
@@ -2422,6 +2439,31 @@ const MAX_WRITE_BYTES: usize = 1 << 20;
 /// The write itself is temp file + fsync + rename, the discipline the config
 /// saver already uses, so a crash leaves either the old file or the new one and
 /// never a half-written page for Obsidian to render.
+/// `looks_secret` for one path segment. The shared `sk-` pattern has no word
+/// boundary, so in prose-like file names it fires inside ordinary words
+/// (`task-management-and-planning.md`, `disk-usage-...`, `risk-...`). In a path,
+/// an `sk-` hit counts only at the start of the segment or after a
+/// non-alphanumeric character; an embedded one is skipped and the rest of the
+/// segment is still tested, so a real key later in the same segment is caught.
+fn path_segment_looks_secret(segment: &str) -> bool {
+    let mut from = 0;
+    while let Some(hit) = engram_secrets::find_secret(&segment[from..]) {
+        let start = from + hit.start;
+        let embedded_sk = segment[start..].len() >= 3
+            && segment[start..start + 3].eq_ignore_ascii_case("sk-")
+            && segment[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if !embedded_sk {
+            return true;
+        }
+        // "sk-" is ASCII, so start + 1 is a char boundary
+        from = start + 1;
+    }
+    false
+}
+
 pub fn wiki_write(
     tenant: &Tenant,
     path: &str,
@@ -2450,10 +2492,7 @@ pub fn wiki_write(
     // tested on its own: the long-token pattern admits '/', so testing the
     // whole path would read any 40+ characters of an ordinary nested path
     // (_agent/runbooks/kubernetes/ingress/troubleshooting.md) as a credential.
-    if relative
-        .split(['/', '\\'])
-        .any(engram_secrets::looks_secret)
-    {
+    if relative.split(['/', '\\']).any(path_segment_looks_secret) {
         return Err(
             "the path looks like it contains a secret; choose a path without credentials \
              or long token-like strings"

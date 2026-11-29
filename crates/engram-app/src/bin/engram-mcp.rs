@@ -197,8 +197,9 @@ fn wiki_gate(config: &Path, tenant: &engram_tenant::Tenant) -> Result<(), String
 /// asks before a note is written. Kept in a function so a test can hold the
 /// annotations in place.
 ///
-/// An install without a wiki lists exactly the two recall tools, byte for byte what
-/// 1.9.2 listed: upstream removed the wiki tools until a host has a vault. A
+/// An install without a wiki lists exactly the two recall tools 1.9.2 listed (same
+/// names, descriptions and schemas, plus the Codex read-only annotations that 1.9.2
+/// lacks): upstream removed the wiki tools until a host has a vault. A
 /// Graphiti install with a vault lists exactly what `pre-2.0-local` listed.
 fn tool_list(listing: Listing) -> Value {
     let recall = if listing.graphiti {
@@ -401,8 +402,9 @@ fn wiki_write_tool(id: &Value, arguments: &Value, tenant: &engram_tenant::Tenant
 mod tests {
     use super::*;
 
-    /// `tools/list` as 1.9.2 serialised it: the two recall tools, nothing else.
-    const LIST_1_9_2: &str = r#"{"tools":[{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Primary memory recall: keyword index, vector search and the SQLite graph, fused.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"},"slug":{"type":"string"}},"required":["q"],"type":"object"},"name":"memory_recall"},{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"},"slug":{"type":"string"}},"required":["q"],"type":"object"},"name":"memory_recall_hybrid"}]}"#;
+    /// `tools/list` with the wiki off: 1.9.2's two recall tools (names, descriptions,
+    /// schemas) plus the Codex `annotations`, which 1.9.2 does not serialise.
+    const LIST_WITHOUT_WIKI: &str = r#"{"tools":[{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Primary memory recall: keyword index, vector search and the SQLite graph, fused.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"},"slug":{"type":"string"}},"required":["q"],"type":"object"},"name":"memory_recall"},{"annotations":{"openWorldHint":false,"readOnlyHint":true},"description":"Alias for memory_recall, retained for existing callers.","inputSchema":{"properties":{"k":{"maximum":20,"minimum":1,"type":"integer"},"q":{"type":"string"},"slug":{"type":"string"}},"required":["q"],"type":"object"},"name":"memory_recall_hybrid"}]}"#;
 
     /// The three wiki tools exactly as the `pre-2.0-local` server serialised them,
     /// names, descriptions, schemas and annotations.
@@ -430,8 +432,8 @@ mod tests {
     };
 
     #[test]
-    fn an_install_without_a_vault_lists_exactly_the_1_9_2_tools() {
-        assert_eq!(tool_list(OFF).to_string(), LIST_1_9_2);
+    fn an_install_without_a_vault_lists_only_the_two_recall_tools() {
+        assert_eq!(tool_list(OFF).to_string(), LIST_WITHOUT_WIKI);
     }
 
     #[test]
@@ -451,7 +453,7 @@ mod tests {
         );
         // The recall tools are untouched by the wiki being on.
         let recall = json!({ "tools": tools[..2] });
-        assert_eq!(recall.to_string(), LIST_1_9_2);
+        assert_eq!(recall.to_string(), LIST_WITHOUT_WIKI);
         assert_eq!(
             Value::Array(tools[2..].to_vec()).to_string(),
             WIKI_TOOLS_PRE_2_0

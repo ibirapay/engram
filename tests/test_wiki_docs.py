@@ -135,7 +135,7 @@ def main():
 
     # -- CHANGELOG -------------------------------------------------------------------
     for needle in ("`21770b2` (merged as `53fada3`)", "reversed as an opt-in",
-                   "exactly the two 1.9.2 tools, byte for byte",
+                   "exactly the two recall tools 1.9.2 listed",
                    "`--silverbullet` while the wiki is off exits 2",
                    "silent skip and is now a failed task",
                    "**Redaction (behaviour change).**"):

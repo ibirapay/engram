@@ -923,8 +923,9 @@ Only under `<vault>/<agent_subtree>` (default `_agent/`). Four independent guard
 A fifth, narrower check sits in front of the four: a **path that looks like a credential is
 refused** (`the path looks like it contains a secret; choose a path without credentials or long
 token-like strings`), without echoing it, because a file name is not content and the redaction
-above does not cover it. Each path segment is tested on its own, so an ordinary long nested path
-is not mistaken for a token. It runs after the `.md` extension check.
+above does not cover it. Each path segment is tested on its own, and an `sk-` hit counts only at the start of a segment or
+after a non-alphanumeric character (so `task-management-and-planning.md` is not read as a key);
+an ordinary long nested path is not mistaken for a token. It runs after the `.md` extension check.
 
 Writes are temp-file + fsync + rename, so Obsidian never renders a half-written
 page. `mode` is `create` (default, refuses to overwrite), `append`, or `replace`.
