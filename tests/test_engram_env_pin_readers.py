@@ -8,7 +8,10 @@ sandboxed $HOME / ENGRAM_BIN, in the INSTALLED layout (bin/*.py copied into ~/.c
 install.sh does):
 
   atlas: whatever engram.env says, the same stores are asked and drawn the same way
-  tui:   $CLAUDE_MEMORY_SLUG, then the pin, then $HOME slugified
+  tui:   $CLAUDE_MEMORY_SLUG, then the pin, then $HOME slugified; against an installed
+         engram_tenant.py that predates `pinned_slug` it carries on when engram.env has
+         no pin line and exits with instructions (before curses starts, no traceback)
+         when it has one
 
 The files use constructs the old ad-hoc readers got wrong: an assignment followed by a
 bare `export NAME`, and the name inside a trailing comment.
@@ -92,6 +95,37 @@ def load_atlas(claude):
                 sys.modules[k] = v
 
 
+def load_old_tui(home):
+    """The TUI against an installed engram_tenant.py with no `pinned_slug` (an install whose
+    scripts predate this TUI). The module cache is swapped out and restored."""
+    old = Path(home) / "old-claude"
+    old.mkdir()
+    for f in (ROOT / "bin").glob("*.py"):
+        (old / f.name).write_bytes(f.read_bytes())
+    (old / "engram_tenant.py").write_text('"""An engram_tenant.py from before pinned_slug."""\n')
+    names = ("engram_tenant", "memory_ai", "engram_graph_query", "engram_addons")
+    saved = {n: sys.modules.pop(n, None) for n in names}
+    saved_path, saved_bin = list(sys.path), os.environ.get("ENGRAM_BIN")
+    os.environ["ENGRAM_BIN"] = str(old)
+    try:
+        return old, load("engram_tui_old_tenant", ROOT / "bin" / "engram-tui.py")
+    finally:
+        sys.path[:] = saved_path
+        os.environ["ENGRAM_BIN"] = saved_bin
+        for n in names:
+            sys.modules.pop(n, None)
+            if saved[n] is not None:
+                sys.modules[n] = saved[n]
+
+
+def exits(fn):
+    """(SystemExit message or None, return value)."""
+    try:
+        return None, fn()
+    except SystemExit as e:
+        return str(e.code), None
+
+
 def main():
     with tempfile.TemporaryDirectory() as home:
         os.environ["HOME"] = home
@@ -160,6 +194,33 @@ def main():
         check("tui: env beats pin", tui.resolve_slug(), "-session")
         check("atlas: env is not the pin", atlas_view(), want_view)
         os.environ.pop("CLAUDE_MEMORY_SLUG")
+
+        # tui against an engram_tenant.py without pinned_slug: no traceback, no guessed store
+        old, old_tui = load_old_tui(home)
+        oldf = old / "engram.env"
+        check("old tenant: has no pinned_slug", hasattr(old_tui.engram_tenant, "pinned_slug"), False)
+        check("old tenant: no engram.env", exits(old_tui.resolve_slug), (None, home_slug))
+        oldf.write_text("# nothing pinned here\nexport OTHER=1\n")
+        check("old tenant: engram.env without a pin line", exits(old_tui.resolve_slug), (None, home_slug))
+        oldf.write_text("export CLAUDE_MEMORY_SLUG=\"-pin\"\n")
+        msg, value = exits(old_tui.resolve_slug)
+        check("old tenant: a pin line stops the TUI", (value, bool(msg)), (None, True))
+        check("old tenant: the message names the fix",
+              all(w in (msg or "") for w in ("engram.env", "install.sh", "CLAUDE_MEMORY_SLUG", str(old))), True)
+        os.environ["CLAUDE_MEMORY_SLUG"] = "-session"
+        check("old tenant: the env var still wins over a pin line", exits(old_tui.resolve_slug), (None, "-session"))
+        os.environ.pop("CLAUDE_MEMORY_SLUG")
+
+        # main() resolves before curses: a pin it cannot read exits without ever starting it
+        started = []
+        old_tui.curses.wrapper = lambda fn: started.append(fn)
+        msg, _ = exits(old_tui.main)
+        check("old tenant: main exits before curses", (bool(msg), started), (True, []))
+        oldf.write_text("export OTHER=1\n")
+        check("old tenant: main without a pin line starts curses", (exits(old_tui.main)[0], len(started)), (None, 1))
+        check("old tenant: main caches the slug it resolved", old_tui.resolve_slug(), home_slug)
+        oldf.write_text("export CLAUDE_MEMORY_SLUG=\"-pin\"\n")
+        check("old tenant: a resolved slug is not re-read mid-run", exits(old_tui.resolve_slug), (None, home_slug))
 
     if FAILURES:
         print("FAIL test_engram_env_pin_readers")
