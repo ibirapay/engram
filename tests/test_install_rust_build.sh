@@ -79,7 +79,7 @@ chmod 755 "$BIN/uv"
 say()  { :; }
 warn() { printf 'warning: %s\n' "$*"; }
 for fn in embed_wants_onnx rust_features build_rust read_graph_selection read_graph_row graph_selection_key \
-          warn_legacy_graph_backend note_addons_block_absent; do
+          warn_legacy_graph_backend note_addons_block_absent warn_atlas_units; do
     eval "$(awk "/^$fn\\(\\)\\{/,/^\\}/" "$REPO/install.sh")"
     declare -F "$fn" >/dev/null || { bad "$fn not found in install.sh"; exit 1; }
 done
@@ -220,6 +220,44 @@ run_install off -- --no-embed-onnx
 [[ "$(log off)" != *embed-onnx* ]] && ok "--no-embed-onnx builds without the feature" || bad "off args: $(log off)"
 [[ "$(cat "$(cl off)/rust/engram-embed")" == OLD-EMBED ]] && ok "an installed engram-embed is never deleted nor replaced by a stale one" \
     || bad "--no-embed-onnx touched the installed engram-embed"
+
+# 2h2. Atlas units this install does not serve: warn only, naming the unit and the fix. Atlas
+#      serves the bundle of ITS OWN checkout and the installer never builds, places or
+#      restarts it. The function runs against a fake checkout and a sandboxed unit dir...
+AT="$T/atlas-warn"; mkdir -p "$AT/repo/atlas" "$AT/sys" "$AT/home/.config/systemd/user" "$AT/elsewhere/atlas"
+at_run() {   # at_run <repo> -> the function's output
+    ( REPO="$1"; HOME="$AT/home"; export ENGRAM_SYSTEMD_SYSTEM_DIR="$AT/sys"; warn_atlas_units 2>&1 )
+}
+[[ -z "$(at_run "$AT/repo")" ]] && ok "no Atlas unit: no warning" || bad "warned with no Atlas unit: $(at_run "$AT/repo")"
+printf '[Service]\nExecStart=/usr/local/bin/engram-app --config x\n' > "$AT/sys/engram-api.service"
+[[ -z "$(at_run "$AT/repo")" ]] && ok "a unit that is not Atlas: no warning" || bad "warned for a non-Atlas unit"
+printf '[Service]\nExecStart=/usr/bin/python3 %s/atlas/atlas_api.py\n' "$AT/elsewhere" > "$AT/sys/engram-ui.service"
+out="$(at_run "$AT/repo")"
+[[ "$out" == *"engram-ui.service runs $AT/elsewhere/atlas/atlas_api.py, which is outside $AT/repo/atlas/"* ]] \
+    && ok "a unit running another checkout's atlas_api.py is named" || bad "outside warning: $out"
+[[ "$out" == *"npm ci && npm run build"* && "$out" == *"systemctl restart engram-ui.service"* ]] \
+    && ok "the warning names the fix (repoint, build, restart)" || bad "no fix in: $out"
+[[ "$out" == *"atlas/dist/index.html is missing"* ]] \
+    && ok "a missing bundle is reported while such a unit exists" || bad "no bundle warning: $out"
+printf '[Service]\nExecStart=/usr/bin/python3 %s/atlas/atlas_api.py\n' "$AT/repo" > "$AT/sys/engram-ui.service"
+out="$(at_run "$AT/repo")"
+[[ "$out" != *"outside"* && "$out" == *"atlas/dist/index.html is missing"* && "$out" == *"engram-ui.service"* ]] \
+    && ok "a unit inside the checkout: only the missing bundle is reported" || bad "inside, no bundle: $out"
+mkdir -p "$AT/repo/atlas/dist"; : > "$AT/repo/atlas/dist/index.html"
+[[ -z "$(at_run "$AT/repo")" ]] && ok "a unit inside the checkout with a built bundle: no warning" || bad "warned: $(at_run "$AT/repo")"
+printf '[Service]\nExecStart=/root/.claude/atlas/venv/bin/python /root/.claude/atlas/atlas_api.py\n' > "$AT/home/.config/systemd/user/engram-atlas.service"
+[[ "$(at_run "$AT/repo")" == *"engram-atlas.service runs /root/.claude/atlas/atlas_api.py, which is outside"* ]] \
+    && ok "a user unit is checked too" || bad "user unit: $(at_run "$AT/repo")"
+[[ ! -e "$AT/elsewhere/atlas/dist" && ! -e "$AT/repo/atlas/node_modules" ]] \
+    && ok "the warning builds and places nothing" || bad "created files"
+# ...and the whole installer prints it (sandboxed through ENGRAM_SYSTEMD_SYSTEM_DIR)
+mkdir -p "$T/atl/systemd"
+printf '[Service]\nExecStart=/opt/other-checkout/atlas/atlas_api.py\n' > "$T/atl/systemd/engram-ui.service"
+if run_install atl --; then ok "an Atlas unit elsewhere does not fail the install"; else bad "install failed: $(tail -5 "$T/atl/out")"; fi
+grep -q 'engram-ui.service runs /opt/other-checkout/atlas/atlas_api.py, which is outside' "$T/atl/out" \
+    && ok "install.sh warns about an Atlas unit outside the checkout" || bad "no Atlas warning in install output: $(grep -i warn "$T/atl/out")"
+[[ "$(cat "$T/atl/systemd/engram-ui.service")" == *"/opt/other-checkout/atlas/atlas_api.py" ]] \
+    && ok "the unit file is left alone" || bad "install.sh edited the Atlas unit"
 
 # 2i. --help documents the flag and the build mode
 help="$("$REPO/install.sh" --help)"

@@ -14,7 +14,7 @@ import "./styles.css";
 cytoscape.use(fcose);
 
 const TYPE_LABELS = {project: "Project", reference: "Reference", feedback: "Feedback", user: "User"};
-const STATUS_LABELS = {indexed: "Indexed", unindexed: "Unindexed", stale: "Stale", unknown: "Coverage unknown"};
+const STATUS_LABELS = {indexed: "Indexed", unindexed: "Unindexed", stale: "Stale", incomplete: "Incomplete", unknown: "Coverage unknown"};
 const SOURCE_LABELS = {graph: "Graph", vector: "Vector", keyword: "Keyword"};
 
 // Plain-English definitions for the operator jargon the UI surfaces. Kept in one
@@ -23,12 +23,13 @@ const HINTS = {
   slug: "The store ID used for its directory and tenant routing.",
   graphed: "Memories recorded as processed by graph sync.",
   graphPending: "On-disk memories still waiting for graph extraction.",
-  stale: "Already graphed but edited since — needs re-extraction. Measured for the root store only.",
+  stale: "Already graphed but edited since — needs re-extraction.",
+  incomplete: "The graph has a record of this memory but not its content: an interrupted sync or a missing episode. The next graph sync or `graph_maint --reinsert-missing` repairs it.",
   harvest: "A model call that extracts graph entities and facts from a memory.",
   caller: "The process that made the model calls. Counts span a wide tail of the audit log, so every recent caller is visible even when one dominates the newest rows.",
   staging: "Short-term memories waiting for consolidation.",
   quarantine: "Memories held for review.",
-  coverageUnknown: "Graph coverage is not measured for this store.",
+  coverageUnknown: "No tenant owns this store, or the graph could not be queried (see the warning).",
   rrf: "RRF combines the rank from each search source; a result found by more sources can rank higher.",
   digest: "Short identifier for detecting identical prompts; prompt text is not shown.",
   genWindow: "Counted from the latest 300 audit events; a busy 5-minute window may be truncated.",
@@ -138,6 +139,7 @@ function Coverage({coverage, compact = false}) {
   return <div className={`coverage ${compact ? "compact" : ""}`}>
     <span><i className="dot indexed"/>{coverage.indexed} indexed</span>
     {!!coverage.stale && <span><i className="dot stale"/>{coverage.stale} stale</span>}
+    {!!coverage.incomplete && <span><i className="dot incomplete"/>{coverage.incomplete} incomplete</span>}
     <span><i className="dot unknown"/>{coverage.unknown} unknown</span>
     <span className="coverage-total">{coverage.totalMemories} total</span>
   </div>;
@@ -229,6 +231,7 @@ function GraphCanvas({snapshot, nodes, layers, query, selectedId, onSelect, focu
         {selector: "node.status-unknown", style: {"border-width": 2, "border-color": "#64748b", "border-style": "dashed", opacity: 0.66}},
         {selector: "node.status-unindexed", style: {"border-width": 2, "border-color": "#94a3b8", "border-style": "dashed"}},
         {selector: "node.status-stale", style: {"border-width": 3, "border-color": "#fcd34d"}},
+        {selector: "node.status-incomplete", style: {"border-width": 3, "border-color": "#fb923c", "border-style": "double"}},
         {selector: "node:selected", style: {"border-width": 4, "border-color": "#5eead4", width: 33, height: 33, "z-index": 20}},
         {selector: "node.search-match", style: {"border-width": 4, "border-color": "#f8d66d", width: 31, height: 31, opacity: 1}},
         {selector: "node.search-dim", style: {opacity: 0.17, label: ""}},
@@ -296,6 +299,7 @@ function GraphCanvas({snapshot, nodes, layers, query, selectedId, onSelect, focu
         <i className="node-dot type-feedback" title="Feedback"/><i className="node-dot type-user" title="User"/>
       </span>
       <span><i className="node-key stale"/>Stale</span>
+      <span><i className="node-key incomplete"/>Incomplete</span>
       <span><i className="node-key unknown"/>Unindexed / unknown</span>
       <span><i className="line wiki"/>Wiki-link</span>
       <span><i className="line shared"/>Shared entity</span>
@@ -314,7 +318,7 @@ function MemoryInspector({node, onClose}) {
     <div className="inspector-head"><div><span className="eyebrow">Memory</span><h2>{node.name}</h2></div><button className="icon-button" onClick={onClose} aria-label="Close inspector"><X size={19}/></button></div>
     <div className="badge-row"><TypeBadge type={node.type}/><StatusBadge status={node.indexStatus}/></div>
     <p className="description">{node.description || "No description provided."}</p>
-    <dl className="metadata"><div><dt>Project</dt><dd>{node.projectLabel}</dd></div><div><dt>File</dt><dd>{node.file}</dd></div><div><dt>Entities</dt><dd>{node.entityCount || 0}</dd></div>{node.episodeCount > 1 && <div><dt>Episodes</dt><dd>{node.episodeCount} combined</dd></div>}</dl>
+    <dl className="metadata"><div><dt>Project</dt><dd>{node.projectLabel}</dd></div><div><dt>File</dt><dd>{node.file}</dd></div><div><dt>Entities</dt><dd>{node.entityCount || 0}</dd></div></dl>
     <section><h3>Content</h3>{error && <Notice>{error}</Notice>}{!detail && !error ? <Spinner label="Loading content…"/> : <pre className="memory-content">{detail?.content}</pre>}</section>
   </div>;
 }
@@ -398,7 +402,7 @@ function ActivityPage({snapshot}) {
   const [qErr, setQErr] = useState("");
   const loadQ = useCallback(() => {api("/api/queues").then(q => {setQueues(q); setQErr("");}).catch(e => setQErr(e.message));}, []);
   useEffect(() => {loadQ();}, [loadQ]);
-  const cards = [{label: "Indexed", value: snapshot.coverage.indexed, tone: "indexed"}, {label: "Stale", value: snapshot.coverage.stale, tone: "stale"}, {label: "Unindexed", value: snapshot.coverage.unindexed, tone: "unindexed"}, {label: "Coverage unknown", value: snapshot.coverage.unknown, tone: "unknown", hint: HINTS.coverageUnknown}];
+  const cards = [{label: "Indexed", value: snapshot.coverage.indexed, tone: "indexed"}, {label: "Stale", value: snapshot.coverage.stale, tone: "stale", hint: HINTS.stale}, {label: "Incomplete", value: snapshot.coverage.incomplete || 0, tone: "incomplete", hint: HINTS.incomplete}, {label: "Unindexed", value: snapshot.coverage.unindexed, tone: "unindexed"}, {label: "Coverage unknown", value: snapshot.coverage.unknown, tone: "unknown", hint: HINTS.coverageUnknown}];
   // One fetch feeds both queues, so a failure shows error + retry in each panel
   // rather than rendering as two "clear" queues (a healthy-looking lie).
   const body = (items, emptyTitle, emptyDetail) => qErr
@@ -440,30 +444,38 @@ function LlmPage() {
   // Pending jobs render independently of the audit log, so a missing audit module
   // (captured === "unavailable") never hides the daemon's on-disk backlog.
   const stores = pending?.stores || [];
-  const shownStores = hideCleared ? stores.filter(s => s.pending_total > 0) : stores;
+  const shownStores = hideCleared ? stores.filter(s => s.pending_total > 0 || s.graph_known === false) : stores;
   const num = (v, tone = "status-stale") => v ? <Badge tone={tone}>{v}</Badge> : <span className="cell-zero">0</span>;
+  // A graph that could not be asked reports zeros for the affected stores; those are
+  // "unmeasured", not "drained", so they render as a dash and never as "all clear".
+  const unknownStores = pending?.totals?.graph_unknown_stores || 0;
+  const unmeasured = unknownStores > 0 || (pending?.warnings || []).length > 0;
+  const graphCell = (s, v) => s.graph_known === false ? <span className="cell-zero" title="The graph could not be asked for this store">—</span> : v;
   const pendingSection = <section className="panel">
     <div className="section-heading"><h3>Pending jobs</h3>
       {pending && <div className="badge-row inline">
-        <Badge tone={pending.totals.graph ? "status-stale" : "ok"}>{pending.totals.graph} graph</Badge>
+        <Badge tone={unmeasured ? "neutral" : pending.totals.graph ? "status-stale" : "ok"}>{unmeasured && !pending.totals.graph ? "— graph" : `${pending.totals.graph} graph`}</Badge>
+        {unknownStores ? <Badge tone="neutral">{unknownStores} graph unmeasured</Badge> : null}
         {pending.totals.stale ? <Badge tone="status-stale">{pending.totals.stale} stale</Badge> : null}
+        {pending.totals.stale_unmeasured ? <Badge tone="neutral">{pending.totals.stale_unmeasured} stale unmeasured</Badge> : null}
         {pending.totals.staging ? <Badge tone="status-stale">{pending.totals.staging} staging</Badge> : null}
         {pending.totals.quarantine ? <Badge tone="danger">{pending.totals.quarantine} quarantine</Badge> : null}
-        {pending.totals.pending === 0 ? <Badge tone="ok">all clear</Badge> : null}
+        {pending.totals.pending === 0 && !unmeasured ? <Badge tone="ok">all clear</Badge> : null}
       </div>}
     </div>
     <p className="panel-hint">Every store's on-disk backlog the daemon still has to work through. <strong>Graph</strong> = memories not yet extracted into the graph — each becomes a <code className="tip" tabIndex={0} data-tip={HINTS.harvest} title={HINTS.harvest}>harvest</code> call below as the sync reaches it. <strong>Stale</strong> was graphed but edited since; <strong>staging</strong> awaits consolidation; <strong>quarantine</strong> awaits review.</p>
     {pendingErr ? <InlineError message={pendingErr} onRetry={loadPending}/>
       : !pending ? <Spinner label="Loading backlog…"/>
       : <>
+        {(pending.warnings || []).map(warning => <Notice key={warning}>{warning}</Notice>)}
         {pending.tenants.length > 1 && <>
           <div className="sub-heading"><h4>By tenant</h4></div>
           <div className="llm-table-wrap"><table className="llm-table">
             <thead><tr><th>Tenant</th><th className="num">Stores</th><th className="num">Graph</th><th className="num">Stale</th><th className="num">Staging</th><th className="num">Quarantine</th><th className="num">Pending</th></tr></thead>
-            <tbody>{pending.tenants.map(t => <tr key={t.label} className={t.pending_total ? "" : "cleared"}>
+            <tbody>{pending.tenants.map(t => <tr key={t.label} className={t.pending_total || t.graph_unknown_stores ? "" : "cleared"}>
               <td>{t.label}</td>
               <td className="num">{t.stores}</td>
-              <td className="num">{num(t.graph)}</td>
+              <td className="num">{t.graph_unknown_stores && !t.graph ? <span className="cell-zero" title="The graph could not be asked for these stores">—</span> : num(t.graph)}</td>
               <td className="num">{num(t.stale)}</td>
               <td className="num">{num(t.staging)}</td>
               <td className="num">{num(t.quarantine, "danger")}</td>
@@ -484,17 +496,17 @@ function LlmPage() {
             <th className="num">Staging<Hint text={HINTS.staging} label="Staging"/></th>
             <th className="num">Quarantine<Hint text={HINTS.quarantine} label="Quarantine"/></th>
           </tr></thead>
-          <tbody>{shownStores.map(s => <tr key={s.slug} className={s.pending_total ? "" : "cleared"}>
+          <tbody>{shownStores.map(s => <tr key={s.slug} className={s.pending_total || s.graph_known === false ? "" : "cleared"}>
             <td title={s.slug}>{s.label}</td>
-            <td>{s.tenant || "—"}</td>
-            <td className="num">{s.graphed}</td>
+            <td>{s.tenant || "—"}{s.graph_scope === false && <Hint text="No tenant owns this store, so it has no graph scope: its memories are never synced to the graph." label="No graph scope"/>}</td>
+            <td className="num">{graphCell(s, s.graphed)}</td>
             <td className="num">{s.on_disk}</td>
-            <td className="num">{num(s.graph_pending)}</td>
-            <td className="num">{num(s.stale)}</td>
+            <td className="num">{graphCell(s, num(s.graph_pending))}</td>
+            <td className="num">{graphCell(s, num(s.stale))}</td>
             <td className="num">{num(s.staging)}</td>
             <td className="num">{num(s.quarantine, "danger")}</td>
           </tr>)}
-          {!shownStores.length && <tr><td colSpan="8"><Empty title="No pending work" detail="Every store is harvested, consolidated and reviewed."/></td></tr>}</tbody>
+          {!shownStores.length && <tr><td colSpan="8"><Empty title="No pending work" detail={unmeasured ? "Nothing pending on disk, but the graph could not be asked, so graph backlog is unmeasured." : "Every store is harvested, consolidated and reviewed."}/></td></tr>}</tbody>
         </table></div>
       </>}
   </section>;
@@ -588,6 +600,12 @@ function LlmPage() {
   </div>;
 }
 
+// The API answers {"detail": "graph unavailable: <why>"}; show the why, not the JSON.
+function graphReason(text) {
+  try {const detail = JSON.parse(text)?.detail; if (typeof detail === "string") return detail.replace(/^graph unavailable: /, "");} catch (e) {/* not JSON */}
+  return text || "Unavailable";
+}
+
 function SystemPage() {
   const [health, setHealth] = useState(null);
   const [stats, setStats] = useState(null);
@@ -599,15 +617,17 @@ function SystemPage() {
   const load = useCallback(() => {
     setErr("");
     api("/api/health").then(setHealth).catch(e => setErr(e.message));
-    api("/api/graph/stats").then(setStats).catch(() => setStats(null));
+    // The whole install: every store, one total per distinct scope. A 503 carries the reason
+    // ("graph unavailable: ..."); only a 200 is "Healthy".
+    api("/api/graph/stats?scope=all").then(data => setStats({ok: true, data})).catch(e => setStats({ok: false, reason: graphReason(e.message)}));
     api("/api/vector/stats").then(setVector).catch(() => setVector(null));
     api("/api/skills").then(setSkills).catch(() => setSkills({installed: []}));
   }, []);
   useEffect(() => {load();}, [load]);
   if (err) return <div className="page-content"><InlineError message={err} onRetry={load}/></div>;
   if (!health) return <Spinner label="Checking Engram services…"/>;
-  const services = [["Generation", health.generate, health.backend], ["Embeddings", health.embed, health.embed_dim ? `${health.embed_dim} dimensions` : "Unavailable"], ["Neo4j", health.neo4j, stats ? `${stats.entities} entities · ${stats.facts} facts` : "Unavailable"], ["Qdrant", vector?.reachable, vector?.reachable ? `${vector.points} points` : "Unavailable"]];
-  return <div className="page-content"><div className="service-grid">{services.map(([name, ok, detail]) => <div className="service-card" key={name}><div className="card-head"><span className="card-title"><HeartPulse size={18}/>{name}</span><Badge tone={ok ? "ok" : "danger"}>{ok ? "Healthy" : "Down"}</Badge></div><p>{detail}</p></div>)}</div><section className="panel"><div className="section-heading"><h3>Installed skills</h3><span>{skills?.installed?.length || 0} available</span></div><div className="skills-grid">{skills ? skills.installed.map(skill => <div key={skill.name}><strong>/{skill.name}</strong><p>{skill.description}</p></div>) : <Spinner/>}</div></section></div>;
+  const services = [["Generation", health.generate, health.backend], ["Embeddings", health.embed, health.embed_dim ? `${health.embed_dim} dimensions` : "Unavailable"], [`Graph · ${stats?.data?.addon || health.graph || "unknown"}`, stats ? stats.ok : null, !stats ? "Checking…" : stats.ok ? `${stats.data.totals.entities} entities · ${stats.data.totals.facts} facts · ${stats.data.totals.episodes} episodes` : stats.reason], ["Qdrant", vector?.reachable, vector?.reachable ? `${vector.points} points` : "Unavailable"]];
+  return <div className="page-content"><div className="service-grid">{services.map(([name, ok, detail]) => <div className="service-card" key={name}><div className="card-head"><span className="card-title"><HeartPulse size={18}/>{name}</span><Badge tone={ok === null ? "neutral" : ok ? "ok" : "danger"}>{ok === null ? "Checking" : ok ? "Healthy" : "Down"}</Badge></div><p>{detail}</p></div>)}</div><section className="panel"><div className="section-heading"><h3>Installed skills</h3><span>{skills?.installed?.length || 0} available</span></div><div className="skills-grid">{skills ? skills.installed.map(skill => <div key={skill.name}><strong>/{skill.name}</strong><p>{skill.description}</p></div>) : <Spinner/>}</div></section></div>;
 }
 
 function ModelsPage() {

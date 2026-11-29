@@ -1327,6 +1327,31 @@ sync_service_binaries(){
   return 0
 }
 
+# Warn (never fix) about an Atlas unit this install does not serve. The installer does not
+# build, place or restart Atlas: it is a hand-deployed service, and atlas_api.py serves only
+# the bundle of ITS OWN checkout (atlas/dist, whatever the unit's ENGRAM_UI_DIR says) and
+# loads the helpers it needs from $CLAUDE. A unit that runs an atlas_api.py from another
+# checkout keeps running that code; a checkout with no built bundle answers "UI not found".
+warn_atlas_units(){
+  local unit script real repo_atlas units=""
+  local sysdir="${ENGRAM_SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}"
+  repo_atlas="$(readlink -f -- "$REPO/atlas" 2>/dev/null || printf '%s' "$REPO/atlas")"
+  for unit in "$sysdir"/engram-*.service "$HOME/.config/systemd/user"/engram-*.service; do
+    [[ -f "$unit" ]] || continue
+    script="$(grep -h '^ExecStart=' "$unit" 2>/dev/null | grep -oE '[^[:space:]=]*atlas_api\.py' | head -n1 || true)"
+    [[ -n "$script" ]] || continue
+    units="$units $(basename "$unit")"
+    real="$(readlink -f -- "$script" 2>/dev/null || printf '%s' "$script")"
+    if [[ "$real" != "$repo_atlas"/* ]]; then
+      warn "$(basename "$unit") runs $script, which is outside $REPO/atlas/. Atlas keeps running that checkout's code and bundle, not this one's. To serve this install: repoint ExecStart at $REPO/atlas/atlas_api.py (keep its ENGRAM_BIN and ENGRAM_GRAPH lines), build the bundle (cd $REPO/atlas && npm ci && npm run build), then systemctl daemon-reload && systemctl restart $(basename "$unit"). The installer does not do this for you."
+    fi
+  done
+  if [[ -n "$units" && ! -f "$REPO/atlas/dist/index.html" ]]; then
+    warn "$REPO/atlas/dist/index.html is missing, so an Atlas run from this checkout answers 'UI not found' (unit:${units}). Build it: cd $REPO/atlas && npm ci && npm run build, then restart the unit."
+  fi
+  return 0
+}
+
 # Install the Rust API and command-line migration tools built above. A failed build
 # stopped the install (or, under best-effort, left the installed binaries alone), and a
 # missing cargo is only a warning: the Python services stay installed during the staged
@@ -1346,6 +1371,7 @@ if [[ "$RUST_BUILT" == 1 ]]; then
   say "Rust executables installed into $CLAUDE/rust"
   sync_service_binaries
 fi
+warn_atlas_units
 
 # ---- engram.yaml ----
 if [[ -f "$CLAUDE/engram.yaml" ]]; then
