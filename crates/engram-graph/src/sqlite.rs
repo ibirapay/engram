@@ -23,8 +23,8 @@ use engram_tenant::GraphScope;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::contract::{
-    GraphAddon, GraphBackend, GraphRead, GraphResult, GraphStats, GraphWrite, Neighbor, SyncedFile,
-    WriterStatus,
+    EvidenceState, FileEvidence, GraphAddon, GraphBackend, GraphRead, GraphResult, GraphStats,
+    GraphWrite, Neighbor, SyncedFile, WriterStatus,
 };
 use crate::{GraphError, NativeTriple, RecallHit, is_valid_relation, supersession_targets};
 use crate::{triple_key, triple_status};
@@ -568,6 +568,61 @@ impl SqliteGraph {
         })
     }
 
+    /// Every file of one store that has a row, with how far it got: `Indexed` when
+    /// the commit marker is set, `Partial` for a row without it (mid-sync or a failed
+    /// sync). A file with no row is absent. Entities are the endpoints of the live
+    /// facts plus the subject and object of the active, open triples, in display
+    /// case. Sorted by file name.
+    pub fn evidence(&self, scope: &GraphScope) -> Result<Vec<FileEvidence>, GraphError> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.file, m.sha IS NOT NULL, e.x
+                 FROM memories m
+                 LEFT JOIN (
+                     SELECT memory_id, subject AS x FROM facts
+                      WHERE tenant = ?1 AND slug = ?2 AND valid_until IS NULL
+                        AND subject IS NOT NULL
+                     UNION SELECT memory_id, object FROM facts
+                      WHERE tenant = ?1 AND slug = ?2 AND valid_until IS NULL
+                        AND object IS NOT NULL
+                     UNION SELECT memory_id, subject FROM triples
+                      WHERE tenant = ?1 AND slug = ?2
+                        AND status = 'active' AND valid_until IS NULL
+                     UNION SELECT memory_id, object FROM triples
+                      WHERE tenant = ?1 AND slug = ?2
+                        AND status = 'active' AND valid_until IS NULL
+                 ) e ON e.memory_id = m.id
+                 WHERE m.tenant = ?1 AND m.slug = ?2
+                 ORDER BY m.file",
+            )?;
+            let rows = stmt.query_map(params![scope.tenant(), scope.slug()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut files: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+            for row in rows {
+                let (file, indexed, entity) = row?;
+                let entry = files.entry(file).or_default();
+                entry.0 = indexed;
+                entry.1.extend(entity);
+            }
+            Ok(files
+                .into_iter()
+                .map(|(file, (indexed, entities))| {
+                    let state = if indexed {
+                        EvidenceState::Indexed
+                    } else {
+                        EvidenceState::Partial
+                    };
+                    FileEvidence::new(file, state, entities)
+                })
+                .collect())
+        })
+    }
+
     /// Files whose commit marker is set, with the time of that sync.
     pub fn synced_files(&self, scope: &GraphScope) -> Result<Vec<SyncedFile>, GraphError> {
         self.with(|conn| {
@@ -1081,6 +1136,10 @@ impl GraphRead for SqliteGraph {
         limit: usize,
     ) -> GraphResult<Vec<Neighbor>> {
         SqliteGraph::neighbors(self, scope, entity, limit)
+    }
+
+    async fn evidence(&self, scope: &GraphScope) -> GraphResult<Vec<FileEvidence>> {
+        SqliteGraph::evidence(self, scope)
     }
 }
 
@@ -1625,6 +1684,7 @@ mod tests {
                 .await?
                 .is_empty()
         );
+        assert!(GraphRead::evidence(&graph, &scope).await?.is_empty());
         // The whole write protocol and the status read.
         assert!(!GraphWrite::memory_is_current(&graph, &scope, "a.md", "sha", "space").await?);
         GraphWrite::set_memory_mtimes(&graph, &scope, &[]).await?;
@@ -1720,6 +1780,183 @@ mod tests {
         assert_eq!(graph.neighbors(&scope(), "gateway", 1)?.len(), 1);
         assert!(graph.neighbors(&scope(), "gatewa", 50)?.is_empty());
         assert_eq!(graph.neighbors(&other, "gateway", 50)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_is_per_file_state_and_live_entities_of_one_scope() -> TestResult {
+        let graph = graph_with(&[("a.md", 1), ("b.md", 1), ("c.md", 1)])?;
+        // a.md: committed, entities from triples (display case kept). A fact with no
+        // subject or object (`replace_facts`) adds none; the fact arms are covered by
+        // `evidence_includes_live_fact_endpoints_only`.
+        graph.replace_triples(
+            &scope(),
+            "a.md",
+            &[
+                triple("Gateway", "uses", "Tailscale"),
+                triple("gateway", "hosts", "LND"),
+                // closed and quarantined triples name no live entity.
+                NativeTriple {
+                    temporal: "formerly".into(),
+                    ..triple("antigo", "uses", "coisa")
+                },
+                NativeTriple {
+                    confidence: 0.1,
+                    ..triple("duvidoso", "uses", "coisa")
+                },
+            ],
+        )?;
+        graph.replace_facts(&scope(), "a.md", &strings(&["um fato"]))?;
+        graph.mark_memory_current(&scope(), "a.md", "sha", "space")?;
+        // b.md: facts and triples but no commit marker: partial, never "stale".
+        graph.replace_triples(&scope(), "b.md", &[triple("Unbound", "runs_on", "Gateway")])?;
+        // c.md: a row with nothing under it and no marker.
+        // d.md: no row at all, so it is absent.
+
+        // Another scope, same tenant and same file names, and another tenant with the
+        // same slug: neither may leak in.
+        let other = GraphScope::unchecked("t", "outro");
+        graph.upsert_memory(&other, "a.md", "a", "", "corpo", 1)?;
+        graph.replace_triples(&other, "a.md", &[triple("alheio", "uses", "intruso")])?;
+        graph.mark_memory_current(&other, "a.md", "sha", "space")?;
+        let foreign = GraphScope::unchecked("u", "s");
+        graph.upsert_memory(&foreign, "z.md", "z", "", "corpo", 1)?;
+        graph.replace_triples(&foreign, "z.md", &[triple("de", "uses", "outro tenant")])?;
+
+        let evidence = graph.evidence(&scope())?;
+        assert_eq!(
+            evidence,
+            vec![
+                FileEvidence::new(
+                    "a.md",
+                    EvidenceState::Indexed,
+                    strings(&["Gateway", "LND", "Tailscale", "gateway"])
+                ),
+                FileEvidence::new(
+                    "b.md",
+                    EvidenceState::Partial,
+                    strings(&["Gateway", "Unbound"])
+                ),
+                FileEvidence::new("c.md", EvidenceState::Partial, Vec::new()),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&evidence[2])?,
+            serde_json::json!({"file": "c.md", "state": "partial", "entities": []})
+        );
+        assert_eq!(
+            graph.evidence(&other)?,
+            vec![FileEvidence::new(
+                "a.md",
+                EvidenceState::Indexed,
+                strings(&["alheio", "intruso"])
+            )]
+        );
+        assert!(
+            graph
+                .evidence(&GraphScope::unchecked("t", "vazio"))?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_includes_live_fact_endpoints_only() -> TestResult {
+        fn memory(file: &str) -> ImportMemory {
+            ImportMemory {
+                file: file.into(),
+                name: Some(file.into()),
+                body: Some("corpo".into()),
+                sha: Some("sha".into()),
+                embedding_space: Some("space".into()),
+                ..ImportMemory::default()
+            }
+        }
+        fn fact(file: &str, text: &str, subject: Option<&str>, object: Option<&str>) -> ImportFact {
+            ImportFact {
+                memory_file: file.into(),
+                text: text.into(),
+                subject: subject.map(str::to_string),
+                object: object.map(str::to_string),
+                ..ImportFact::default()
+            }
+        }
+        let graph = SqliteGraph::open_in_memory()?;
+        graph.import(
+            &scope(),
+            &[memory("a.md"), memory("b.md")],
+            &[
+                // live: both endpoints, in display case.
+                fact("a.md", "vivo", Some("Alice"), Some("Bob")),
+                // live with one endpoint only: the NULL side adds nothing.
+                fact("a.md", "so sujeito", Some("Carol"), None),
+                fact("a.md", "so objeto", None, Some("Dave")),
+                // closed: valid_until set, so neither endpoint counts.
+                ImportFact {
+                    valid_until: Some(10),
+                    ..fact("a.md", "fechado", Some("Velho"), Some("Antigo"))
+                },
+                // a live fact of another file.
+                fact("b.md", "outro", Some("Eve"), Some("Alice")),
+            ],
+            &[],
+        )?;
+        // Same file name and same entity names under another slug and tenant.
+        let other = GraphScope::unchecked("t", "outro");
+        graph.import(
+            &other,
+            &[memory("a.md")],
+            &[fact("a.md", "vivo", Some("AlheioSlug"), Some("Bob"))],
+            &[],
+        )?;
+        let foreign = GraphScope::unchecked("u", "s");
+        graph.import(
+            &foreign,
+            &[memory("a.md")],
+            &[fact("a.md", "vivo", Some("AlheioTenant"), Some("Bob"))],
+            &[],
+        )?;
+
+        assert_eq!(
+            graph.evidence(&scope())?,
+            vec![
+                FileEvidence::new(
+                    "a.md",
+                    EvidenceState::Indexed,
+                    strings(&["Alice", "Bob", "Carol", "Dave"])
+                ),
+                FileEvidence::new("b.md", EvidenceState::Indexed, strings(&["Alice", "Eve"])),
+            ]
+        );
+        assert_eq!(
+            graph.evidence(&other)?,
+            vec![FileEvidence::new(
+                "a.md",
+                EvidenceState::Indexed,
+                strings(&["AlheioSlug", "Bob"])
+            )]
+        );
+        assert_eq!(
+            graph.evidence(&foreign)?,
+            vec![FileEvidence::new(
+                "a.md",
+                EvidenceState::Indexed,
+                strings(&["AlheioTenant", "Bob"])
+            )]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_follows_the_live_triples() -> TestResult {
+        // Triples a memory stops asserting leave its entity list.
+        let graph = graph_with(&[("a.md", 1)])?;
+        graph.replace_triples(&scope(), "a.md", &[triple("A", "uses", "B")])?;
+        graph.mark_memory_current(&scope(), "a.md", "sha", "space")?;
+        graph.replace_triples(&scope(), "a.md", &[triple("C", "uses", "D")])?;
+        let evidence = graph.evidence(&scope())?;
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].entities, ["C", "D"]);
         Ok(())
     }
 

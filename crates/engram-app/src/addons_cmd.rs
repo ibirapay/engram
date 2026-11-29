@@ -314,7 +314,8 @@ mod tests {
                 "native_write",
                 "writer_status",
                 "stats",
-                "neighbors"
+                "neighbors",
+                "evidence"
             ])
         );
         assert_eq!(
@@ -322,7 +323,7 @@ mod tests {
             serde_json::json!(["native"])
         );
         assert_eq!(row(&json, "graph", "neo4j")["selected"], false);
-        // The graphiti row names how to get it in every build, and serves its nine
+        // The graphiti row names how to get it in every build, and serves its ten
         // capabilities only when this binary has it.
         let graphiti = row(&json, "graph", "graphiti");
         assert_eq!(graphiti["feature"], "graphiti");
@@ -331,7 +332,7 @@ mod tests {
         assert_eq!(graphiti["install_deps"].as_array().unwrap().len(), 2);
         assert_eq!(
             graphiti["capabilities"].as_array().unwrap().len(),
-            if cfg!(feature = "graphiti") { 9 } else { 0 }
+            if cfg!(feature = "graphiti") { 10 } else { 0 }
         );
         // Kinds with no selection key report null, not false.
         assert!(row(&json, "embed", "onnx")["selected"].is_null());

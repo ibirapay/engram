@@ -85,7 +85,7 @@ An **add-on** is an optional piece of a build, named in one const registry
 (`kind`: `graph` or `embed`), its canonical config name and legacy aliases, which Cargo
 `feature` builds it, whether it is `compiled` in this binary, the `capabilities` it offers
 (`scope:slug`, `scope:tenant`, `fact_lookup`, `file_recall`, `native_write`, `writer_status`,
-`stats`, `neighbors`, and for graphiti `fact_search`, `entity_resolution`, `multi_hop`,
+`stats`, `neighbors`, `evidence`, and for graphiti `fact_search`, `entity_resolution`, `multi_hop`,
 `temporal`), its `services` and `install_deps`, and the `contract_version` of its
 out-of-process JSON contract (0 = none).
 Rows are always present, so an add-on that is not built in can still be listed and named in a
@@ -113,8 +113,8 @@ add-on is a new row plus its code in the same PR, and the registry is closed at 
   place the selection is turned into a backend (`connect_selected(&selection, config,
   config_path)` is the same step for a caller that resolved the selection itself). A phase that
   adds an add-on adds an enum arm and flips `is_compiled`; no caller changes. For sqlite the facade serves exactly what it served
-  before (fact lookup, keyword and semantic file recall, the sync protocol); `stats` and
-  `neighbors` are in the trait contract and the capability list, with no `GraphClient` caller yet.
+  before (fact lookup, keyword and semantic file recall, the sync protocol); `stats`,
+  `neighbors` and `evidence` are in the trait contract and the capability list, with no `GraphClient` caller yet.
 - **Loads, refuses with a hint.** A selected add-on that is unknown or not built in does not
   make the config unloadable. `connect` returns `GraphError::AddonUnavailable` carrying an
   operator hint; the graph leg of recall puts it in its leg status and the other legs still

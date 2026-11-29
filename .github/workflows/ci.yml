@@ -157,7 +157,7 @@ jobs:
         run: |
           set -euo pipefail
           # Off by default: listed with how to get it, serving nothing. On with the
-          # feature: compiled, nine capabilities. The footprint is the shared fixture's.
+          # feature: compiled, ten capabilities. The footprint is the shared fixture's.
           cargo build --release --locked -p engram-app --bin engram-app --no-default-features \
             --features graphiti --target-dir target/graphiti
           check() {
@@ -176,7 +176,7 @@ jobs:
               {"type": "uv_venv", "dir": fixture["venv_dir"], "requirements": fixture["requirements"]},
               {"type": "compose", "file": fixture["compose_file"]},
           ], row["install_deps"]
-          assert len(row["capabilities"]) == (9 if compiled else 0), row["capabilities"]
+          assert len(row["capabilities"]) == (10 if compiled else 0), row["capabilities"]
           ' "$compiled"
           }
           check target/release/engram-app false

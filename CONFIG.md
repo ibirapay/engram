@@ -210,7 +210,8 @@ venv at `graph/venv` pinned by `graph/requirements.txt`, and `graph/docker-compo
 `capabilities` say **what this binary serves**, so they are empty while `compiled` is false. A
 row with no `feature` that is not compiled (`neo4j`) lists none of them. The capability
 names are `scope:slug` / `scope:tenant` (isolates by store, or by Graphiti `group_id` = tenant
-only), `fact_lookup`, `file_recall`, `native_write`, `writer_status`, `stats`, `neighbors`, and
+only), `fact_lookup`, `file_recall`, `native_write`, `writer_status`, `stats`, `neighbors`,
+`evidence` (per file: whether the graph holds it, and which entities it names), and
 for graphiti `fact_search`, `entity_resolution`, `multi_hop` and `temporal` (see below for
 what each does and does not promise).
 

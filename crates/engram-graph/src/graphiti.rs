@@ -15,6 +15,7 @@
 //! this repository ships never sets `invalid_at`, so today every edge is live unless
 //! Graphiti itself stamped `expired_at`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,8 +24,8 @@ use engram_tenant::GraphScope;
 
 use crate::GraphError;
 use crate::contract::{
-    GraphAddon, GraphBackend, GraphRead, GraphResult, GraphStats, Neighbor, SyncedFile,
-    WriterStatus,
+    EvidenceState, FileEvidence, GraphAddon, GraphBackend, GraphRead, GraphResult, GraphStats,
+    Neighbor, SyncedFile, WriterStatus,
 };
 use crate::neo4j::CypherHttp;
 
@@ -61,6 +62,23 @@ WHERE toLower(n.name) = toLower($entity) \
   AND r.invalid_at IS NULL AND r.expired_at IS NULL \
 RETURN r.name AS rel, m.name AS other, r.fact AS fact \
 ORDER BY r.uuid LIMIT $limit";
+
+/// Which of these episode uuids exist in the group. One statement per tenant, however
+/// many stores it covers; the writer's `done` map says which uuid belongs to which
+/// store and file, so the statement needs no `$slug`.
+const GRAPHITI_EPISODES_PRESENT: &str = "\
+MATCH (e:Episodic) \
+WHERE e.group_id = $tenant AND e.uuid IN $uuids \
+RETURN e.uuid AS uuid";
+
+/// The live edges that cite any of these episodes, with the episodes they cite. Both
+/// endpoints and the edge are checked against the group, as everywhere else here.
+const GRAPHITI_EVIDENCE_EDGES: &str = "\
+MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity) \
+WHERE r.group_id = $tenant AND a.group_id = $tenant AND b.group_id = $tenant \
+  AND r.invalid_at IS NULL AND r.expired_at IS NULL \
+  AND any(u IN coalesce(r.episodes, []) WHERE u IN $uuids) \
+RETURN a.name AS a, b.name AS b, r.episodes AS episodes";
 
 /// The Graphiti graph in Neo4j, read over HTTP. Cheap to clone.
 #[derive(Clone)]
@@ -188,6 +206,14 @@ impl GraphRead for GraphitiGraph {
             .map(|row| Neighbor::new(text(&row, 0), text(&row, 1), text(&row, 2)))
             .collect())
     }
+
+    /// The batch of one: [`GraphitiGraph::evidence_for_stores`] over this store.
+    async fn evidence(&self, scope: &GraphScope) -> GraphResult<Vec<FileEvidence>> {
+        self.evidence_for_stores(scope.tenant(), &[scope.slug()])
+            .await
+            .pop()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
 }
 
 impl WriterStatus for GraphitiGraph {
@@ -200,28 +226,10 @@ impl WriterStatus for GraphitiGraph {
     /// parsed is an error, never "nothing synced".
     async fn synced_files(&self, scope: &GraphScope) -> GraphResult<Vec<SyncedFile>> {
         let slug = scope.slug();
-        if !engram_paths::is_store_component(slug) {
-            return Err(GraphError::Database(format!(
-                "refusing writer state for slug '{slug}': not a single path component"
-            )));
-        }
-        let store = self.state_dir.join(slug);
-        let Some(insert) = read_state(&store.join("insert_state.json"))? else {
-            return Ok(Vec::new());
-        };
-        let done = match insert.get("done") {
-            None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
-            Some(serde_json::Value::Object(done)) => done,
-            Some(_) => {
-                return Err(GraphError::Database(format!(
-                    "unreadable writer state {}: `done` is not an object",
-                    store.join("insert_state.json").display()
-                )));
-            }
-        };
+        let done = self.done_map(slug)?;
         // The writer's own loader treats a missing or broken `sync_state.json` as
         // empty (it is rewritten on the next insert), so a missing sha is `None`.
-        let shas = read_state(&store.join("sync_state.json"))
+        let shas = read_state(&self.state_dir.join(slug).join("sync_state.json"))
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -237,6 +245,178 @@ impl WriterStatus for GraphitiGraph {
             .collect();
         files.sort_by(|a, b| a.file.cmp(&b.file));
         Ok(files)
+    }
+}
+
+impl GraphitiGraph {
+    /// The writer's `done` map for one store: file to the episode uuid it recorded.
+    /// Empty when the store has no directory, no `insert_state.json` or no `done`
+    /// yet; an unreadable state file, or a `done` that is not an object, is an error,
+    /// never "nothing synced".
+    fn done_map(&self, slug: &str) -> GraphResult<serde_json::Map<String, serde_json::Value>> {
+        if !engram_paths::is_store_component(slug) {
+            return Err(GraphError::Database(format!(
+                "refusing writer state for slug '{slug}': not a single path component"
+            )));
+        }
+        let store = self.state_dir.join(slug);
+        let Some(insert) = read_state(&store.join("insert_state.json"))? else {
+            return Ok(Default::default());
+        };
+        match insert.get("done") {
+            None | Some(serde_json::Value::Null) => Ok(Default::default()),
+            Some(serde_json::Value::Object(done)) => Ok(done.clone()),
+            Some(_) => Err(GraphError::Database(format!(
+                "unreadable writer state {}: `done` is not an object",
+                store.join("insert_state.json").display()
+            ))),
+        }
+    }
+
+    /// What the graph holds for each of these stores of one tenant, in the order
+    /// given: one answer per slug.
+    ///
+    /// Store-scoped through the writer state and group-scoped in Cypher. Per slug the
+    /// `done` map gives file to episode uuid; the union of those uuids goes to the
+    /// group in two statements (the episodes that exist, and the live edges citing
+    /// them), however many stores there are, and the rows are split back by uuid. A
+    /// file is `Indexed` when its recorded episode exists in the group and `Partial`
+    /// when the state says done but the group has no such episode. A store whose
+    /// state is unreadable fails alone; a failed request fails every store of the
+    /// tenant with the same message. No uuids, no query.
+    pub async fn evidence_for_stores(
+        &self,
+        tenant: &str,
+        slugs: &[&str],
+    ) -> Vec<GraphResult<Vec<FileEvidence>>> {
+        /// One file of one requested store, by position in `slugs`.
+        struct Target {
+            store: usize,
+            file: String,
+        }
+        let mut answers: Vec<Option<GraphResult<Vec<FileEvidence>>>> =
+            slugs.iter().map(|_| None).collect();
+        // Per store: its files, with the uuid each recorded (None: the state names a
+        // file but no usable uuid, which can never be found in the group).
+        type Recorded = Vec<(String, Option<String>)>;
+        let mut stores: Vec<(usize, Recorded)> = Vec::new();
+        let mut by_uuid: HashMap<String, Vec<Target>> = HashMap::new();
+        for (store, slug) in slugs.iter().enumerate() {
+            match self.done_map(slug) {
+                Err(error) => answers[store] = Some(Err(error)),
+                Ok(done) => {
+                    let mut files = Vec::with_capacity(done.len());
+                    for (file, uuid) in done {
+                        let uuid = uuid
+                            .as_str()
+                            .filter(|uuid| !uuid.is_empty())
+                            .map(str::to_string);
+                        if let Some(uuid) = &uuid {
+                            by_uuid.entry(uuid.clone()).or_default().push(Target {
+                                store,
+                                file: file.clone(),
+                            });
+                        }
+                        files.push((file, uuid));
+                    }
+                    stores.push((store, files));
+                }
+            }
+        }
+
+        let mut uuids: Vec<&str> = by_uuid.keys().map(String::as_str).collect();
+        uuids.sort_unstable();
+        let reads = if uuids.is_empty() {
+            Ok((Vec::new(), Vec::new()))
+        } else {
+            let parameters = serde_json::json!({"tenant": tenant, "uuids": uuids});
+            let (present, edges) = tokio::join!(
+                self.cypher
+                    .rows(GRAPHITI_EPISODES_PRESENT, parameters.clone()),
+                self.cypher.rows(GRAPHITI_EVIDENCE_EDGES, parameters),
+            );
+            present.and_then(|present| Ok((present, edges?)))
+        };
+        let (present, edges) = match reads {
+            Ok(rows) => rows,
+            Err(error) => {
+                for (store, _) in stores {
+                    answers[store] = Some(Err(same_failure(&error)));
+                }
+                return answers.into_iter().flatten().collect();
+            }
+        };
+
+        let present: std::collections::HashSet<&str> = present
+            .iter()
+            .filter_map(|row| row.first().and_then(|uuid| uuid.as_str()))
+            .collect();
+        // (store, file) to the entity names of its live edges.
+        let mut entities: HashMap<(usize, String), Vec<String>> = HashMap::new();
+        for row in &edges {
+            let name = |at: usize| row.get(at).and_then(|value| value.as_str());
+            let (Some(a), Some(b), Some(cited)) = (
+                name(0),
+                name(1),
+                row.get(2).and_then(|value| value.as_array()),
+            ) else {
+                continue;
+            };
+            for uuid in cited.iter().filter_map(|uuid| uuid.as_str()) {
+                for target in by_uuid.get(uuid).into_iter().flatten() {
+                    let names = entities
+                        .entry((target.store, target.file.clone()))
+                        .or_default();
+                    names.push(a.to_string());
+                    names.push(b.to_string());
+                }
+            }
+        }
+
+        for (store, files) in stores {
+            let evidence: BTreeMap<String, FileEvidence> = files
+                .into_iter()
+                .map(|(file, uuid)| {
+                    let state = match &uuid {
+                        Some(uuid) if present.contains(uuid.as_str()) => EvidenceState::Indexed,
+                        _ => EvidenceState::Partial,
+                    };
+                    let names = match state {
+                        EvidenceState::Indexed => {
+                            entities.remove(&(store, file.clone())).unwrap_or_default()
+                        }
+                        EvidenceState::Partial => Vec::new(),
+                    };
+                    (file.clone(), FileEvidence::new(file, state, names))
+                })
+                .collect();
+            answers[store] = Some(Ok(evidence.into_values().collect()));
+        }
+        answers.into_iter().flatten().collect()
+    }
+}
+
+/// The same failure again, for each store a failed batch covered. `GraphError` is not
+/// `Clone` (it wraps a `reqwest::Error`), so a transport failure becomes a database
+/// error carrying its message.
+fn same_failure(error: &GraphError) -> GraphError {
+    match error {
+        GraphError::Uri(message) => GraphError::Uri(message.clone()),
+        GraphError::Database(message) => GraphError::Database(message.clone()),
+        GraphError::AddonUnavailable(hint) => GraphError::AddonUnavailable(hint.clone()),
+        GraphError::Unsupported { addon, capability } => {
+            GraphError::Unsupported { addon, capability }
+        }
+        GraphError::ContractMismatch {
+            addon,
+            expected,
+            found,
+        } => GraphError::ContractMismatch {
+            addon,
+            expected: *expected,
+            found: found.clone(),
+        },
+        other => GraphError::Database(other.to_string()),
     }
 }
 
@@ -529,6 +709,7 @@ mod tests {
             Capability::WriterStatus,
             Capability::Stats,
             Capability::Neighbors,
+            Capability::Evidence,
             Capability::FactSearch,
             Capability::EntityResolution,
             Capability::MultiHop,
@@ -543,7 +724,7 @@ mod tests {
         ] {
             assert!(!graph.supports(capability), "{}", capability.name());
         }
-        assert_eq!(graph.addon().descriptor().capabilities.len(), 9);
+        assert_eq!(graph.addon().descriptor().capabilities.len(), 10);
     }
 
     #[tokio::test]
@@ -719,6 +900,313 @@ mod tests {
                 "{slug:?}: {error}"
             );
         }
+    }
+
+    /// A fake endpoint that answers by statement text, recording every request.
+    async fn fake_routes(
+        answer: impl Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    ) -> (CypherHttp, Seen) {
+        type Answer = Arc<dyn Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync>;
+        #[derive(Clone)]
+        struct Routes {
+            seen: Seen,
+            answer: Answer,
+        }
+        async fn handle(
+            State(routes): State<Routes>,
+            Json(body): Json<serde_json::Value>,
+        ) -> (StatusCode, Json<serde_json::Value>) {
+            let statement = body["statements"][0]["statement"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let parameters = body["statements"][0]["parameters"].clone();
+            let reply = (routes.answer)(&statement, &parameters);
+            routes.seen.lock().unwrap().push((statement, parameters));
+            (StatusCode::OK, Json(reply))
+        }
+        let seen: Seen = Arc::default();
+        let app = Router::new()
+            .route("/db/neo4j/tx/commit", post(handle))
+            .with_state(Routes {
+                seen: seen.clone(),
+                answer: Arc::new(answer),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/db/neo4j/tx/commit",
+            listener.local_addr().unwrap()
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let cypher =
+            CypherHttp::new(url, "u".into(), "p".into(), Some(Duration::from_secs(5))).unwrap();
+        (cypher, seen)
+    }
+
+    fn write_done(dir: &TempDir, slug: &str, done: &str) {
+        write(
+            &dir.0.join(slug).join("insert_state.json"),
+            &format!(r#"{{"done": {done}}}"#),
+        );
+    }
+
+    /// Two stores of one tenant, each with files whose episodes are or are not in the
+    /// group; the group holds `ep-1`, `ep-2`, `ep-4` (never `ep-3`).
+    async fn evidence_graph(dir: &TempDir) -> (GraphitiGraph, Seen) {
+        write_done(
+            dir,
+            "-root",
+            r#"{"a.md": "ep-1", "b.md": "ep-2", "gone.md": "ep-3"}"#,
+        );
+        write_done(dir, "-proj", r#"{"c.md": "ep-4", "d.md": 7, "e.md": ""}"#);
+        let (cypher, seen) = fake_routes(|statement, _| {
+            if statement == GRAPHITI_EPISODES_PRESENT {
+                rows(serde_json::json!([["ep-1"], ["ep-2"], ["ep-4"], ["ep-zz"]]))
+            } else if statement == GRAPHITI_EVIDENCE_EDGES {
+                rows(serde_json::json!([
+                    ["Traefik", "gateway", ["ep-1"]],
+                    ["gateway", "Unbound", ["ep-1", "ep-4", "ep-unrelated"]],
+                    ["Adguard", "Unbound", ["ep-2"]],
+                    // cites the missing episode only: an edge cannot index a file whose
+                    // own episode is absent.
+                    ["Fantasma", "Outro", ["ep-3"]],
+                    [null, "x", ["ep-1"]],
+                    ["no", "episodes", null]
+                ]))
+            } else {
+                panic!("unexpected statement {statement}")
+            }
+        })
+        .await;
+        (GraphitiGraph::with_transport(cypher, dir.0.clone()), seen)
+    }
+
+    #[tokio::test]
+    async fn two_stores_of_a_tenant_send_one_statement_pair_and_split_by_uuid() {
+        let dir = TempDir::new("evidence");
+        let (graph, seen) = evidence_graph(&dir).await;
+        let answers = graph
+            .evidence_for_stores("homelab", &["-root", "-proj"])
+            .await;
+        assert_eq!(answers.len(), 2);
+        assert_eq!(
+            answers[0].as_ref().unwrap(),
+            &vec![
+                FileEvidence::new(
+                    "a.md",
+                    EvidenceState::Indexed,
+                    tokens(&["Traefik", "gateway", "Unbound"])
+                ),
+                FileEvidence::new(
+                    "b.md",
+                    EvidenceState::Indexed,
+                    tokens(&["Adguard", "Unbound"])
+                ),
+                // The state says done, the group has no ep-3: partial, no entities.
+                FileEvidence::new("gone.md", EvidenceState::Partial, Vec::new()),
+            ]
+        );
+        assert_eq!(
+            answers[1].as_ref().unwrap(),
+            &vec![
+                FileEvidence::new(
+                    "c.md",
+                    EvidenceState::Indexed,
+                    tokens(&["Unbound", "gateway"])
+                ),
+                // A uuid that is not a string, or empty, can never be found.
+                FileEvidence::new("d.md", EvidenceState::Partial, Vec::new()),
+                FileEvidence::new("e.md", EvidenceState::Partial, Vec::new()),
+            ]
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one statement pair for the whole tenant");
+        let mut statements: Vec<&str> = seen.iter().map(|(text, _)| text.as_str()).collect();
+        statements.sort_unstable();
+        let mut expected = vec![GRAPHITI_EPISODES_PRESENT, GRAPHITI_EVIDENCE_EDGES];
+        expected.sort_unstable();
+        assert_eq!(statements, expected);
+        for (statement, parameters) in seen.iter() {
+            assert!(!statement.contains("$slug"), "{statement}");
+            assert!(statement.contains("$tenant") && statement.contains("$uuids"));
+            assert_eq!(
+                *parameters,
+                serde_json::json!({"tenant": "homelab", "uuids": ["ep-1", "ep-2", "ep-3", "ep-4"]})
+            );
+        }
+        assert!(GRAPHITI_EVIDENCE_EDGES.contains("r.invalid_at IS NULL AND r.expired_at IS NULL"));
+        for side in [
+            "r.group_id = $tenant",
+            "a.group_id = $tenant",
+            "b.group_id = $tenant",
+        ] {
+            assert!(GRAPHITI_EVIDENCE_EDGES.contains(side), "{side}");
+        }
+        assert!(GRAPHITI_EPISODES_PRESENT.contains("e.group_id = $tenant"));
+    }
+
+    #[tokio::test]
+    async fn the_trait_method_is_the_batch_of_one() {
+        let dir = TempDir::new("evidence-one");
+        let (graph, seen) = evidence_graph(&dir).await;
+        let one = GraphScope::unchecked("homelab", "-proj");
+        let files = graph.evidence(&one).await.unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| (f.file.as_str(), f.state))
+                .collect::<Vec<_>>(),
+            vec![
+                ("c.md", EvidenceState::Indexed),
+                ("d.md", EvidenceState::Partial),
+                ("e.md", EvidenceState::Partial),
+            ]
+        );
+        // Only this store's uuid went to the group.
+        for (_, parameters) in seen.lock().unwrap().iter() {
+            assert_eq!(parameters["uuids"], serde_json::json!(["ep-4"]));
+        }
+        // A store with no state: empty answer, and no query.
+        let (graph, seen) = graph_over(rows(serde_json::json!([]))).await;
+        assert!(
+            graph
+                .evidence(&GraphScope::unchecked("homelab", "-nada"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(graph.supports(Capability::Evidence));
+    }
+
+    #[tokio::test]
+    async fn no_uuids_means_no_query() {
+        let dir = TempDir::new("evidence-empty");
+        write_done(&dir, "-empty", "{}");
+        write(
+            &dir.0.join("-noshape").join("insert_state.json"),
+            r#"{"entities": {}}"#,
+        );
+        let (cypher, seen) = fake_routes(|_, _| panic!("no query expected")).await;
+        let graph = GraphitiGraph::with_transport(cypher, dir.0.clone());
+        let answers = graph
+            .evidence_for_stores("homelab", &["-empty", "-noshape", "-missing"])
+            .await;
+        assert_eq!(answers.len(), 3);
+        for answer in &answers {
+            assert!(answer.as_ref().unwrap().is_empty());
+        }
+        // A store whose files all lack a usable uuid still names them, partial, and
+        // still sends nothing.
+        write_done(&dir, "-nouuid", r#"{"a.md": null}"#);
+        let answers = graph.evidence_for_stores("homelab", &["-nouuid"]).await;
+        assert_eq!(
+            answers[0].as_ref().unwrap(),
+            &vec![FileEvidence::new(
+                "a.md",
+                EvidenceState::Partial,
+                Vec::new()
+            )]
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(graph.evidence_for_stores("homelab", &[]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_state_fails_that_store_only() {
+        let dir = TempDir::new("evidence-corrupt");
+        write_done(&dir, "-good", r#"{"a.md": "ep-1"}"#);
+        write(&dir.0.join("-bad").join("insert_state.json"), "{broken");
+        write(
+            &dir.0.join("-shape").join("insert_state.json"),
+            r#"{"done": []}"#,
+        );
+        let (cypher, seen) = fake_routes(|statement, _| {
+            if statement == GRAPHITI_EPISODES_PRESENT {
+                rows(serde_json::json!([["ep-1"]]))
+            } else {
+                rows(serde_json::json!([["A", "B", ["ep-1"]]]))
+            }
+        })
+        .await;
+        let graph = GraphitiGraph::with_transport(cypher, dir.0.clone());
+        let answers = graph
+            .evidence_for_stores("homelab", &["-bad", "-good", "../x", "-shape"])
+            .await;
+        assert_eq!(answers.len(), 4);
+        let unreadable = |answer: &GraphResult<Vec<FileEvidence>>, needle: &str| matches!(answer, Err(GraphError::Database(message)) if message.contains(needle));
+        assert!(
+            unreadable(&answers[0], "unreadable writer state"),
+            "{:?}",
+            answers[0]
+        );
+        assert_eq!(
+            answers[1].as_ref().unwrap(),
+            &vec![FileEvidence::new(
+                "a.md",
+                EvidenceState::Indexed,
+                tokens(&["A", "B"])
+            )]
+        );
+        assert!(
+            unreadable(&answers[2], "refusing writer state"),
+            "{:?}",
+            answers[2]
+        );
+        assert!(unreadable(&answers[3], "not an object"), "{:?}", answers[3]);
+        // The good store's uuid alone went out: one pair.
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_fails_every_store_of_the_tenant() {
+        let dir = TempDir::new("evidence-fail");
+        write_done(&dir, "-a", r#"{"a.md": "ep-1"}"#);
+        write_done(&dir, "-b", r#"{"b.md": "ep-2"}"#);
+        write(&dir.0.join("-bad").join("insert_state.json"), "{broken");
+        let (cypher, _) = fake_routes(|_, _| {
+            serde_json::json!({
+                "results": [],
+                "errors": [{"code": "Neo.ClientError.Statement.SyntaxError", "message": "boom"}]
+            })
+        })
+        .await;
+        let graph = GraphitiGraph::with_transport(cypher, dir.0.clone());
+        let answers = graph
+            .evidence_for_stores("homelab", &["-a", "-bad", "-b"])
+            .await;
+        for at in [0, 2] {
+            assert!(
+                matches!(&answers[at], Err(GraphError::Database(message)) if message == "boom"),
+                "{at}: {:?}",
+                answers[at]
+            );
+        }
+        // The unreadable store keeps its own error, not the batch's.
+        assert!(
+            matches!(&answers[1], Err(GraphError::Database(message))
+                if message.starts_with("unreadable writer state")),
+            "{:?}",
+            answers[1]
+        );
+
+        // A dead endpoint is the same failure for each store, as a message.
+        let dead = CypherHttp::new(
+            "http://127.0.0.1:1/x".into(),
+            "u".into(),
+            "p".into(),
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let graph = GraphitiGraph::with_transport(dead, dir.0.clone());
+        let answers = graph.evidence_for_stores("homelab", &["-a", "-b"]).await;
+        let messages: Vec<String> = answers
+            .iter()
+            .map(|answer| answer.as_ref().unwrap_err().to_string())
+            .collect();
+        assert_eq!(messages[0], messages[1]);
+        assert!(messages[0].contains("request failed"), "{}", messages[0]);
     }
 
     #[test]

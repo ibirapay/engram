@@ -93,6 +93,17 @@ pub trait GraphRead: GraphBackend {
     ) -> impl Future<Output = GraphResult<Vec<Neighbor>>> + Send {
         std::future::ready(unsupported(self, Capability::Neighbors))
     }
+
+    /// `Capability::Evidence`. For each file the graph knows of this store, how far
+    /// it got (see [`EvidenceState`]) and the entity names it holds. A file the graph
+    /// has never seen is absent: "unindexed" is the caller's set difference against
+    /// the store's own files. Sorted by file name.
+    fn evidence(
+        &self,
+        _scope: &GraphScope,
+    ) -> impl Future<Output = GraphResult<Vec<FileEvidence>>> + Send {
+        std::future::ready(unsupported(self, Capability::Evidence))
+    }
 }
 
 /// `Capability::NativeWrite`.
@@ -250,6 +261,44 @@ pub fn check_contract(addon: GraphAddon, reply: &serde_json::Value) -> GraphResu
     })
 }
 
+/// How far a file got into the graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceState {
+    /// The writer's commit marker is set (SQLite: `sha IS NOT NULL`; Graphiti: the
+    /// episode the writer recorded for the file exists in the group).
+    Indexed,
+    /// The graph holds a row for the file but not the commit marker, or the writer's
+    /// state names an episode the group does not have. A sync was interrupted, or
+    /// the graph lost data; `graph_maint --reinsert-missing` repairs the second.
+    Partial,
+}
+
+/// What the graph holds for one file of one store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct FileEvidence {
+    pub file: String,
+    pub state: EvidenceState,
+    /// Entity names in their display case, sorted and distinct.
+    pub entities: Vec<String>,
+}
+
+impl FileEvidence {
+    /// Sorts and de-duplicates `entities` and drops empty names, so every backend
+    /// answers in one canonical shape.
+    pub fn new(file: impl Into<String>, state: EvidenceState, mut entities: Vec<String>) -> Self {
+        entities.retain(|entity| !entity.is_empty());
+        entities.sort();
+        entities.dedup();
+        Self {
+            file: file.into(),
+            state,
+            entities,
+        }
+    }
+}
+
 /// Counts of one store. Serialises to the JSON `/api/graph/stats` returns today.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
@@ -341,6 +390,7 @@ mod tests {
             refusal(bare.neighbors(&scope, "x", 1).await),
             ("neo4j", "neighbors")
         );
+        assert_eq!(refusal(bare.evidence(&scope).await), ("neo4j", "evidence"));
         assert!(!bare.supports(Capability::FactLookup));
         assert_eq!(
             GraphError::Unsupported {
@@ -415,6 +465,26 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&stamped).unwrap(),
             serde_json::json!({"file": "a.md", "synced_at": null, "content_sha256": "ab"})
+        );
+    }
+
+    #[test]
+    fn file_evidence_is_canonical_and_serialises_in_snake_case() {
+        let evidence = FileEvidence::new(
+            "a.md",
+            EvidenceState::Partial,
+            ["gateway", "", "Traefik", "gateway"]
+                .map(String::from)
+                .to_vec(),
+        );
+        assert_eq!(evidence.entities, ["Traefik", "gateway"]);
+        assert_eq!(
+            serde_json::to_value(&evidence).unwrap(),
+            serde_json::json!({"file": "a.md", "state": "partial", "entities": ["Traefik", "gateway"]})
+        );
+        assert_eq!(
+            serde_json::to_value(EvidenceState::Indexed).unwrap(),
+            serde_json::json!("indexed")
         );
     }
 

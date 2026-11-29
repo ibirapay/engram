@@ -62,6 +62,9 @@ pub enum Capability {
     Stats,
     /// `GraphRead::neighbors`.
     Neighbors,
+    /// `GraphRead::evidence`: per file, whether the graph holds it and which
+    /// entities it names.
+    Evidence,
     /// Graphiti's own search (`g.search`): the recall mode and `memory_search_facts`.
     FactSearch,
     /// Entities are named nodes shared by the memories of one store (an exact-name
@@ -86,6 +89,7 @@ impl Capability {
             Capability::WriterStatus => "writer_status",
             Capability::Stats => "stats",
             Capability::Neighbors => "neighbors",
+            Capability::Evidence => "evidence",
             Capability::FactSearch => "fact_search",
             Capability::EntityResolution => "entity_resolution",
             Capability::MultiHop => "multi_hop",
@@ -263,6 +267,7 @@ mod tests {
             (Capability::WriterStatus, "writer_status"),
             (Capability::Stats, "stats"),
             (Capability::Neighbors, "neighbors"),
+            (Capability::Evidence, "evidence"),
             (Capability::ScopeTenant, "scope:tenant"),
             (Capability::FactSearch, "fact_search"),
             (Capability::EntityResolution, "entity_resolution"),
@@ -313,9 +318,11 @@ mod tests {
                 Capability::WriterStatus,
                 Capability::Stats,
                 Capability::Neighbors,
+                Capability::Evidence,
             ]
         );
         assert!(GraphAddon::Sqlite.supports(Capability::Stats));
+        assert!(GraphAddon::Sqlite.supports(Capability::Evidence));
         // Capabilities describe this binary: Graphiti serves them only when built.
         assert_eq!(
             GraphAddon::Graphiti.supports(Capability::Stats),
@@ -401,6 +408,7 @@ mod tests {
             Capability::WriterStatus,
             Capability::Stats,
             Capability::Neighbors,
+            Capability::Evidence,
             Capability::FactSearch,
             Capability::EntityResolution,
             Capability::MultiHop,
@@ -432,7 +440,8 @@ mod tests {
                 "native_write",
                 "writer_status",
                 "stats",
-                "neighbors"
+                "neighbors",
+                "evidence"
             ])
         );
         assert_eq!(rows[1]["aliases"], serde_json::json!(["native"]));
@@ -447,7 +456,7 @@ mod tests {
         assert_eq!(rows[2]["install_deps"][1]["type"], "compose");
         assert_eq!(
             rows[2]["capabilities"].as_array().unwrap().len(),
-            if cfg!(feature = "graphiti") { 9 } else { 0 }
+            if cfg!(feature = "graphiti") { 10 } else { 0 }
         );
         assert_eq!(rows[3]["kind"], "embed");
         assert_eq!(rows[3]["feature"], "embed-onnx");
