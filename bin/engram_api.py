@@ -30,6 +30,20 @@ if str(ENGRAM_VECTOR) not in sys.path:
     sys.path.insert(0, str(ENGRAM_VECTOR))
 import memory_ai  # noqa: E402
 
+# The graph is read through `engram-graph-query` (bin/engram_graph_query.py), never from
+# the SQLite file here: one implementation of the (tenant, slug)-scoped reads, in Rust,
+# for every graph add-on. Both imports are guarded so an install whose bin/ predates the
+# helper still serves everything else; the graph routes then answer 503 and say why.
+try:
+    import engram_graph_query as _gq
+except Exception as _gq_error:  # pragma: no cover - exercised through the 503 path
+    _gq = None
+    _GQ_IMPORT_ERROR = str(_gq_error)
+try:
+    import engram_addons as _addons
+except Exception:  # pragma: no cover
+    _addons = None
+
 try:
     from fastapi import FastAPI, HTTPException, Body
     from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -218,7 +232,7 @@ async def login(request: Request):
 
 @app.get("/api/health")
 def health():
-    out = {"backend": None, "graph": "sqlite", "daemon": None, "store": str(STORE()), "memories": 0}
+    out = {"backend": None, "graph": _graph_addon_name(), "daemon": None, "store": str(STORE()), "memories": 0}
     try:
         import engram_llm
         out.update(engram_llm.health(memory_ai.load()))
@@ -442,19 +456,83 @@ def recall_hybrid(q: str, k: int = 6, type: str = ""):
     return {"query": q, "results": results, "sources_used": sources}
 
 
-# ---- graph (the SQLite file the Rust sync writes: <engram home>/index/graph.db) ----
-def _graph_sql(sql, params=()):
-    """Read-only query against the SQLite graph (stdlib only: no driver, no venv)."""
-    import sqlite3
+# ---- graph stats / neighbors: scoped by (tenant, slug) -----------------------------------
+# The one-store API answers for ITS store: the owner of `_slug()` and that slug. The
+# whole-install view is opt-in (`scope=all`) and never a guess: a backend that cannot
+# answer is a 503, not a partial sum presented as a total.
+_SKIPPED_KINDS = ("unowned_store", "invalid_slug")      # a store with no graph identity here
+_SCOPE_KINDS = ("unowned_store", "invalid_slug", "foreign_slug")  # the caller named a bad scope
+
+
+def _graph_addon_name() -> str:
+    """The selected graph add-on (canonical name; the raw value when it is unknown)."""
+    if _addons is None:
+        return "unknown"
     try:
-        con = sqlite3.connect(f"file:{GRAPH_DB}?mode=ro", uri=True, timeout=5)
-        con.row_factory = sqlite3.Row
-        try:
-            return [dict(r) for r in con.execute(sql, params)]
-        finally:
-            con.close()
-    except Exception as e:
-        raise HTTPException(503, f"graph unavailable: {e}")
+        raw = _addons.graph_raw(memory_ai.load(), os.environ)
+        return _addons.canonical_graph_addon(raw) or raw
+    except Exception:
+        return "unknown"
+
+
+def _tenant_arg():
+    """ENGRAM_TENANT, passed to the binary as a cross-check for one-store reads only."""
+    return (os.environ.get("ENGRAM_TENANT") or "").strip() or None
+
+
+def _graph_query(call, *args, **kwargs):
+    """Run one engram_graph_query verb, mapping its exceptions to HTTP errors:
+    usage gives 400, a refusal (add-on not built, verb unsupported) 501, anything
+    that means the graph cannot be asked 503."""
+    if _gq is None:
+        raise HTTPException(503, "graph unavailable: engram_graph_query.py is not installed "
+                                 "beside the API (%s); run install.sh" % _GQ_IMPORT_ERROR)
+    kwargs.setdefault("config", memory_ai.CONFIG_PATH)
+    kwargs.setdefault("engram_bin", ENGRAM_BIN)
+    try:
+        return getattr(_gq, call)(*args, **kwargs)
+    except _gq.GraphQueryUsage as e:
+        raise HTTPException(400, str(e))
+    except _gq.GraphQueryRefused as e:
+        raise HTTPException(501, str(e))
+    except _gq.GraphQueryError as e:
+        raise HTTPException(503, "graph unavailable: %s" % e)
+
+
+def _row_error(row) -> str:
+    error = row.get("error") if isinstance(row.get("error"), dict) else {}
+    return str(error.get("message") or error.get("kind") or "the graph answered with an error")
+
+
+def _raise_row(row) -> None:
+    """A failed row of a one-store answer as an HTTP error."""
+    error = row.get("error") if isinstance(row.get("error"), dict) else {}
+    if error.get("kind") in _SCOPE_KINDS:
+        raise HTTPException(400, _row_error(row))
+    raise HTTPException(503, "graph unavailable: %s" % _row_error(row))
+
+
+def _counts(stats) -> dict:
+    """{episodes, entities, facts} as ints, or a 503: the document broke its contract."""
+    keys = ("episodes", "entities", "facts")
+    if not isinstance(stats, dict) or not all(
+            isinstance(stats.get(k), int) and not isinstance(stats.get(k), bool) for k in keys):
+        raise HTTPException(503, "graph unavailable: engram-graph-query returned malformed counts")
+    return {k: stats[k] for k in keys}
+
+
+def _on_disk_slugs() -> list:
+    """Every store directory under <home>/.claude/projects, as Atlas lists them: a store
+    reached through a symlink is the same memories, so the real directory wins."""
+    root = HOME / ".claude" / "projects"
+    if not root.exists():
+        return []
+    seen, out = set(), []
+    for store in sorted(root.glob("*/memory"), key=lambda p: (p.is_symlink(), p)):
+        if store.is_dir() and store.resolve() not in seen:
+            seen.add(store.resolve())
+            out.append(store.parent.name)
+    return sorted(out)
 
 
 @app.get("/api/graph/recall")
@@ -467,23 +545,65 @@ def graph_recall(q: str, k: int = 6):
 
 
 @app.get("/api/graph/stats")
-def graph_stats():
-    rows = _graph_sql(
-        "SELECT (SELECT COUNT(*) FROM memories) AS episodes, "
-        "(SELECT COUNT(*) FROM (SELECT subject_l AS n FROM triples UNION SELECT object_l FROM triples)) AS entities, "
-        "(SELECT COUNT(*) FROM facts WHERE valid_until IS NULL) + "
-        "(SELECT COUNT(*) FROM triples WHERE status = 'active' AND valid_until IS NULL) AS facts")
-    return rows[0] if rows else {"episodes": 0, "entities": 0, "facts": 0}
+def graph_stats(scope: str = "store"):
+    """Graph counts. `scope=store` (default) is the active store: the owner of the
+    store this API serves and its slug. A tenant-wide add-on (graphiti) answers for the
+    tenant's whole group and says so in `scope.granularity`. `scope=all` is every store
+    on disk, with `totals` that count each distinct scope once."""
+    if scope not in ("store", "all"):
+        raise HTTPException(400, "scope must be 'store' or 'all', not %r" % scope)
+    if scope == "all":
+        return _graph_stats_all()
+    slug = _slug()
+    doc = _graph_query("stats", [slug], tenant=_tenant_arg())
+    row = _gq.rows_by_slug(doc).get(slug)
+    if row is None:
+        raise HTTPException(503, "graph unavailable: engram-graph-query returned no row for '%s'" % slug)
+    if row.get("ok") is not True:
+        _raise_row(row)
+    out = _counts(row.get("stats"))
+    out["addon"] = doc.get("addon")
+    out["scope"] = {"tenant": row.get("tenant"), "slug": slug, "granularity": doc.get("granularity")}
+    return out
+
+
+def _graph_stats_all() -> dict:
+    slugs = _on_disk_slugs()
+    if not slugs:                       # nothing on disk: a truthful zero, no spawn
+        return {"totals": {"episodes": 0, "entities": 0, "facts": 0}, "addon": _graph_addon_name(),
+                "scope": "all", "stores": [], "skipped": []}
+    doc = _graph_query("stats", slugs)  # never --tenant: this call spans tenants
+    stores, skipped = [], []
+    for row in doc.get("rows", []):
+        if row.get("ok") is True:
+            stores.append(row)
+            continue
+        error = row.get("error") if isinstance(row.get("error"), dict) else {}
+        if error.get("kind") in _SKIPPED_KINDS:
+            skipped.append({"slug": row.get("slug"), "kind": error.get("kind"),
+                            "message": error.get("message")})
+        else:   # backend, timeout, contract, ...: never a partial sum
+            raise HTTPException(503, "graph unavailable: %s (store '%s')" % (
+                _row_error(row), row.get("slug")))
+    totals = doc.get("totals")
+    if not stores and not isinstance(totals, dict):
+        totals = {"episodes": 0, "entities": 0, "facts": 0}
+    return {"totals": _counts(totals), "addon": doc.get("addon"), "scope": "all",
+            "granularity": doc.get("granularity"), "stores": stores, "skipped": skipped}
 
 
 @app.get("/api/graph/neighbors")
 def graph_neighbors(entity: str):
-    e = entity.lower()
-    rows = _graph_sql(
-        "SELECT relation AS rel, CASE WHEN subject_l = ?1 THEN object ELSE subject END AS other, "
-        "subject || ' ' || relation || ' ' || object AS fact FROM triples "
-        "WHERE status = 'active' AND valid_until IS NULL AND (subject_l = ?1 OR object_l = ?1) LIMIT 50", (e,))
-    return {"entity": entity, "edges": rows}
+    """Live relationships of `entity` in the active store's scope (the same scope as
+    `/api/graph/stats`), at most 50."""
+    slug = _slug()
+    row = _graph_query("neighbors", slug, entity, 50, tenant=_tenant_arg())
+    if row.get("ok") is not True:
+        _raise_row(row)
+    edges = row.get("edges")
+    if not isinstance(edges, list):
+        raise HTTPException(503, "graph unavailable: engram-graph-query returned no edge list")
+    return {"entity": entity, "edges": edges}
 
 
 # ---- serve the SPA --------------------------------------------------------
