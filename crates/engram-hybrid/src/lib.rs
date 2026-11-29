@@ -1302,6 +1302,147 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A temp tenant whose vault holds the given pages, plus its config path.
+    /// Vector disabled, so a search is the pure keyword leg.
+    fn wiki_fixture(tag: &str, pages: &[(&str, &str)]) -> (PathBuf, PathBuf, Tenant) {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-hybrid-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(vault.join("_agent")).unwrap();
+        for (path, body) in pages {
+            let file = vault.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        }
+        let yaml = format!(
+            "vector_store:\n  enabled: false\ntenants:\n  t:\n    slugs: ['-t']\n    vault: {}\n",
+            vault.display()
+        );
+        let config: Config = serde_yaml::from_str(&yaml).unwrap();
+        config.validate().unwrap();
+        let tenant = Tenant::resolve(&config, Some("t")).unwrap();
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(&config_path, &yaml).unwrap();
+        (dir, config_path, tenant)
+    }
+
+    const TEST_SECRET: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+
+    /// A page with a credential in its title, a heading and its body. The vault
+    /// is hand-authored and never passed a save-time guard, so search must
+    /// redact what it hands the model, as fetch already does.
+    fn secret_page() -> String {
+        format!(
+            "---\ntitle: Deploy {TEST_SECRET}\n---\n# Deploy {TEST_SECRET}\n\n## Rotate {TEST_SECRET}\n\nzebrafish token={TEST_SECRET}\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn search_redacts_what_it_returns() {
+        let (dir, config_path, tenant) =
+            wiki_fixture("search-redact", &[("Runbooks/Deploy.md", &secret_page())]);
+        let out = wiki_search(&config_path, &tenant, "zebrafish", 5)
+            .await
+            .unwrap();
+        assert!(!out.results.is_empty(), "the page was not found");
+        for hit in &out.results {
+            for field in [&hit.title, &hit.breadcrumb, &hit.text] {
+                assert!(!field.contains(TEST_SECRET), "a credential leaked: {field}");
+            }
+        }
+        let hit = &out.results[0];
+        assert!(
+            hit.title.contains(engram_secrets::REDACTION),
+            "{}",
+            hit.title
+        );
+        assert!(
+            hit.breadcrumb.contains(engram_secrets::REDACTION),
+            "{}",
+            hit.breadcrumb
+        );
+        assert!(hit.text.contains(engram_secrets::REDACTION), "{}", hit.text);
+        // the serialized form, which is what crosses MCP, is clean too
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains(TEST_SECRET), "{json}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_secret_shaped_heading_round_trips_from_search_to_fetch() {
+        let (dir, config_path, tenant) = wiki_fixture(
+            "heading-round-trip",
+            &[("Runbooks/Deploy.md", &secret_page())],
+        );
+        let out = wiki_search(&config_path, &tenant, "zebrafish", 5)
+            .await
+            .unwrap();
+        let hit = &out.results[0];
+        // the last breadcrumb part, exactly as search printed it
+        let printed = hit.breadcrumb.rsplit(" > ").next().unwrap().to_string();
+        assert!(printed.contains(engram_secrets::REDACTION), "{printed}");
+        let page = wiki_fetch(&tenant, &hit.path, Some(&printed), 8000).unwrap();
+        assert!(page.contains("zebrafish"), "{page}");
+        assert!(!page.contains(TEST_SECRET), "{page}");
+        // the raw heading still resolves, and case is still ignored
+        let raw = format!("rotate {TEST_SECRET}");
+        let by_raw = wiki_fetch(&tenant, &hit.path, Some(&raw), 8000).unwrap();
+        assert!(by_raw.contains("zebrafish"), "{by_raw}");
+        assert!(!by_raw.contains(TEST_SECRET), "{by_raw}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_no_section_error_lists_redacted_breadcrumbs() {
+        let (dir, _config, tenant) =
+            wiki_fixture("no-section", &[("Runbooks/Deploy.md", &secret_page())]);
+        let error = wiki_fetch(&tenant, "Runbooks/Deploy.md", Some("Nonexistent"), 8000)
+            .expect_err("a missing heading must be an error");
+        assert!(error.contains("no section matching"), "{error}");
+        assert!(
+            !error.contains(TEST_SECRET),
+            "the error leaked a credential: {error}"
+        );
+        assert!(error.contains(engram_secrets::REDACTION), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wiki_write_refuses_a_secret_looking_path() {
+        let (dir, _config, tenant) = wiki_fixture("secret-path", &[]);
+        let vault = dir.join("vault");
+        let path = format!("_agent/{TEST_SECRET}.md");
+        let error = wiki_write(&tenant, &path, "# note\n", WriteMode::Create)
+            .expect_err("a secret-looking path was accepted");
+        assert!(error.contains("secret"), "{error}");
+        assert!(
+            !error.contains(TEST_SECRET),
+            "the refusal echoed it: {error}"
+        );
+        assert!(
+            !vault.join(&path).exists(),
+            "the file was written despite the refusal"
+        );
+        // an ordinary name still writes
+        wiki_write(&tenant, "_agent/notes.md", "# note\n", WriteMode::Create).unwrap();
+        // and so does a long, ordinary nested path: the long-token pattern
+        // admits '/', so only a single segment may be judged, not the whole path
+        for ordinary in [
+            "_agent/runbooks/kubernetes/ingress/troubleshooting.md",
+            "_agent/Projects/Infrastructure/Networking/Firewall.md",
+            "_agent/sessions/2026/11/29/dseclab/notes/summary.md",
+        ] {
+            wiki_write(&tenant, ordinary, "# note\n", WriteMode::Create)
+                .unwrap_or_else(|error| panic!("{ordinary} was refused: {error}"));
+            assert!(vault.join(ordinary).exists(), "{ordinary} was not written");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// `wiki_fetch` takes a path from the MODEL, so containment is enforced
     /// there and not only at the MCP boundary.
     ///
@@ -1985,6 +2126,14 @@ pub async fn wiki_search(
         .into_iter()
         .filter_map(|hit| {
             let mut found = by_id.remove(&hit.file)?;
+            // Redact what leaves: the vault is hand-authored or imported and never
+            // passed a save-time guard, and this goes straight to the model over MCP
+            // (as `wiki_fetch` already does). Ranking above ran on the raw text, so
+            // only the returned fields change. `path` is a vault-relative path, not
+            // content.
+            found.title = engram_secrets::redact(&found.title).0;
+            found.breadcrumb = engram_secrets::redact(&found.breadcrumb).0;
+            found.text = engram_secrets::redact(&found.text).0;
             if keyword.contains(&hit.file) {
                 found.sources.push("keyword".into());
             }
@@ -2172,10 +2321,14 @@ pub fn wiki_fetch(
             let matching: Vec<&engram_wiki::Chunk> = chunks
                 .iter()
                 .filter(|chunk| {
-                    chunk
-                        .heading_path
-                        .iter()
-                        .any(|part| part.eq_ignore_ascii_case(heading.trim()))
+                    // Raw or redacted: search and fetch print redacted headings, so
+                    // a heading copied from their output must still resolve.
+                    chunk.heading_path.iter().any(|part| {
+                        part.eq_ignore_ascii_case(heading.trim())
+                            || engram_secrets::redact(part)
+                                .0
+                                .eq_ignore_ascii_case(heading.trim())
+                    })
                 })
                 .collect();
             if matching.is_empty() {
@@ -2183,7 +2336,7 @@ pub fn wiki_fetch(
                     "no section matching {heading:?} in {path}; sections are: {}",
                     chunks
                         .iter()
-                        .map(|chunk| chunk.breadcrumb())
+                        .map(|chunk| engram_secrets::redact(&chunk.breadcrumb()).0)
                         .collect::<Vec<_>>()
                         .join(" | ")
                 ));
@@ -2251,7 +2404,8 @@ const MAX_WRITE_BYTES: usize = 1 << 20;
 /// Write a note into the agent-writable subtree of a tenant's vault.
 ///
 /// Four independent guards, because this is the only path by which an agent's
-/// output reaches the operator's disk:
+/// output reaches the operator's disk (a path that itself looks like a secret
+/// is refused before any of them):
 ///
 /// 1. **Containment** — the path must resolve inside the vault, symlinks and
 ///    `..` included, so one identity cannot write into another's vault.
@@ -2288,6 +2442,23 @@ pub fn wiki_write(
             "{relative:?} must end in .md — the vault holds markdown, and a sync \
              client propagates whatever is in it"
         ));
+    }
+    // The path is a name the operator will see in a synced vault, and it is
+    // not content, so the redaction below does not cover it. A path that looks
+    // like a credential is refused rather than rewritten, so the model picks a
+    // different name. The value is not echoed back. Each path segment is
+    // tested on its own: the long-token pattern admits '/', so testing the
+    // whole path would read any 40+ characters of an ordinary nested path
+    // (_agent/runbooks/kubernetes/ingress/troubleshooting.md) as a credential.
+    if relative
+        .split(['/', '\\'])
+        .any(engram_secrets::looks_secret)
+    {
+        return Err(
+            "the path looks like it contains a secret; choose a path without credentials \
+             or long token-like strings"
+                .into(),
+        );
     }
     let target = tenant
         .resolve_for_agent_write(Path::new(relative))
