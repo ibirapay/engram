@@ -5,7 +5,9 @@ Claude Code is wired to engram by install.sh (MCP servers, the prompt hook, the
 memory store it writes into). This does the same for Codex, against its own
 config under $CODEX_HOME (default ~/.codex):
 
-  * MCP     — `engram-rust` (memory_recall), registered with `codex mcp add`.
+  * MCP     — `engram-rust` (memory_recall; wiki_search / wiki_fetch / wiki_write
+              only where the wiki add-on is on and a tenant has a vault),
+              registered with `codex mcp add`.
               Launched with --nearest-store: Codex starts MCP servers in the
               SESSION's directory, and a Codex session in a project subdirectory
               belongs to the project's store, not to a store named after the
@@ -25,7 +27,10 @@ config under $CODEX_HOME (default ~/.codex):
               (config/batchWrite) rather than recomputed here. Every install
               re-checks, because any edit to hooks.json invalidates it.
   * AGENTS  — a marker-delimited block in $CODEX_HOME/AGENTS.md telling Codex
-              how the memory works and how to save to it.
+              how the memory works and how to save to it. It names wiki_search /
+              wiki_fetch in one static clause ("where the server also lists"),
+              so the block reads no config and `status` cannot drift when a
+              vault is added or removed.
 
 Harvest (encoding Codex sessions into memories) is not configured here; it is
 `harvest.codex.enabled` in engram.yaml, read by memory_harvest.py --source codex.
@@ -353,8 +358,10 @@ served by engram. Memories are short markdown facts.
   `<relevant-memory>` block. They were true when written: verify a file, flag or
   version they name before relying on it.
 - **Look things up on demand** with the `{MCP_NAME}` MCP tools: `memory_recall`
-  for decisions, preferences, infrastructure and project facts. Check memory before asking the
-  operator something an agent may already have been told.
+  for decisions, preferences, infrastructure and project facts; where the server
+  also lists `wiki_search` and `wiki_fetch`, `wiki_search` then `wiki_fetch` for
+  runbooks and notes. Check memory before asking the operator something an agent
+  may already have been told.
 - **Saving is mostly automatic.** After an interactive session goes idle, engram
   harvests durable facts from it for review. When the operator explicitly asks
   you to remember something, save it yourself:

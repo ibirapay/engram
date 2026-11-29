@@ -132,6 +132,39 @@ grep -q 'default_tools_approval_mode = "writes"' "$CODEX_HOME/config.toml" \
 grep -q '^@/home/me/RTK.md' "$CODEX_HOME/AGENTS.md" && grep -q 'engram:begin' "$CODEX_HOME/AGENTS.md" \
   && ok "AGENTS.md: engram block appended, operator content kept" || bad "AGENTS.md wrong"
 
+# The wiki clause is static (design D11): the block is a pure function of Paths, so it is
+# byte-identical whether or not any tenant has a vault, and it is already in the installed file.
+render_block() { python3 -I - "$REPO/bin" "$T/engram" "$CODEX_HOME" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import engram_codex as c
+print(c.agents_block(c.Paths(sys.argv[2], sys.argv[3])))
+PY
+}
+cp "$T/engram/engram.yaml" "$T/engram.yaml.keep"
+render_block > "$T/block.novault"
+mkdir -p "$T/vault"
+printf 'local_enabled: true\ntenants:\n  acme:\n    slugs: [-acme]\n    vault: %s\n' "$T/vault" > "$T/engram/engram.yaml"
+# prove the fixture really has the wiki on, or the cmp below could not catch a config-dependent block.
+# No PyYAML here (it is not importable under -I on every box): the same tenant shape goes in as a dict.
+grep -q "^    vault: $T/vault\$" "$T/engram/engram.yaml" \
+  && [[ "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import engram_addons as a
+cfg = {"tenants": {"acme": {"slugs": ["-acme"], "vault": sys.argv[2]}}}
+print(",".join(a.wiki_tenants(cfg)))' "$REPO/bin" "$T/vault" 2>&1)" == acme ]] \
+  && ok "fixture config has a wiki tenant" || bad "fixture config has no wiki tenant"
+render_block > "$T/block.vault"
+cp "$T/engram.yaml.keep" "$T/engram/engram.yaml"
+cmp -s "$T/block.novault" "$T/block.vault" \
+  && ok "AGENTS.md block identical with and without a tenant vault" || bad "AGENTS.md block depends on the config"
+grep -q 'where the server$' "$T/block.novault" && grep -q 'also lists `wiki_search` and `wiki_fetch`, `wiki_search` then `wiki_fetch` for' "$T/block.novault" \
+  && ok "AGENTS.md names wiki_search/wiki_fetch where the server lists them" || bad "AGENTS.md wiki clause missing"
+grep -q 'wiki_write\|approval' "$T/block.novault" \
+  && bad "AGENTS.md mentions wiki_write or approval" || ok "AGENTS.md: no wiki_write, no approval clause"
+grep -q 'wiki' "$REPO/integrations/opencode/AGENTS.engram.md" "$REPO/integrations/hermes/SOUL.engram.md" \
+  && bad "opencode/Hermes blocks must stay wiki-free" || ok "opencode and Hermes blocks stay wiki-free"
+sed -n '/engram:begin/,/engram:end/p' "$CODEX_HOME/AGENTS.md" | cmp -s - "$T/block.novault" \
+  && ok "installed AGENTS.md block is the rendered block" || bad "installed block differs from agents_block"
+
 # ── 4. reinstall is a no-op ──────────────────────────────────────────────────
 cp "$CODEX_HOME/hooks.json" "$T/hooks.after1"; CALLS="$(wc -l < "$FAKE_CODEX_LOG")"
 "${E[@]}" install > "$T/out" 2>&1
