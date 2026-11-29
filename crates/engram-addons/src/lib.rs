@@ -1,5 +1,5 @@
 //! The add-on registry: a closed, in-tree, const table of the optional pieces an
-//! engram build can contain (graph backends, the embed server, ...).
+//! engram build can contain (graph backends, the embed server, the wiki, ...).
 //!
 //! Rows are always present, so an add-on that is not built in stays listable (the
 //! refusal hint and `engram-app addons list` need that). Cargo features decide two
@@ -13,24 +13,28 @@
 //! forwarded only by the crates that implement the add-on.
 //!
 //! `tests/fixtures/addon_aliases.json` pins the graph names, the legacy aliases and
-//! the selection precedence; `bin/engram_addons.py` is its Python twin.
+//! the selection precedence and the wiki mode words and footprint;
+//! `bin/engram_addons.py` is its Python twin.
 
 use serde::{Serialize, Serializer};
 
 pub mod embed;
 pub mod graph;
+pub mod wiki;
 
 pub use graph::{GRAPH_CONTRACT_VERSION, GraphAddon};
+pub use wiki::WikiMode;
 
 /// Schema version of `engram-app addons list --json`.
 pub const REGISTRY_VERSION: u32 = 1;
 
-/// What kind of piece an add-on is. Later phases add wiki, vector, llm and agent.
+/// What kind of piece an add-on is. Later phases add vector, llm and agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AddonKind {
     Graph,
     Embed,
+    Wiki,
 }
 
 impl AddonKind {
@@ -38,6 +42,7 @@ impl AddonKind {
         match self {
             AddonKind::Graph => "graph",
             AddonKind::Embed => "embed",
+            AddonKind::Wiki => "wiki",
         }
     }
 }
@@ -48,7 +53,8 @@ impl AddonKind {
 pub enum Capability {
     /// Isolates by (tenant, slug).
     ScopeSlug,
-    /// Isolates by tenant (`group_id`) only: every store of a tenant shares one graph.
+    /// Isolates by tenant only: a graph add-on's `group_id` (every store of a tenant
+    /// shares one graph), or a wiki's per-tenant vault.
     ScopeTenant,
     /// `GraphRead::facts_for_tokens`, the per-prompt fast path.
     FactLookup,
@@ -76,6 +82,12 @@ pub enum Capability {
     /// Edges carry `valid_at` / `invalid_at` and reads honour them. The restored writer
     /// never sets `invalid_at`, so supersession is not detected on its own.
     Temporal,
+    /// The `wiki_search` MCP tool: keyword and vector search over a tenant's vault.
+    WikiSearch,
+    /// The `wiki_fetch` MCP tool: one page or section of a tenant's vault.
+    WikiFetch,
+    /// The `wiki_write` MCP tool: a note under the tenant's agent subtree.
+    WikiWrite,
 }
 
 impl Capability {
@@ -94,6 +106,9 @@ impl Capability {
             Capability::EntityResolution => "entity_resolution",
             Capability::MultiHop => "multi_hop",
             Capability::Temporal => "temporal",
+            Capability::WikiSearch => "wiki_search",
+            Capability::WikiFetch => "wiki_fetch",
+            Capability::WikiWrite => "wiki_write",
         }
     }
 }
@@ -129,7 +144,9 @@ pub enum InstallDep {
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct AddonDescriptor {
     pub kind: AddonKind,
-    /// The canonical config value.
+    /// The row id within its kind. For a selection kind (graph) it is also the
+    /// canonical config value; the wiki is a mode kind, so `wiki/vault` is an id only
+    /// (as `embed/onnx` is).
     pub name: &'static str,
     pub summary: &'static str,
     /// The kind's out-of-process JSON contract version; 0 = none.
@@ -151,8 +168,13 @@ impl AddonDescriptor {
 }
 
 /// Every add-on this crate knows, in a fixed order.
-pub static ADDONS: &[AddonDescriptor] =
-    &[graph::SQLITE, graph::NEO4J, graph::GRAPHITI, embed::ONNX];
+pub static ADDONS: &[AddonDescriptor] = &[
+    graph::SQLITE,
+    graph::NEO4J,
+    graph::GRAPHITI,
+    embed::ONNX,
+    wiki::VAULT,
+];
 
 #[cfg(test)]
 mod tests {
@@ -287,6 +309,9 @@ mod tests {
             (Capability::EntityResolution, "entity_resolution"),
             (Capability::MultiHop, "multi_hop"),
             (Capability::Temporal, "temporal"),
+            (Capability::WikiSearch, "wiki_search"),
+            (Capability::WikiFetch, "wiki_fetch"),
+            (Capability::WikiWrite, "wiki_write"),
         ];
         for (capability, name) in expected {
             assert_eq!(capability.name(), name);
@@ -297,6 +322,11 @@ mod tests {
         }
         assert_eq!(AddonKind::Graph.name(), "graph");
         assert_eq!(AddonKind::Embed.name(), "embed");
+        assert_eq!(AddonKind::Wiki.name(), "wiki");
+        assert_eq!(
+            serde_json::to_value(AddonKind::Wiki).unwrap(),
+            serde_json::json!("wiki")
+        );
         assert_eq!(
             serde_json::to_value(AddonKind::Embed).unwrap(),
             serde_json::json!("embed")
@@ -474,7 +504,128 @@ mod tests {
         );
         assert_eq!(rows[3]["kind"], "embed");
         assert_eq!(rows[3]["feature"], "embed-onnx");
+        assert_eq!(rows[4]["kind"], "wiki");
+        assert_eq!(rows[4]["name"], "vault");
+        assert_eq!(rows[4]["compiled"], true);
+        assert_eq!(rows[4]["feature"], serde_json::Value::Null);
+        assert_eq!(rows[4]["contract_version"], 0);
+        assert_eq!(rows[4]["aliases"], serde_json::json!([]));
+        assert_eq!(
+            rows[4]["capabilities"],
+            serde_json::json!(["scope:tenant", "wiki_search", "wiki_fetch", "wiki_write"])
+        );
+        assert_eq!(
+            rows[4]["services"],
+            serde_json::json!([{"name": "qdrant", "config_key": "vector_store.url"}])
+        );
+        assert_eq!(
+            rows[4]["install_deps"],
+            serde_json::json!([{"type": "compose", "file": "silverbullet/docker-compose.yml"}])
+        );
         assert_eq!(REGISTRY_VERSION, 1);
+    }
+
+    /// The wiki row is the shared fixture's footprint, in every build: the code is
+    /// always built, so it is `compiled` with its capabilities and no Cargo feature.
+    #[test]
+    fn the_wiki_row_matches_the_shared_footprint() {
+        let fixture = fixture();
+        let footprint = &fixture["wiki_footprint"];
+        let row = &wiki::VAULT;
+        assert_eq!(row.kind, AddonKind::Wiki);
+        assert_eq!(row.name, "vault");
+        assert!(row.compiled);
+        assert_eq!(row.feature, None);
+        assert_eq!(row.contract_version, 0);
+        assert!(row.aliases.is_empty());
+        assert!(
+            ADDONS
+                .iter()
+                .any(|candidate| candidate.kind == AddonKind::Wiki)
+        );
+        let capabilities: Vec<&str> = row.capabilities.iter().map(|c| c.name()).collect();
+        let expected: Vec<&str> = footprint["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        assert_eq!(capabilities, expected);
+        // qdrant only (D14): the editor is an install dependency, not a service
+        assert_eq!(row.services.len(), 1);
+        assert_eq!(
+            Some(row.services[0].name),
+            footprint["service"]["name"].as_str()
+        );
+        assert_eq!(
+            Some(row.services[0].config_key),
+            footprint["service"]["config_key"].as_str()
+        );
+        assert_eq!(row.install_deps.len(), 1);
+        match row.install_deps[0] {
+            InstallDep::Compose { file } => {
+                assert_eq!(Some(file), footprint["compose_file"].as_str());
+            }
+            other => panic!("the install dep is the compose file, got {other:?}"),
+        }
+        assert_eq!(footprint["binary"], "engram-wiki-index");
+    }
+
+    /// `wiki_modes` is the word table both parsers share.
+    #[test]
+    fn the_wiki_word_table_matches_the_shared_fixture() {
+        let fixture = fixture();
+        let modes = &fixture["wiki_modes"];
+        let names: Vec<&str> = modes["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        let ours: Vec<&str> = [WikiMode::Auto, WikiMode::On, WikiMode::Off]
+            .iter()
+            .map(|mode| mode.name())
+            .collect();
+        assert_eq!(ours, names);
+        assert_eq!(WikiMode::DEFAULT.name(), modes["default"].as_str().unwrap());
+        assert_eq!(WikiMode::DEFAULT, WikiMode::Auto);
+        let words = modes["words"].as_object().unwrap();
+        assert_eq!(words.len(), names.len());
+        for (canonical, spellings) in words {
+            for word in spellings.as_array().unwrap() {
+                let word = word.as_str().unwrap();
+                assert_eq!(
+                    WikiMode::parse(word).map(WikiMode::name),
+                    Some(canonical.as_str()),
+                    "{word:?}"
+                );
+                // matching trims
+                assert_eq!(
+                    WikiMode::parse(&format!("  {word}\t")),
+                    WikiMode::parse(word),
+                    "{word:?}"
+                );
+            }
+        }
+        for word in modes["rejected"].as_array().unwrap() {
+            let word = word.as_str().unwrap();
+            assert_eq!(WikiMode::parse(word), None, "{word:?}");
+        }
+    }
+
+    /// Auto and true resolve identically per tenant; false is off; no vault is off.
+    #[test]
+    fn a_mode_serves_only_a_tenant_with_a_vault() {
+        for (mode, vault, on) in [
+            (WikiMode::Auto, true, true),
+            (WikiMode::Auto, false, false),
+            (WikiMode::On, true, true),
+            (WikiMode::On, false, false),
+            (WikiMode::Off, true, false),
+            (WikiMode::Off, false, false),
+        ] {
+            assert_eq!(mode.enabled_for(vault), on, "{mode:?} vault={vault}");
+        }
     }
 
     #[test]

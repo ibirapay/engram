@@ -215,6 +215,13 @@ only), `fact_lookup`, `file_recall`, `native_write`, `writer_status`, `stats`, `
 for graphiti `fact_search`, `entity_resolution`, `multi_hop` and `temporal` (see below for
 what each does and does not promise).
 
+The `wiki` kind (row `wiki/vault`) is always built and is a mode, not a selection:
+`addons.wiki` is `auto`, `true` or `false` (an unquoted `yes`/`on`/`no`/`off` reads as the
+matching word), and a tenant is served when the mode is not `false` and the tenant declares a
+`vault:`. Its capabilities are `scope:tenant`, `wiki_search`, `wiki_fetch` and `wiki_write`.
+A value that is not a mode loads with the wiki off and is reported. The MCP tools and the
+`addons list` report follow in later changes.
+
 ```json
 "config": { "loaded": true, "graph": { "addon": "sqlite", "raw": "sqlite",
             "source": "addons", "ignored_graph_backend": null }, "unknown_keys": [] }

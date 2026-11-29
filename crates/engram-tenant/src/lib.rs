@@ -212,6 +212,45 @@ pub enum TenantError {
     NotWritable { path: String, subtree: String },
 }
 
+/// Why the wiki is not served to a tenant right now. The `Display` text is what the
+/// MCP server returns for a refused `wiki_*` call and what `engram-wiki-index`
+/// prints, so it says what to change.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum WikiOff {
+    /// `addons.wiki` holds something that is not a mode (the config still loads).
+    #[error(
+        "addons.wiki is '{0}', which is not a wiki mode (use auto, true or false), \
+         so the wiki is off"
+    )]
+    UnknownMode(String),
+    /// `addons.wiki: false`.
+    #[error("the wiki is switched off (addons.wiki: false in engram.yaml)")]
+    Disabled,
+    /// This identity is the legacy tenant: an install with no `tenants:` block has no
+    /// vault to serve.
+    #[error(
+        "the wiki needs a tenant with a vault, and this install declares no tenants; \
+         add a `tenants:` block with a `vault:` to engram.yaml"
+    )]
+    Untenanted,
+    /// The tenant was removed from the config after this session started.
+    #[error("tenant '{tenant}' is no longer in engram.yaml; start a new session")]
+    TenantGone { tenant: String },
+    /// The tenant's `vault:` is blank in the config as it is now.
+    #[error(
+        "tenant '{tenant}' has no vault configured; add `vault: /path/to/vault` under it \
+         in engram.yaml"
+    )]
+    NoVault { tenant: String },
+    /// The tenant's `vault:` or `agent_subtree:` differs from what this session
+    /// started with, and a running session must not follow it elsewhere.
+    #[error(
+        "tenant '{tenant}' vault or agent_subtree changed in engram.yaml since this \
+         session started; start a new session"
+    )]
+    VaultChanged { tenant: String },
+}
+
 /// Permission to query one store, within one tenant.
 ///
 /// Every graph call takes one of these instead of a bare `slug: &str`, and the
@@ -460,6 +499,51 @@ impl Tenant {
 
     pub fn extract_facts(&self) -> bool {
         self.extract_facts
+    }
+
+    /// Whether the wiki may be served to this tenant under `config`, which is the
+    /// config as it is NOW (a caller reloads it for each call), compared with the
+    /// snapshot this [`Tenant`] resolved at startup. Checked in this order, and each
+    /// refusal is fail-closed:
+    ///
+    /// 1. `UnknownMode`: `addons.wiki` is not a mode;
+    /// 2. `Disabled`: `addons.wiki: false`;
+    /// 3. `Untenanted`: this identity is the legacy tenant;
+    /// 4. `TenantGone`: the tenant is no longer in `config.tenants`;
+    /// 5. `NoVault`: the tenant's `vault:` in `config` is blank;
+    /// 6. `VaultChanged`: `vault:` or `agent_subtree:` in `config` differs from the
+    ///    snapshot, so a live session never follows a vault that moved.
+    ///
+    /// `auto` and `true` gate identically. This reads the mode and the tenant's
+    /// entry, never the filesystem.
+    pub fn wiki_gate(&self, config: &Config) -> Result<(), WikiOff> {
+        match config.wiki_selection().mode {
+            Err(raw) => return Err(WikiOff::UnknownMode(raw)),
+            Ok(mode) if !mode.enabled_for(true) => return Err(WikiOff::Disabled),
+            Ok(_) => {}
+        }
+        let Some(name) = self.name() else {
+            return Err(WikiOff::Untenanted);
+        };
+        let Some(current) = config.tenants.get(name) else {
+            return Err(WikiOff::TenantGone {
+                tenant: name.to_string(),
+            });
+        };
+        let vault = current.vault.trim();
+        if vault.is_empty() {
+            return Err(WikiOff::NoVault {
+                tenant: name.to_string(),
+            });
+        }
+        if self.vault.as_deref() != Some(Path::new(vault))
+            || self.agent_subtree != current.agent_subtree.trim()
+        {
+            return Err(WikiOff::VaultChanged {
+                tenant: name.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// The vault root, resolved through symlinks.
@@ -1100,5 +1184,167 @@ mod tests {
         // it still addresses its own collections — a tenant may own stores and
         // no vault, which is every tenant's state during the migration
         assert_eq!(work.memory_collection(), "engram_memory__work");
+    }
+
+    fn on(yaml_tenants: &str, wiki: &str) -> Config {
+        config(&format!("backend: ollama\n{wiki}{yaml_tenants}"))
+    }
+
+    const VAULTED: &str = "tenants:\n  homelab:\n    slugs: ['-root']\n    vault: /vaults/homelab\n  \
+         smoke:\n    slugs: ['-smoke']\n";
+
+    /// The table of design 1.1: one install-wide mode, resolved per tenant.
+    #[test]
+    fn the_wiki_gate_follows_mode_and_vault() {
+        for (wiki, expected) in [
+            ("", Ok(())),
+            ("addons: {wiki: auto}\n", Ok(())),
+            ("addons: {wiki: true}\n", Ok(())),
+            ("addons: {wiki: yes}\n", Ok(())),
+            ("addons: {wiki: false}\n", Err(WikiOff::Disabled)),
+            ("addons: {wiki: off}\n", Err(WikiOff::Disabled)),
+            (
+                "addons: {wiki: maybe}\n",
+                Err(WikiOff::UnknownMode("maybe".into())),
+            ),
+            (
+                "addons: {wiki: [auto]}\n",
+                Err(WikiOff::UnknownMode("(a list)".into())),
+            ),
+        ] {
+            let config = on(VAULTED, wiki);
+            let home = Tenant::resolve(&config, Some("homelab")).unwrap();
+            assert_eq!(home.wiki_gate(&config), expected, "homelab, {wiki:?}");
+            // a tenant without a vault is off whatever the mode says, except where
+            // the mode itself already refuses
+            let smoke = Tenant::resolve(&config, Some("smoke")).unwrap();
+            let expected = match expected {
+                Ok(()) => Err(WikiOff::NoVault {
+                    tenant: "smoke".into(),
+                }),
+                refused => refused,
+            };
+            assert_eq!(smoke.wiki_gate(&config), expected, "smoke, {wiki:?}");
+        }
+        // an untenanted install has nothing to serve, with the wiki on or auto
+        for wiki in ["", "addons: {wiki: true}\n"] {
+            let config = on("", wiki);
+            let legacy = Tenant::resolve(&config, None).unwrap();
+            assert_eq!(
+                legacy.wiki_gate(&config),
+                Err(WikiOff::Untenanted),
+                "{wiki:?}"
+            );
+        }
+        // ... and an unusable mode wins over the missing tenant
+        let config = on("", "addons: {wiki: false}\n");
+        let legacy = Tenant::resolve(&config, None).unwrap();
+        assert_eq!(legacy.wiki_gate(&config), Err(WikiOff::Disabled));
+    }
+
+    /// The gate reads the config it is given: a tenant removed, or its vault blanked,
+    /// after the session started is refused on the next call.
+    #[test]
+    fn a_removed_tenant_or_vault_is_refused() {
+        let started = on(VAULTED, "");
+        let home = Tenant::resolve(&started, Some("homelab")).unwrap();
+        assert_eq!(home.wiki_gate(&started), Ok(()));
+
+        let gone = on("tenants:\n  smoke:\n    slugs: ['-smoke']\n", "");
+        assert_eq!(
+            home.wiki_gate(&gone),
+            Err(WikiOff::TenantGone {
+                tenant: "homelab".into()
+            })
+        );
+        let no_vault = on(
+            "tenants:\n  homelab:\n    slugs: ['-root']\n    vault: '  '\n",
+            "",
+        );
+        assert_eq!(
+            home.wiki_gate(&no_vault),
+            Err(WikiOff::NoVault {
+                tenant: "homelab".into()
+            })
+        );
+        // switching the wiki off outranks both
+        let off = on(
+            "tenants:\n  smoke:\n    slugs: ['-smoke']\n",
+            "addons: {wiki: false}\n",
+        );
+        assert_eq!(home.wiki_gate(&off), Err(WikiOff::Disabled));
+    }
+
+    /// A vault or agent subtree that moved after the session started is never
+    /// followed; neither is a vault added to a tenant that started without one.
+    #[test]
+    fn a_moved_vault_or_subtree_asks_for_a_new_session() {
+        let started = on(VAULTED, "");
+        let home = Tenant::resolve(&started, Some("homelab")).unwrap();
+        let moved = on(
+            "tenants:\n  homelab:\n    slugs: ['-root']\n    vault: /vaults/elsewhere\n",
+            "",
+        );
+        let subtree = on(
+            "tenants:\n  homelab:\n    slugs: ['-root']\n    vault: /vaults/homelab\n    agent_subtree: notes\n",
+            "",
+        );
+        let same_padded = on(
+            "tenants:\n  homelab:\n    slugs: ['-root']\n    vault: /vaults/homelab\n    agent_subtree: ' _agent '\n",
+            "",
+        );
+        for changed in [&moved, &subtree] {
+            assert_eq!(
+                home.wiki_gate(changed),
+                Err(WikiOff::VaultChanged {
+                    tenant: "homelab".into()
+                })
+            );
+        }
+        // the snapshot is trimmed the way the config is, so padding is not a change
+        assert_eq!(home.wiki_gate(&same_padded), Ok(()));
+
+        // a tenant that started with no vault does not pick one up mid-session
+        let smoke = Tenant::resolve(&started, Some("smoke")).unwrap();
+        let gained = on(
+            "tenants:\n  homelab:\n    slugs: ['-root']\n    vault: /vaults/homelab\n  \
+             smoke:\n    slugs: ['-smoke']\n    vault: /vaults/smoke\n",
+            "",
+        );
+        assert_eq!(
+            smoke.wiki_gate(&gained),
+            Err(WikiOff::VaultChanged {
+                tenant: "smoke".into()
+            })
+        );
+    }
+
+    #[test]
+    fn the_wiki_off_reasons_say_what_to_change() {
+        let text = |reason: WikiOff| reason.to_string();
+        assert_eq!(
+            text(WikiOff::UnknownMode("maybe".into())),
+            "addons.wiki is 'maybe', which is not a wiki mode (use auto, true or false), so the wiki is off"
+        );
+        assert_eq!(
+            text(WikiOff::Disabled),
+            "the wiki is switched off (addons.wiki: false in engram.yaml)"
+        );
+        assert!(text(WikiOff::Untenanted).contains("declares no tenants"));
+        // the pre-existing wording of `wiki_search`, byte for byte
+        assert_eq!(
+            text(WikiOff::NoVault {
+                tenant: "smoke".into()
+            }),
+            "tenant 'smoke' has no vault configured; add `vault: /path/to/vault` under it in engram.yaml"
+        );
+        for reason in [
+            WikiOff::TenantGone { tenant: "t".into() },
+            WikiOff::VaultChanged { tenant: "t".into() },
+        ] {
+            let message = text(reason);
+            assert!(message.contains("'t'"), "{message}");
+            assert!(message.ends_with("start a new session"), "{message}");
+        }
     }
 }

@@ -11,7 +11,7 @@
 mod secret;
 pub use secret::Secret;
 
-use engram_addons::GraphAddon;
+use engram_addons::{GraphAddon, WikiMode};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -96,17 +96,24 @@ pub struct Config {
 /// The `addons:` block of `engram.yaml`.
 ///
 /// Nothing under `addons:` can make a config unloadable: a graph add-on this binary
-/// does not know loads and is reported by [`Config::graph_selection`], and keys it
-/// does not know are kept in [`Addons::unknown`]. That is what lets a config written
-/// by a later 2.x still load here, and is why this type has a hand-written
-/// `Deserialize` (a derive would drop the unknown names, and `deny_unknown_fields`
-/// would turn them into a failed load for recall, the hook and the MCP server).
+/// does not know loads and is reported by [`Config::graph_selection`], a wiki value
+/// that is not a mode loads with the wiki off and is reported by
+/// [`Config::wiki_problem`], and keys it does not know are kept in
+/// [`Addons::unknown`]. That is what lets a config written by a later 2.x still load
+/// here, and is why this type has a hand-written `Deserialize` (a derive would drop
+/// the unknown names, and `deny_unknown_fields` would turn them into a failed load
+/// for recall, the hook and the MCP server). `addons.graph` stays strictly typed (a
+/// non-string does not load); `addons.wiki` is deliberately not.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Addons {
     /// `sqlite`, `neo4j` or `graphiti`; the legacy spellings `native` and
     /// `graphiti_compat` are accepted as aliases. Not checked at load time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<String>,
+    /// `addons.wiki` as written, kept verbatim so a save round-trips it. `None` is
+    /// absent or null. Any YAML value loads; [`Config::wiki_selection`] reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wiki: Option<serde_yaml::Value>,
     /// Keys under `addons:` this binary does not know, sorted. Reported, never fatal.
     #[serde(skip)]
     pub unknown: Vec<String>,
@@ -115,7 +122,7 @@ pub struct Addons {
 impl Addons {
     /// True when the block holds nothing: absent, `{}` or null.
     pub fn is_empty(&self) -> bool {
-        self.graph.is_none() && self.unknown.is_empty()
+        self.graph.is_none() && self.wiki.is_none() && self.unknown.is_empty()
     }
 }
 
@@ -135,8 +142,14 @@ impl<'de> Deserialize<'de> for Addons {
             Some(serde_yaml::Value::String(value)) => Some(value),
             Some(_) => return Err(D::Error::custom("addons.graph must be a string")),
         };
+        // `wiki` takes any value: an unrecognised one is reported, never a load error.
+        let wiki = match map.remove("wiki") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(value),
+        };
         Ok(Self {
             graph,
+            wiki,
             unknown: map.into_keys().collect(),
         })
     }
@@ -165,6 +178,28 @@ pub struct GraphSelection {
     /// resolves to `neo4j`, so a refusal can repeat the operator's own spelling.
     pub raw: String,
     pub source: GraphSource,
+}
+
+/// Where [`Config::wiki_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WikiSource {
+    /// `addons.wiki`, with a value.
+    Addons,
+    /// Absent, null or a blank string: nothing was said.
+    Default,
+}
+
+/// What `addons.wiki` says. The wiki is one install-wide switch; whether a tenant is
+/// served is [`Config::wiki_tenants`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct WikiSelection {
+    /// `Err(raw)` is a value that is not a mode.
+    pub mode: Result<WikiMode, String>,
+    /// The canonical word (`auto`, `true`, `false`) whenever the value is recognised,
+    /// so every reader prints the same text whichever YAML parser read the file;
+    /// otherwise the trimmed text, a number as text, or `(a list)` / `(a mapping)`.
+    pub raw: String,
+    pub source: WikiSource,
 }
 
 /// One agent identity: which memory stores it owns, and which vault it reads.
@@ -662,6 +697,89 @@ impl Config {
             addon: GraphAddon::parse(&raw).ok_or_else(|| raw.clone()),
             raw,
             source,
+        }
+    }
+
+    /// What `addons.wiki` selects. Pure and never fails: a value that is not a mode
+    /// comes back as `mode: Err(raw)` and the wiki is off everywhere.
+    ///
+    /// A boolean is the word `true` / `false`; a string is trimmed and read against
+    /// the word table of [`WikiMode::parse`] (the YAML 1.1 boolean words, because
+    /// serde_yaml reads an unquoted `yes` as a string where PyYAML reads a boolean);
+    /// absent, null and a blank string are the default, `auto`.
+    pub fn wiki_selection(&self) -> WikiSelection {
+        use serde_yaml::Value;
+        let known = |mode: WikiMode| WikiSelection {
+            mode: Ok(mode),
+            raw: mode.name().to_string(),
+            source: WikiSource::Addons,
+        };
+        let unknown = |raw: String| WikiSelection {
+            mode: Err(raw.clone()),
+            raw,
+            source: WikiSource::Addons,
+        };
+        match &self.addons.wiki {
+            None | Some(Value::Null) => WikiSelection {
+                mode: Ok(WikiMode::DEFAULT),
+                raw: WikiMode::DEFAULT.name().to_string(),
+                source: WikiSource::Default,
+            },
+            Some(Value::Bool(true)) => known(WikiMode::On),
+            Some(Value::Bool(false)) => known(WikiMode::Off),
+            Some(Value::String(text)) if text.trim().is_empty() => WikiSelection {
+                mode: Ok(WikiMode::DEFAULT),
+                raw: WikiMode::DEFAULT.name().to_string(),
+                source: WikiSource::Default,
+            },
+            Some(Value::String(text)) => match WikiMode::parse(text) {
+                Some(mode) => known(mode),
+                None => unknown(text.trim().to_string()),
+            },
+            Some(Value::Number(number)) => unknown(number.to_string()),
+            Some(Value::Sequence(_)) => unknown("(a list)".to_string()),
+            Some(Value::Mapping(_)) => unknown("(a mapping)".to_string()),
+            Some(Value::Tagged(_)) => unknown("(a tagged value)".to_string()),
+        }
+    }
+
+    /// The tenants the wiki is on for, in name order: the mode is not off AND the
+    /// tenant declares a non-blank `vault:`. Empty on an untenanted install and for a
+    /// value that is not a mode. An existing but empty vault directory counts.
+    pub fn wiki_tenants(&self) -> Vec<&str> {
+        let Ok(mode) = self.wiki_selection().mode else {
+            return Vec::new();
+        };
+        self.tenants
+            .iter()
+            .filter(|(_, tenant)| mode.enabled_for(!tenant.vault.trim().is_empty()))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// Why the wiki cannot do what `addons.wiki` asks, or `None`: a value that is not
+    /// a mode, or `true` while no tenant declares a vault. `auto` with no vault is
+    /// silent. The texts are pinned by the shared fixture (`wiki_cases`) and are the
+    /// Python twin's, byte for byte.
+    pub fn wiki_problem(&self) -> Option<String> {
+        match self.wiki_selection().mode {
+            Err(raw) => Some(format!(
+                "addons.wiki: unrecognised value '{raw}' (use auto, true or false); \
+                 the wiki is off until it is fixed"
+            )),
+            Ok(WikiMode::On)
+                if !self
+                    .tenants
+                    .values()
+                    .any(|tenant| !tenant.vault.trim().is_empty()) =>
+            {
+                Some(
+                    "addons.wiki is true but no tenant declares a vault, so the wiki has \
+                     nothing to serve"
+                        .to_string(),
+                )
+            }
+            Ok(_) => None,
         }
     }
 
@@ -1388,7 +1506,12 @@ mod tests {
             "backend: ollama\naddons: {wiki: auto, graph: neo4j, llm: {a: 1}, grph: graphiti}\n",
         );
         assert_eq!(config.addons.graph.as_deref(), Some("neo4j"));
-        assert_eq!(config.addons.unknown, ["grph", "llm", "wiki"]);
+        // `wiki` is a known key now: it is read, not listed as unknown.
+        assert_eq!(config.addons.unknown, ["grph", "llm"]);
+        assert_eq!(
+            config.addons.wiki,
+            Some(serde_yaml::Value::String("auto".into()))
+        );
         assert!(!config.addons.is_empty());
         // a misspelt key selects nothing
         assert_eq!(
@@ -1402,6 +1525,126 @@ mod tests {
             misspelt.graph_selection_from(None).source,
             GraphSource::Default
         );
+    }
+
+    fn wiki_source_name(source: WikiSource) -> &'static str {
+        match source {
+            WikiSource::Addons => "addons",
+            WikiSource::Default => "default",
+        }
+    }
+
+    /// The word table, the problem texts and the per-tenant result are pinned by the
+    /// rows tests/test_addons_config.py reads against `engram_addons.py`.
+    #[test]
+    fn wiki_cases_match_the_shared_fixture() {
+        let fixture = alias_fixture();
+        let cases = fixture["wiki_cases"].as_array().unwrap();
+        assert!(cases.len() >= 30, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(&real_vaults(case["yaml"].as_str().unwrap()));
+            let selection = config.wiki_selection();
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                selection.mode.as_ref().ok().map(|mode| mode.name()),
+                case["expected_mode"].as_str(),
+                "{name}"
+            );
+            if let Err(raw) = &selection.mode {
+                assert_eq!(raw, &selection.raw, "{name}");
+            }
+            assert_eq!(
+                wiki_source_name(selection.source),
+                case["expected_source"].as_str().unwrap(),
+                "{name}"
+            );
+            let expected: Vec<&str> = case["expected_tenants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tenant| tenant.as_str().unwrap())
+                .collect();
+            assert_eq!(config.wiki_tenants(), expected, "{name}");
+            assert_eq!(
+                config.wiki_problem().as_deref(),
+                case["expected_problem"].as_str(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Unknown never fails the load: the config loads, the wiki is off everywhere
+    /// and the problem is reported. A number, a list and a mapping load too, so a
+    /// later 2.x can change the value's shape without taking recall down here.
+    #[test]
+    fn a_non_word_value_loads_with_the_wiki_off() {
+        for (value, raw) in [
+            ("3", "3"),
+            ("[auto]", "(a list)"),
+            ("{enabled: true}", "(a mapping)"),
+            ("maybe", "maybe"),
+            ("Auto", "Auto"),
+        ] {
+            let yaml = format!(
+                "backend: ollama\naddons: {{wiki: {value}}}\ntenants:\n  t:\n    vault: /vaults/t\n"
+            );
+            let config = from_yaml(&real_vaults(&yaml));
+            let selection = config.wiki_selection();
+            assert_eq!(selection.mode, Err(raw.to_string()), "{value}");
+            assert_eq!(selection.raw, raw, "{value}");
+            assert_eq!(selection.source, WikiSource::Addons, "{value}");
+            assert!(config.wiki_tenants().is_empty(), "{value}");
+            let problem = config.wiki_problem().expect(value);
+            assert!(problem.contains(raw), "{problem}");
+            assert!(config.addons.unknown.is_empty(), "{value}");
+        }
+    }
+
+    /// The value is kept as written, so a save round-trips it, and an absent or
+    /// null key adds nothing to the rendered config.
+    #[test]
+    fn the_wiki_value_round_trips_as_written() {
+        for yaml in [
+            "addons: {wiki: yes}\n",
+            "addons: {wiki: 'Off'}\n",
+            "addons: {wiki: false}\n",
+            "addons: {wiki: 3}\n",
+            "addons: {wiki: [a, b]}\n",
+            "addons: {graph: sqlite, wiki: auto}\n",
+        ] {
+            let config = from_yaml(&format!("backend: ollama\n{yaml}"));
+            assert!(config.addons.wiki.is_some(), "{yaml}");
+            assert!(!config.addons.is_empty(), "{yaml}");
+            let rendered = serde_yaml::to_string(&config).unwrap();
+            let again: Config = serde_yaml::from_str(&rendered).unwrap();
+            assert_eq!(again.addons, config.addons, "{yaml}: {rendered}");
+            assert_eq!(again.wiki_selection(), config.wiki_selection(), "{yaml}");
+        }
+        for yaml in ["addons: {wiki: ~}\n", "addons:\n  wiki:\n", "addons: {}\n"] {
+            let config = from_yaml(&format!("backend: ollama\n{yaml}"));
+            assert_eq!(config.addons.wiki, None, "{yaml}");
+            assert!(config.addons.is_empty(), "{yaml}");
+            assert!(
+                !serde_yaml::to_string(&config).unwrap().contains("addons"),
+                "{yaml}"
+            );
+        }
+    }
+
+    /// `addons.wiki` is the one typed-nothing key: it never makes a config
+    /// unloadable, whatever it holds, while `addons.graph` still does.
+    #[test]
+    fn addons_wiki_accepts_any_yaml_value_but_graph_stays_typed() {
+        for value in ["~", "3", "1.5", "[a]", "{a: 1}", "'x'", "true", "'  '"] {
+            serde_yaml::from_str::<Config>(&format!("addons: {{wiki: {value}}}\n"))
+                .unwrap_or_else(|error| panic!("{value}: {error}"));
+        }
+        assert!(serde_yaml::from_str::<Config>("addons: {graph: 3, wiki: auto}\n").is_err());
     }
 
     #[test]

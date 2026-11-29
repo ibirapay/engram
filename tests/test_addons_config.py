@@ -8,6 +8,8 @@ rows (engram-addons names/aliases, engram-config Config::graph_selection_from).
 
 Covers:
   * fixture parity of graph_raw / graph_addon / graph_source;
+  * fixture parity of the wiki mode (`wiki_modes`, `wiki_cases`): the word table, the
+    canonical `raw`, the source, the tenants the wiki is on for and the problem text;
   * the operator hint for a selection this install cannot run (graph_refusal), which
     is source-aware and never recommends engram-graph-to-sqlite for a Graphiti graph;
   * the daemon: graph_backend() honours addons.graph, task_graph() refuses a non-sqlite
@@ -139,10 +141,76 @@ def test_unloadable_cases_match_the_fixture():
         cfg = yaml.safe_load(case["yaml"]) or {}
         check(f"{case['name']}: loads", addons.config_error(cfg), None)
     for cfg in ({}, None, {"addons": None}, {"addons": {}}, {"addons": {"graph": None}},
-                {"addons": {"graph": "sqlite", "wiki": 3}}, {"graph": {}}, {"graph": None},
+                {"addons": {"graph": "sqlite", "wiki": 3}}, {"addons": {"wiki": [1]}},
+                {"addons": {"wiki": {"enabled": True}}}, {"graph": {}}, {"graph": None},
                 {"graph": {"backend": "native"}}, {"graph": {"backend": "graphiti_compat"}},
                 {"addons": {"graph": "neo4j"}, "graph": {"backend": "sqlite"}}):
         check(f"valid {cfg!r}", addons.config_error(cfg), None)
+
+
+def test_wiki_word_table_matches_the_fixture():
+    modes = FIXTURE["wiki_modes"]
+    check("wiki modes", list(addons.WIKI_MODES), modes["names"])
+    check("wiki default", addons.WIKI_DEFAULT, modes["default"])
+    table = {}
+    for canonical, words in modes["words"].items():
+        for word in words:
+            table[word] = canonical
+    check("wiki words", addons.WIKI_WORDS, table)
+    for word, canonical in table.items():
+        for spelled in (word, "  " + word + "\t"):
+            check(f"word {spelled!r}", addons.wiki_mode({"addons": {"wiki": spelled}}), canonical)
+            check(f"word {spelled!r} raw", addons.wiki_raw({"addons": {"wiki": spelled}}), canonical)
+    for word in modes["rejected"]:
+        cfg = {"addons": {"wiki": word}}
+        if word.strip():
+            check(f"rejected {word!r}", addons.wiki_mode(cfg), None)
+            check(f"rejected {word!r} raw", addons.wiki_raw(cfg), word.strip())
+        else:
+            # a blank value is nothing said, the default
+            check(f"blank {word!r}", addons.wiki_mode(cfg), "auto")
+
+
+def test_wiki_cases_match_the_fixture():
+    cases = FIXTURE["wiki_cases"]
+    assert len(cases) >= 30, len(cases)
+    for case in cases:
+        name = case["name"]
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        check(f"{name}: loads", addons.config_error(cfg), None)
+        check(f"{name}: raw", addons.wiki_raw(cfg), case["expected_raw"])
+        check(f"{name}: mode", addons.wiki_mode(cfg), case["expected_mode"])
+        check(f"{name}: source", addons.wiki_source(cfg), case["expected_source"])
+        check(f"{name}: tenants", addons.wiki_tenants(cfg), case["expected_tenants"])
+        check(f"{name}: problem", addons.wiki_problem(cfg), case["expected_problem"])
+        for tenant in cfg.get("tenants") or {}:
+            check(f"{name}: wiki_on {tenant}", addons.wiki_on(cfg, tenant),
+                  tenant in case["expected_tenants"])
+        check(f"{name}: an unknown tenant is off", addons.wiki_on(cfg, "no-such-tenant"), False)
+
+
+def test_wiki_degenerate_configs():
+    # Nothing here raises, and nothing is on.
+    for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"wiki": None}},
+                {"tenants": None}, {"tenants": "x"}, {"tenants": {"a": None}},
+                {"tenants": {"a": {"vault": 3}}}, {"tenants": {"a": {"vault": "  "}}}):
+        check(f"degenerate {cfg!r} raw", addons.wiki_raw(cfg), "auto")
+        check(f"degenerate {cfg!r} mode", addons.wiki_mode(cfg), "auto")
+        check(f"degenerate {cfg!r} tenants", addons.wiki_tenants(cfg), [])
+        check(f"degenerate {cfg!r} problem", addons.wiki_problem(cfg), None)
+    # a config Rust refuses to load has no wiki and no wiki problem: config_error says why
+    broken = {"addons": {"graph": 3, "wiki": True}, "tenants": {"a": {"vault": "/v"}}}
+    check("unloadable config: tenants", addons.wiki_tenants(broken), [])
+    check("unloadable config: problem", addons.wiki_problem(broken), None)
+    check("unloadable config: wiki_on", addons.wiki_on(broken, "a"), False)
+    # sorted, whatever the file order
+    cfg = {"tenants": {"b": {"vault": "/v/b"}, "a": {"vault": "/v/a"}, "c": {"slugs": ["x"]}}}
+    check("sorted tenants", addons.wiki_tenants(cfg), ["a", "b"])
+    # a boolean is its word; a mapping and a list are not modes
+    check("bool true", addons.wiki_raw({"addons": {"wiki": True}}), "true")
+    check("bool false", addons.wiki_raw({"addons": {"wiki": False}}), "false")
+    check("mapping", addons.wiki_raw({"addons": {"wiki": {"a": 1}}}), "(a mapping)")
+    check("list", addons.wiki_raw({"addons": {"wiki": [1]}}), "(a list)")
 
 
 def test_degenerate_configs_resolve_to_the_default():
@@ -516,6 +584,9 @@ def main():
     test_tables_match_the_fixture()
     test_selection_cases_match_the_fixture()
     test_unloadable_cases_match_the_fixture()
+    test_wiki_word_table_matches_the_fixture()
+    test_wiki_cases_match_the_fixture()
+    test_wiki_degenerate_configs()
     test_degenerate_configs_resolve_to_the_default()
     test_shipped_example_selects_sqlite()
     test_refusal_wording_is_source_aware()
@@ -534,7 +605,7 @@ def main():
         for line in FAILURES:
             print("  " + line)
         sys.exit(1)
-    print("ok — engram_addons parity with the shared fixture; the daemon and Atlas honour addons.graph")
+    print("ok — engram_addons parity with the shared fixture (graph and wiki); the daemon and Atlas honour addons.graph")
 
 
 if __name__ == "__main__":

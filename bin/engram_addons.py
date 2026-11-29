@@ -17,6 +17,12 @@ Selection precedence (first non-empty after trimming wins):
 
 Matching is exact after trimming: no case folding. `native` is the legacy spelling of
 `neo4j` and `graphiti_compat` of `graphiti`, wherever they appear.
+
+The wiki is a mode, not a selection: `addons.wiki` is one install-wide switch
+(`auto`, `true`, `false`) and a tenant is served when the mode is not off AND the tenant
+declares a non-blank `vault:`. The word table, the problem texts and the per-tenant
+result are the Rust side's (crates/engram-addons `WikiMode`, crates/engram-config
+`Config::wiki_selection`), pinned by the fixture's `wiki_modes` and `wiki_cases`.
 """
 from __future__ import annotations
 
@@ -24,6 +30,22 @@ GRAPH_ADDONS = ("sqlite", "neo4j", "graphiti")
 GRAPH_ALIASES = {"native": "neo4j", "graphiti_compat": "graphiti"}
 
 ENV_VAR = "ENGRAM_GRAPH_BACKEND"
+
+# The wiki modes, in the fixture's `wiki_modes.names` order. A mode is spelt by its
+# canonical word and, for true/false, the YAML 1.1 boolean words: PyYAML reads an
+# unquoted `yes` as a boolean and serde_yaml as a string, so both parsers accept the
+# words either way and report the canonical one as `raw`.
+WIKI_MODES = ("auto", "true", "false")
+WIKI_DEFAULT = "auto"
+WIKI_WORDS = {
+    "auto": "auto",
+    **{word: "true" for word in ("true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON")},
+    **{word: "false" for word in ("false", "False", "FALSE", "no", "No", "NO", "off", "Off", "OFF")},
+}
+
+# Where wiki_source() says the mode came from. Same names as the shared fixture.
+WIKI_SOURCE_ADDONS = "addons"
+WIKI_SOURCE_DEFAULT = "default"
 
 # The version of the reply `graph/memory_graph_recall.py --json-full` prints, which
 # the Rust Graphiti recall leg checks before it parses anything: a script that
@@ -179,3 +201,87 @@ def graph_refusal(cfg: dict, env=None):
         return _legacy_native_message(raw)
     return ("%s is not built into this engram; copy it once with "
             "`engram-graph-to-sqlite`, then %s" % (named, switch))
+
+
+# ---- the wiki add-on --------------------------------------------------------
+def _wiki_resolve(cfg):
+    """(mode, raw, source): mode is "auto" | "true" | "false", or None for a value that
+    is not a mode (raw is then its trimmed text, a number as text, `(a list)` or
+    `(a mapping)`). Never raises: an unknown value loads with the wiki off."""
+    value = _section(cfg, "addons").get("wiki")
+    # bool before int: a Python bool is an int
+    if value is None:
+        return WIKI_DEFAULT, WIKI_DEFAULT, WIKI_SOURCE_DEFAULT
+    if isinstance(value, bool):
+        mode = "true" if value else "false"
+        return mode, mode, WIKI_SOURCE_ADDONS
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return WIKI_DEFAULT, WIKI_DEFAULT, WIKI_SOURCE_DEFAULT
+        mode = WIKI_WORDS.get(text)
+        return mode, (mode if mode else text), WIKI_SOURCE_ADDONS
+    if isinstance(value, (list, tuple)):
+        return None, "(a list)", WIKI_SOURCE_ADDONS
+    if isinstance(value, dict):
+        return None, "(a mapping)", WIKI_SOURCE_ADDONS
+    return None, str(value), WIKI_SOURCE_ADDONS
+
+
+def wiki_raw(cfg) -> str:
+    """The `raw` column of the value grammar: the canonical word whenever the value is a
+    mode, else its trimmed text. Whichever authority answers, it prints the same."""
+    return _wiki_resolve(cfg)[1]
+
+
+def wiki_mode(cfg):
+    """"auto" | "true" | "false", or None for a value that is not a mode."""
+    return _wiki_resolve(cfg)[0]
+
+
+def wiki_source(cfg) -> str:
+    """Where wiki_mode() read the mode: addons | default."""
+    return _wiki_resolve(cfg)[2]
+
+
+def _has_vault(tenant) -> bool:
+    """A tenant's `vault` counts only when it is a non-blank string."""
+    return isinstance(tenant, dict) and bool(_text(tenant.get("vault")))
+
+
+def _tenants(cfg) -> dict:
+    tenants = cfg.get("tenants") if isinstance(cfg, dict) else None
+    return tenants if isinstance(tenants, dict) else {}
+
+
+def wiki_tenants(cfg) -> list:
+    """Sorted names of the tenants the wiki is on for: the mode is not off AND the
+    tenant has a vault. [] when the wiki is off, the mode is unknown, there are no
+    tenants, or the config does not load (config_error)."""
+    if config_error(cfg):
+        return []
+    mode = wiki_mode(cfg)
+    if mode not in ("auto", "true"):
+        return []
+    return sorted(str(name) for name, tenant in _tenants(cfg).items() if _has_vault(tenant))
+
+
+def wiki_on(cfg, tenant) -> bool:
+    """Whether the wiki is on for one tenant."""
+    return tenant in wiki_tenants(cfg)
+
+
+def wiki_problem(cfg):
+    """Why the wiki cannot do what `addons.wiki` asks, or None: a value that is not a
+    mode, or `true` while no tenant declares a vault (`auto` with none is silent). The
+    texts are crates/engram-config `Config::wiki_problem`'s, byte for byte. None as well
+    for a config that does not load: that is reported by config_error, not by this."""
+    if config_error(cfg):
+        return None
+    mode, raw, _ = _wiki_resolve(cfg)
+    if mode is None:
+        return ("addons.wiki: unrecognised value '%s' (use auto, true or false); "
+                "the wiki is off until it is fixed" % raw)
+    if mode == "true" and not any(_has_vault(t) for t in _tenants(cfg).values()):
+        return "addons.wiki is true but no tenant declares a vault, so the wiki has nothing to serve"
+    return None
