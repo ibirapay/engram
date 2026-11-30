@@ -87,6 +87,7 @@ async fn main() {
         .unwrap_or(Listing {
             wiki: false,
             graphiti: false,
+            neo4j: false,
         });
     let default_slug = args.slug.clone().unwrap_or(derived);
     let stdin = std::io::stdin();
@@ -148,11 +149,17 @@ struct Listing {
     /// Graphiti answers recalls on this install: it is selected and built in, which
     /// is exactly when `engram-hybrid` suppresses the local legs.
     graphiti: bool,
+    /// The Neo4j add-on is the graph leg: selected and built in.
+    neo4j: bool,
 }
 
 /// `memory_recall` as upstream 1.9.2 describes it: every leg runs and is fused.
 const RECALL_DESCRIPTION: &str =
     "Primary memory recall: keyword index, vector search and the SQLite graph, fused.";
+
+/// The same fusion where the native graph lives in Neo4j (the `neo4j` add-on).
+const RECALL_DESCRIPTION_NEO4J: &str =
+    "Primary memory recall: keyword index, vector search and the Neo4j graph, fused.";
 
 /// `memory_recall` as `pre-2.0-local` describes it, true where the Graphiti add-on
 /// answers: the keyword and vector legs are suppressed and Graphiti's order is
@@ -168,6 +175,8 @@ fn listing(config: &engram_config::Config, tenant: &engram_tenant::Tenant) -> Li
             &config.graph_selection(),
             engram_addons::GraphAddon::Graphiti.is_compiled(),
         ),
+        neo4j: engram_addons::GraphAddon::Neo4j.is_compiled()
+            && config.graph_selection().addon == Ok(engram_addons::GraphAddon::Neo4j),
     }
 }
 
@@ -204,6 +213,8 @@ fn wiki_gate(config: &Path, tenant: &engram_tenant::Tenant) -> Result<(), String
 fn tool_list(listing: Listing) -> Value {
     let recall = if listing.graphiti {
         RECALL_DESCRIPTION_GRAPHITI
+    } else if listing.neo4j {
+        RECALL_DESCRIPTION_NEO4J
     } else {
         RECALL_DESCRIPTION
     };
@@ -417,19 +428,41 @@ mod tests {
     const OFF: Listing = Listing {
         wiki: false,
         graphiti: false,
+        neo4j: false,
     };
     const ON: Listing = Listing {
         wiki: true,
         graphiti: false,
+        neo4j: false,
     };
     const GRAPHITI: Listing = Listing {
         wiki: false,
         graphiti: true,
+        neo4j: false,
     };
     const GRAPHITI_WITH_WIKI: Listing = Listing {
         wiki: true,
         graphiti: true,
+        neo4j: false,
     };
+
+    /// A Neo4j install says its graph is Neo4j; nothing else in the list changes.
+    #[test]
+    fn a_neo4j_install_names_its_graph_and_changes_nothing_else() {
+        let neo4j = Listing {
+            wiki: false,
+            graphiti: false,
+            neo4j: true,
+        };
+        let listed = tool_list(neo4j);
+        assert_eq!(
+            listed["tools"][0]["description"],
+            "Primary memory recall: keyword index, vector search and the Neo4j graph, fused."
+        );
+        let mut as_sqlite = listed.clone();
+        as_sqlite["tools"][0]["description"] = json!(RECALL_DESCRIPTION);
+        assert_eq!(as_sqlite.to_string(), LIST_WITHOUT_WIKI);
+    }
 
     #[test]
     fn an_install_without_a_vault_lists_only_the_two_recall_tools() {

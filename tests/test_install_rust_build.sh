@@ -294,7 +294,8 @@ echo "$*" >> "${STUBAPP_LOG:?}"
 exec python3 -c 'import json, os, sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons as a
 env = os.environ
 rows = [{"kind": "graph", "name": "sqlite", "feature": None, "compiled": True},
-        {"kind": "graph", "name": "neo4j", "feature": None, "compiled": False},
+        {"kind": "graph", "name": "neo4j", "feature": "neo4j",
+         "compiled": env.get("STUB_NEO4J_COMPILED", "0") == "1"},
         {"kind": "graph", "name": "graphiti", "feature": "graphiti",
          "compiled": env.get("STUB_GRAPHITI_COMPILED", "0") == "1"}]
 unknown = env.get("STUB_UNKNOWN_KEYS", "").split()
@@ -360,7 +361,7 @@ selection_table() {   # selection_table <label> <expected GSEL_VIA>
     out="$(warn_for $'addons:\n  graph: neo4j\n')"
     [[ "$out" == *"graph add-on 'neo4j'"* && "$out" == *engram-graph-to-sqlite* && "$out" == *"set addons.graph: sqlite"* ]] \
         && ok "$label: addons.graph: neo4j keeps the copy-tool advice" || bad "$label: addons.graph neo4j: $out"
-    [[ "$out" == *"graph add-on 'neo4j' is not built into this engram; copy it once with \`engram-graph-to-sqlite\`, then set addons.graph: sqlite"* \
+    [[ "$out" == *"graph add-on 'neo4j' is not built into this engram; to keep it, rebuild with the \`neo4j\` feature (install.sh builds it when neo4j is selected), or copy it once with \`engram-graph-to-sqlite\`, then set addons.graph: sqlite"* \
         && "$out" != *"removed in 1.5.0"* && "$out" != *"still has"* ]] \
         && ok "$label: addons.graph: neo4j uses the exact not-built wording (not the 1.5.0 text)" || bad "$label: addons.graph neo4j wording: $out"
     out="$(warn_for $'graph:\n  backend: native\naddons: {graph: "graphiti"}\n')"
@@ -369,7 +370,7 @@ selection_table() {   # selection_table <label> <expected GSEL_VIA>
     out="$(warn_for $'addons: {graph: "native"}\n')"
     [[ "$out" == *"graph add-on 'native' (neo4j)"* && "$out" == *engram-graph-to-sqlite* ]] \
         && ok "$label: quoted flow-style addons.graph: native is warned" || bad "$label: quoted flow native: $out"
-    [[ "$out" == *"graph add-on 'native' (neo4j) is not built into this engram; copy it once with \`engram-graph-to-sqlite\`, then set addons.graph: sqlite"* \
+    [[ "$out" == *"graph add-on 'native' (neo4j) is not built into this engram; to keep it, rebuild with the \`neo4j\` feature (install.sh builds it when neo4j is selected), or copy it once with \`engram-graph-to-sqlite\`, then set addons.graph: sqlite"* \
         && "$out" != *"removed in 1.5.0"* && "$out" != *"graph.backend"* ]] \
         && ok "$label: addons.graph: native uses the exact not-built wording" || bad "$label: addons.graph native wording: $out"
     out="$(warn_for $'graph:\n  backend: native\naddons: {graph: sqlite}\n')"
@@ -433,7 +434,7 @@ read_graph_row graphiti
     && ok "read_graph_row asks the built binary for the named row" || bad "read_graph_row: $GSEL_ADDON|$GSEL_FEATURE|$GSEL_COMPILED|$GSEL_VIA"
 grep -q -- '^addons list --json --config /nonexistent$' "$STUBAPP_LOG" && ok "read_graph_row uses --config /nonexistent" || bad "read_graph_row invocation: $(cat "$STUBAPP_LOG")"
 read_graph_row neo4j
-[[ "$GSEL_FEATURE|$GSEL_COMPILED" == "|0" ]] && ok "the neo4j row has no feature and is not compiled" || bad "neo4j row: $GSEL_FEATURE|$GSEL_COMPILED"
+[[ "$GSEL_FEATURE|$GSEL_COMPILED" == "neo4j|0" ]] && ok "the neo4j row names its feature and is not compiled in this stub" || bad "neo4j row: $GSEL_FEATURE|$GSEL_COMPILED"
 RUST_BUILT=0; read_graph_row graphiti
 [[ "$GSEL_ADDON|$GSEL_VIA|$GSEL_FEATURE|$GSEL_COMPILED" == "graphiti|||" ]] \
     && ok "without a built binary a fresh --graph-addon row stays unknown" || bad "read_graph_row (no binary): $GSEL_ADDON|$GSEL_VIA|$GSEL_FEATURE|$GSEL_COMPILED"

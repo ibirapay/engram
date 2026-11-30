@@ -278,11 +278,35 @@ def test_sqlite_is_unchanged(tmp):
     check("still only the Rust sync", len(env.ran), 1)
     check("...which is not the add-on python", env.ran[0][0], str(env.rust))
 
-    # neo4j is refused, nothing runs
-    env = Env(tmp, selects("neo4j"))
-    check("neo4j task_graph", env.d.task_graph(), False)
-    check("neo4j runs nothing", env.ran, [])
-    assert "engram-graph-to-sqlite" in env.text(), env.text()
+
+
+def test_neo4j_is_written_by_the_rust_sync(tmp):
+    # The same argv as sqlite: the Rust sync writes whichever native graph is selected,
+    # and the binary (not Python) says whether it has the add-on.
+    for spelling in ("neo4j", "native"):
+        env = Env(tmp, selects(spelling), footprint=True)
+        env.rust = executable(env.tmp / "rust" / "engram-native-graph-sync")
+        env.d.rust_native_sync_supported = lambda: True
+        check(f"{spelling}: task_graph", env.d.task_graph(), True)
+        check(f"{spelling}: the Rust sync, scoped",
+              env.ran, [[str(env.rust), "--config", str(env.d.ENGRAM_CONFIG), "--slug", "-store",
+                         "--limit", str(env.d._graph_sync_limit())]])
+        check(f"{spelling}: graph_sync.py never run",
+              any("graph_sync.py" in " ".join(c) for c in env.ran), False)
+        check(f"{spelling}: no Graphiti probe", env.probes, 0)
+    # A binary without the add-on refuses (exit non-zero): a failed task, not a skip.
+    env = Env(tmp, selects("neo4j"), footprint=False)
+    env.rust = executable(env.tmp / "rust" / "engram-native-graph-sync")
+    env.d.rust_native_sync_supported = lambda: True
+    env.rc = lambda cmd: 1
+    check("an unbuilt neo4j fails the task", env.d.task_graph(), False)
+    # A config Rust cannot load is still refused before anything runs.
+    env = Env(tmp, {"addons": {"graph": "neo4j", "bogus": [1]}, "graph": {"backend": "nope"}},
+              footprint=False)
+    env.rust = executable(env.tmp / "rust" / "engram-native-graph-sync")
+    env.d.rust_native_sync_supported = lambda: True
+    if env.d.engram_addons.config_error(env.conf):
+        check("a bad config runs nothing", (env.d.task_graph(), env.ran), (False, []))
 
 
 def test_the_neo4j_probe_reads_the_footprints_config_key(tmp):

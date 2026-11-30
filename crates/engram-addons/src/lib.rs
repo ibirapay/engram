@@ -7,8 +7,8 @@
 //! `install_deps` say how to GET an add-on whose code is in this source tree, so they
 //! are listed whether or not this binary contains it; `capabilities` say what THIS
 //! binary serves, so they are empty while `compiled` is false and `supports()` stays
-//! truthful. A row with no `feature` that is not compiled (neo4j until it is
-//! implemented) has no services, install_deps or capabilities at all. The crate is a
+//! truthful. A row with no `feature` that is not compiled would have no services,
+//! install_deps or capabilities at all (no row is like that today). The crate is a
 //! leaf: it has no engram dependencies, and a Cargo feature declared here is
 //! forwarded only by the crates that implement the add-on.
 //!
@@ -411,10 +411,13 @@ mod tests {
             }
         }
         assert!(embed::ONNX.capabilities.is_empty());
-        // Neo4j has no code yet: not buildable, so it advertises nothing.
-        assert!(!GraphAddon::Neo4j.is_compiled());
+        // Neo4j is built by its feature, and serves SQLite's capabilities when it is.
+        assert_eq!(GraphAddon::Neo4j.is_compiled(), cfg!(feature = "neo4j"));
         assert_eq!(graph::NEO4J.compiled, GraphAddon::Neo4j.is_compiled());
-        assert_eq!(graph::NEO4J.feature, None);
+        assert_eq!(graph::NEO4J.feature, Some("neo4j"));
+        if cfg!(feature = "neo4j") {
+            assert_eq!(graph::NEO4J.capabilities, graph::SQLITE.capabilities);
+        }
 
         // Graphiti's footprint is the shared fixture's, whether or not it is built.
         let fixture = fixture();
@@ -489,6 +492,16 @@ mod tests {
             ])
         );
         assert_eq!(rows[1]["aliases"], serde_json::json!(["native"]));
+        assert_eq!(rows[1]["feature"], "neo4j");
+        assert_eq!(rows[1]["compiled"], cfg!(feature = "neo4j"));
+        assert_eq!(
+            rows[1]["services"],
+            serde_json::json!([{"name": "neo4j", "config_key": "graph.neo4j_uri"}])
+        );
+        assert_eq!(
+            rows[1]["capabilities"].as_array().unwrap().len(),
+            if cfg!(feature = "neo4j") { 8 } else { 0 }
+        );
         assert_eq!(rows[2]["aliases"], serde_json::json!(["graphiti_compat"]));
         assert_eq!(rows[2]["feature"], "graphiti");
         assert_eq!(rows[2]["compiled"], cfg!(feature = "graphiti"));

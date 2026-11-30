@@ -1230,16 +1230,24 @@ mod tests {
     #[test]
     fn the_capability_gate_refuses_an_add_on_that_cannot_answer() {
         let selection = |yaml: &str| config(yaml).graph_selection_from(None);
-        // neo4j is in no build yet: the registry row is empty and not compiled.
-        let error = gate(&selection("addons: {graph: neo4j}\n"), Capability::Stats)
-            .expect_err("neo4j is not built");
-        assert_eq!(error.kind, kind::ADDON_UNAVAILABLE);
-        assert!(error.message.contains("neo4j"), "{}", error.message);
-        // The legacy spelling resolves to the same add-on.
-        let error = gate(&selection("graph: {backend: native}\n"), Capability::Stats)
-            .err()
-            .unwrap();
-        assert_eq!(error.kind, kind::ADDON_UNAVAILABLE);
+        // neo4j without its feature: the registry row is empty and not compiled. With
+        // it, neo4j declares every verb's capability, as sqlite does.
+        for yaml in ["addons: {graph: neo4j}\n", "graph: {backend: native}\n"] {
+            let answer = gate(&selection(yaml), Capability::Stats);
+            if cfg!(feature = "neo4j") {
+                assert!(answer.is_ok(), "{yaml}");
+            } else {
+                let error = answer.expect_err("neo4j is not built");
+                assert_eq!(error.kind, kind::ADDON_UNAVAILABLE);
+                // The legacy spelling keeps the 1.5.0 text, which names no add-on.
+                assert!(
+                    error.message.contains("neo4j")
+                        || error.message.contains("graph.backend: native"),
+                    "{}",
+                    error.message
+                );
+            }
+        }
         // sqlite declares every verb's capability.
         for capability in [
             Capability::Stats,

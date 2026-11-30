@@ -21,7 +21,7 @@ const TENANTS: &str = "tenants:\n  \
      homelab:\n    slugs: ['-root', '-srv-a']\n    vault: /vaults/homelab\n  \
      bbhost:\n    slugs: ['-srv-b']\n    vault: /vaults/bbhost\n";
 
-/// `neo4j` is in no build, so it is refused with the not-built hint on every build.
+/// `neo4j` is refused with the not-built hint on a build without its feature.
 const NEO4J: &str = "addons:\n  graph: neo4j\n";
 
 /// What the writer stamps is the clock; the fixture holds this instead.
@@ -210,6 +210,10 @@ fn the_documents_equal_the_golden_fixture() {
     let mut ran = 0;
     for case in fixture["cases"].as_array().unwrap() {
         if case["runner"] != "cli" {
+            continue;
+        }
+        // A case about an add-on this build lacks does not apply to a build with it.
+        if case["unless_feature"] == "neo4j" && cfg!(feature = "neo4j") {
             continue;
         }
         let name = case["name"].as_str().unwrap();

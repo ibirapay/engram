@@ -382,6 +382,12 @@ def _graphiti_selected() -> bool:
             and engram_addons.graph_addon(cfg(), os.environ) == "graphiti")
 
 
+def _neo4j_selected() -> bool:
+    """True when the config (as Rust would load it) selects the native neo4j add-on."""
+    return (engram_addons.config_error(cfg()) is None
+            and engram_addons.graph_addon(cfg(), os.environ) == "neo4j")
+
+
 def _graphiti_sync_limit() -> int:
     """daemon.graph_sync_limit when positive, else 25 (unlike the SQLite sync, which
     takes every pending memory when it is unset).
@@ -416,7 +422,10 @@ def task_graph():
     # sqlite sync: graph_addon is only asked once config_error is clear.
     if _graphiti_selected():
         return _task_graph_graphiti()
-    refusal = engram_addons.graph_refusal(cfg(), os.environ)
+    # neo4j is written by the same Rust sync as sqlite. Whether this engram was built with
+    # the add-on only the binary knows: a build without it refuses with the not-built
+    # hint (GraphClient::connect_selected), which the run logs.
+    refusal = None if _neo4j_selected() else engram_addons.graph_refusal(cfg(), os.environ)
     if refusal:
         log("graph: %s" % refusal)
         return False

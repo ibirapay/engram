@@ -29,13 +29,12 @@ impl GraphAddon {
         }
     }
 
-    /// Whether this build contains the add-on. The unbuilt rows flip to
-    /// `cfg!(feature = "...")` in the phase that implements them; Neo4j is still
-    /// to come.
+    /// Whether this build contains the add-on: SQLite always, the others when their
+    /// Cargo feature is on.
     pub const fn is_compiled(self) -> bool {
         match self {
             GraphAddon::Sqlite => true,
-            GraphAddon::Neo4j => false,
+            GraphAddon::Neo4j => cfg!(feature = "neo4j"),
             GraphAddon::Graphiti => cfg!(feature = "graphiti"),
         }
     }
@@ -94,15 +93,37 @@ pub const SQLITE: AddonDescriptor = AddonDescriptor {
     aliases: &[],
 };
 
+/// What a build with the `neo4j` feature serves: everything SQLite does, over the
+/// same model. Absent otherwise, as for Graphiti.
+#[cfg(feature = "neo4j")]
+const NEO4J_CAPABILITIES: &[Capability] = &[
+    Capability::ScopeSlug,
+    Capability::FactLookup,
+    Capability::FileRecall,
+    Capability::NativeWrite,
+    Capability::WriterStatus,
+    Capability::Stats,
+    Capability::Neighbors,
+    Capability::Evidence,
+];
+#[cfg(not(feature = "neo4j"))]
+const NEO4J_CAPABILITIES: &[Capability] = &[];
+
+/// The native graph in a Neo4j server, for a graph shared by several hosts. The
+/// model and the recall are SQLite's (the conformance suite pins them equal); the
+/// server is the operator's, reached over its HTTP transaction endpoint.
 pub const NEO4J: AddonDescriptor = AddonDescriptor {
     kind: AddonKind::Graph,
     name: GraphAddon::Neo4j.name(),
-    summary: "Neo4j / memgraph over Bolt (the legacy `native` backend); not built into this engram",
+    summary: "engram's own graph in a Neo4j server (the legacy `native` backend), for a shared, networked graph; same recall as sqlite",
     contract_version: GRAPH_CONTRACT_VERSION,
-    capabilities: &[],
-    services: &[],
+    capabilities: NEO4J_CAPABILITIES,
+    services: &[Service {
+        name: "neo4j",
+        config_key: "graph.neo4j_uri",
+    }],
     install_deps: &[],
-    feature: None,
+    feature: Some("neo4j"),
     compiled: GraphAddon::Neo4j.is_compiled(),
     aliases: &["native"],
 };

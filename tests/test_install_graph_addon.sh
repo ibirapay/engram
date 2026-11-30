@@ -31,10 +31,11 @@ cat > "$T/engram-app.tpl" <<'TPL'
 echo "$*" >> "${STUBAPP_LOG:-/dev/null}"
 [[ "$1 $2 $3" == "addons list --json" && "$4" == --config ]] || exit 2
 COMPILED=@COMPILED@
+NEO4J=@NEO4J@
 exec python3 -c 'import json, os, sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons as a
 env = os.environ
 rows = [{"kind": "graph", "name": "sqlite", "feature": None, "compiled": True},
-        {"kind": "graph", "name": "neo4j", "feature": None, "compiled": False},
+        {"kind": "graph", "name": "neo4j", "feature": "neo4j", "compiled": sys.argv[4] == "1"},
         {"kind": "graph", "name": "graphiti", "feature": "graphiti", "compiled": sys.argv[3] == "1"}]
 unknown = env.get("STUB_UNKNOWN_KEYS", "").split()
 try:
@@ -47,7 +48,7 @@ err = a.config_error(cfg)
 print(json.dumps({"addons": rows, "config": {"path": sys.argv[2], "loaded": not err, "error": err,
     "graph": None if err else {"addon": a.graph_addon(cfg, env), "raw": a.graph_raw(cfg, env),
                                 "source": a.graph_source(cfg, env), "ignored_graph_backend": None},
-    "unknown_keys": [] if err else unknown}}))' "$STUB_REPO/bin" "$5" "$COMPILED"
+    "unknown_keys": [] if err else unknown}}))' "$STUB_REPO/bin" "$5" "$COMPILED" "$NEO4J"
 TPL
 cat > "$STUBS/cargo" <<'STUB'
 #!/usr/bin/env bash
@@ -64,7 +65,9 @@ done
 compiled=0
 case "$*" in *graphiti*) [[ "${STUB_NEVER_COMPILE:-0}" == 1 ]] || compiled=1;; esac
 [[ "${STUB_ALWAYS_COMPILED:-0}" == 1 ]] && compiled=1
-sed "s/@COMPILED@/$compiled/" "$STUB_APP_TPL" > "$out/engram-app"; chmod 755 "$out/engram-app"
+neo4j=0
+case "$*" in *neo4j*) [[ "${STUB_NEVER_COMPILE:-0}" == 1 ]] || neo4j=1;; esac
+sed "s/@COMPILED@/$compiled/; s/@NEO4J@/$neo4j/" "$STUB_APP_TPL" > "$out/engram-app"; chmod 755 "$out/engram-app"
 exit 0
 STUB
 cat > "$STUBS/uv" <<'STUB'
@@ -337,8 +340,18 @@ run_i e1 STUB_ALWAYS_COMPILED=1 -- >/dev/null 2>&1
 [[ "$(cat "$(cl e1)/graph/.env")" == NEO4J_PASSWORD=old && -d "$(cl e1)/graph/neo4j/data" ]] \
     && ok ".env + neo4j/data present: both left alone" || bad "e1 changed .env or data"
 
-# ── 7. neo4j, native and an unknown name warn and continue ────────────────────
-for case_ in "n1|addons: {graph: neo4j}|not built into this engram" "n2|graph: {backend: native}|removed in 1.5.0" "n3|addons: {graph: kuzu}|unknown graph add-on"; do
+# ── 7. neo4j / native are built with their feature; an unknown name warns and continues ──
+for case_ in "n1|addons: {graph: neo4j}" "n2|graph: {backend: native}"; do
+    IFS='|' read -r nn y <<<"$case_"
+    cfg "$nn" $'backend: claude\n'"$y"
+    if run_i "$nn" CLAUDE_LIST="engram-graph: /x/mg_mcp_server.py" CLAUDE_GET="Args: mg_mcp_server.py" --; then ok "$nn ($y): the install succeeds"; else bad "$nn failed: $(tail -5 "$T/$nn/out")"; fi
+    [[ "$(builds "$nn")" == 2 ]] && grep -q -- '--features neo4j' "$T/$nn/cargo.log" && ok "$nn: built again with --features neo4j" || bad "$nn builds: $(cargo_log "$nn")"
+    grep -q "graph add-on neo4j: built into this engram and selected" "$T/$nn/out" && ok "$nn: says the add-on is built and selected" || bad "$nn: $(grep -i 'graph add-on\|warn' "$T/$nn/out" | head -3)"
+    grep -q "removed in 1.5.0\|not built into this engram" "$T/$nn/out" && bad "$nn: still warns it is not built" || ok "$nn: no not-built warning"
+    [[ -x "$(cl "$nn")/rust/engram-graph-to-sqlite" ]] && ok "$nn: engram-graph-to-sqlite is still installed" || bad "$nn: engram-graph-to-sqlite missing"
+    [[ ! -e "$(cl "$nn")/graph/venv" && "$(count "$T/$nn/tools.log" '^uv ')" == 0 ]] && ok "$nn: no graph venv" || bad "$nn built a venv"
+done
+for case_ in "n3|addons: {graph: kuzu}|unknown graph add-on"; do
     IFS='|' read -r nn y w <<<"$case_"
     cfg "$nn" $'backend: claude\n'"$y"
     if run_i "$nn" CLAUDE_LIST="engram-graph: /x/mg_mcp_server.py" CLAUDE_GET="Args: mg_mcp_server.py" --; then ok "$nn ($y): the install continues"; else bad "$nn failed: $(tail -5 "$T/$nn/out")"; fi
@@ -348,7 +361,7 @@ for case_ in "n1|addons: {graph: neo4j}|not built into this engram" "n2|graph: {
     [[ ! -e "$(cl "$nn")/graph/venv" && "$(count "$T/$nn/tools.log" '^uv ')" == 0 ]] && ok "$nn: no graph venv" || bad "$nn built a venv"
 done
 grep -q '^claude mcp remove' "$T/n1/tools.log" && grep -q '^claude mcp remove' "$T/n2/tools.log" \
-    && ok "neo4j / native: the Graphiti MCP entry is retired as on main" || bad "neo4j/native did not retire the MCP entry"
+    && ok "neo4j / native: the Graphiti MCP entry is retired (it serves only graphiti)" || bad "neo4j/native did not retire the MCP entry"
 # an unknown selection is not a known add-on: touch nothing
 grep -q '^claude mcp \(remove\|add .*engram-graph\)' "$T/n3/tools.log" && bad "an unknown graph add-on name changed the MCP config: $(grep 'claude mcp' "$T/n3/tools.log")" \
     || ok "an unknown graph add-on name: the engram-graph MCP entry is not touched"
@@ -428,10 +441,13 @@ run_i x2 STUB_ALWAYS_COMPILED=1 -- --graph-addon graphiti && ok "an existing gra
 cmp -s <(selects_graphiti) "$(cl x2)/engram.yaml" && ok "...and the config is untouched" || bad "x2 edited the config"
 cfg x3 $'backend: claude\naddons: sqlite'
 run_i x3 -- --graph-addon sqlite; [[ $? == 2 ]] && ok "a config that does not load cannot be confirmed: exit 2" || bad "x3 did not exit 2"
-# a fresh install of an add-on this engram cannot build (D15)
-run_i x4 -- --graph-addon neo4j; rc=$?
-[[ $rc == 2 && ! -e "$(cl x4)" ]] && ok "fresh --graph-addon neo4j: exit 2, nothing created" || bad "x4 rc=$rc, $(cl x4) exists=$([[ -e "$(cl x4)" ]] && echo yes || echo no)"
-grep -q 'neo4j graph add-on cannot be built from this engram yet' "$T/x4/out" && ok "...with the 'cannot be built from this engram yet' message" || bad "x4 message: $(tail -3 "$T/x4/out")"
+# a fresh install of the neo4j add-on: built once more with its feature, and nothing of the
+# graphiti footprint (no uv, no venv, no compose, no engram-graph MCP server)
+run_i x4 -- --graph-addon neo4j && ok "fresh install --graph-addon neo4j succeeds" || bad "x4 failed: $(tail -6 "$T/x4/out")"
+[[ "$(sel "$(cl x4)")" == "neo4j addons" ]] && ok "fresh: addons.graph: neo4j is written into the new engram.yaml" || bad "x4 selection: $(sel "$(cl x4)")"
+[[ "$(builds x4)" == 2 ]] && grep -q -- '--features neo4j' "$T/x4/cargo.log" && ok "fresh neo4j: a second build with --features neo4j" || bad "x4 builds: $(cargo_log x4)"
+[[ "$(count "$T/x4/tools.log" '^uv ')" == 0 && ! -e "$(cl x4)/graph/venv" ]] && ok "fresh neo4j: no uv, no venv" || bad "x4 graphiti footprint: $(cat "$T/x4/tools.log")"
+grep -q '^claude mcp add.*engram-graph' "$T/x4/tools.log" && bad "x4 registered the Graphiti MCP server" || ok "fresh neo4j: no engram-graph MCP server"
 run_i x5 -- --graph-addon kuzu; [[ $? == 2 ]] && ok "an unknown --graph-addon name exits 2" || bad "x5 did not exit 2"
 run_i x6 ENGRAM_GRAPH_ADDON=Graphiti -- ; [[ $? == 2 ]] && ok "names are exact (Graphiti is refused)" || bad "x6 did not exit 2"
 # a failing second build: require stops with nothing placed; best-effort keeps the old binaries
@@ -441,7 +457,7 @@ run_i b1 STUB_CARGO_FAIL_GRAPHITI=1 -- && bad "a failing graphiti build must sto
 cfg b2 "$(selects_graphiti)"; mkdir -p "$(cl b2)/rust"; echo OLD-APP > "$(cl b2)/rust/engram-app"; fake_venv b2 ok; mkdir -p "$(cl b2)/graph"; echo 'NEO4J_PASSWORD=k' > "$(cl b2)/graph/.env"
 run_i b2 STUB_CARGO_FAIL_GRAPHITI=1 ENGRAM_RUST_BUILD=best-effort -- && ok "best-effort: a failing second build continues" || bad "b2 failed: $(tail -4 "$T/b2/out")"
 [[ "$(cat "$(cl b2)/rust/engram-app")" == OLD-APP ]] && ok "best-effort: the installed binaries stay" || bad "b2 replaced the binary"
-grep -q 'graph leg will refuse until a graphiti build succeeds' "$T/b2/out" && ok "best-effort: the warning says the graph leg refuses until a graphiti build succeeds" || bad "b2 warning: $(grep -i warn "$T/b2/out" | head -3)"
+grep -q 'graph leg will refuse until a build with the graphiti feature succeeds' "$T/b2/out" && ok "best-effort: the warning says the graph leg refuses until a graphiti build succeeds" || bad "b2 warning: $(grep -i warn "$T/b2/out" | head -3)"
 [[ -f "$(cl b2)/graph/memory_graph_recall.py" ]] && ok "best-effort: the scripts are still placed" || bad "b2 did not place the scripts"
 
 # ── 11. ENGRAM_RUST_BUILD=skip: no authority, the footprint is still installed ──

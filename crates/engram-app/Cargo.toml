@@ -18,6 +18,10 @@ embed-onnx = ["dep:fastembed", "engram-addons/embed-onnx"]
 # it. The two crates pin their own feature to the registry with const assertions, so
 # forwarding to both here is what keeps them in step.
 graphiti = ["engram-graph/graphiti", "engram-hybrid/graphiti"]
+# The native Neo4j add-on (engram-graph's `neo4j_native.rs`). Off by default, like
+# Graphiti; install.sh turns it on when addons.graph selects it. Recall needs nothing
+# of its own: the native fusion reads it through GraphClient as it reads SQLite.
+neo4j = ["engram-graph/neo4j"]
 
 [dependencies]
 axum = "0.8"

@@ -40,7 +40,7 @@
 #   installed binaries; skip never runs cargo (tests, emergencies). A missing cargo is
 #   always only a warning.
 #   The built engram-app picks the Cargo features: when the config selects an add-on whose
-#   registry row names a feature that the first build lacks (graphiti), it is built once
+#   registry row names a feature that the first build lacks (graphiti, neo4j), it is built once
 #   more with it. Hard stops of the graphiti footprint (venv, uv, .env, config home) are
 #   raised before any file is placed; best-effort turns them into warnings.
 #
@@ -374,16 +374,19 @@ warn_legacy_graph_backend(){
   fi
   case "$GSEL_ADDON" in
     neo4j)
-      if [[ "$GSEL_SOURCE" == graph_backend ]]; then
+      if [[ "$GSEL_COMPILED" == 1 ]]; then
+        # selected AND built: nothing to warn about
+        say "graph add-on neo4j: built into this engram and selected by $key"
+      elif [[ "$GSEL_SOURCE" == graph_backend ]]; then
         # the legacy graph.backend spelling: the 1.5.0 removal text
         warn "engram.yaml still has $key: $GSEL_RAW (removed in 1.5.0)"
         warn "  -> run: $CLAUDE/rust/engram-graph-to-sqlite   then set $key: sqlite"
       else
-        # addons.graph is a 2.0 key; the neo4j add-on is just not built in (same wording as
-        # the Rust hint / engram_addons.graph_refusal)
+        # addons.graph is a 2.0 key; the neo4j add-on is not built in (a failed or skipped
+        # feature build; same wording as the Rust hint / engram_addons.graph_refusal)
         local named="graph add-on '$GSEL_RAW'"
         [[ "$GSEL_RAW" == "$GSEL_ADDON" ]] || named="graph add-on '$GSEL_RAW' ($GSEL_ADDON)"
-        warn "engram.yaml: $named is not built into this engram; copy it once with \`engram-graph-to-sqlite\`, then set $key: sqlite"
+        warn "engram.yaml: $named is not built into this engram; to keep it, rebuild with the \`neo4j\` feature (install.sh builds it when neo4j is selected), or copy it once with \`engram-graph-to-sqlite\`, then set $key: sqlite"
         warn "  -> the tool is $CLAUDE/rust/engram-graph-to-sqlite"
       fi;;
     graphiti)
@@ -751,7 +754,7 @@ graph_preflight(){
         fi
       fi
     elif [[ "$RUST_BUILD_MODE" == best-effort ]]; then
-      warn "Rust build with --features $GRAPH_FEATURE failed (ENGRAM_RUST_BUILD=best-effort) — retaining the installed Rust binaries; the graph leg will refuse until a graphiti build succeeds"
+      warn "Rust build with --features $GRAPH_FEATURE failed (ENGRAM_RUST_BUILD=best-effort) — retaining the installed Rust binaries; the graph leg will refuse until a build with the $GRAPH_FEATURE feature succeeds"
       RUST_BUILT=0; EMBED_BUILT=0; GRAPH_FEATURE=""
       graph_resolve_selection && resolved=1 || resolved=0
     else

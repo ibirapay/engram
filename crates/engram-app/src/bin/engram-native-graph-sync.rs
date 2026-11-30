@@ -502,7 +502,10 @@ mod tests {
     /// still tells the operator how to get it.
     #[test]
     fn an_unbuilt_selection_still_gets_the_not_built_hint() {
-        let mut unbuilt = vec!["neo4j"];
+        let mut unbuilt = Vec::new();
+        if !cfg!(feature = "neo4j") {
+            unbuilt.push("neo4j");
+        }
         if !cfg!(feature = "graphiti") {
             unbuilt.push("graphiti");
         }

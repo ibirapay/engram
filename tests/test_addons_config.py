@@ -279,23 +279,27 @@ def test_refusal_wording_is_source_aware():
 
     # Neo4j: the copy tool is right, and the switch names the key that works.
     check("addons.graph native", hint("addons: {graph: native}\n"),
-          "graph add-on 'native' (neo4j) is not built into this engram; copy it once with "
-          "`engram-graph-to-sqlite`, then set addons.graph: sqlite")
+          "graph add-on 'native' (neo4j) is not built into this engram; to keep it, rebuild "
+          "with the `neo4j` feature (install.sh builds it when neo4j is selected), or copy "
+          "it once with `engram-graph-to-sqlite`, then set addons.graph: sqlite")
     check("addons.graph neo4j", hint("addons: {graph: neo4j}\n"),
-          "graph add-on 'neo4j' is not built into this engram; copy it once with "
-          "`engram-graph-to-sqlite`, then set addons.graph: sqlite")
+          "graph add-on 'neo4j' is not built into this engram; to keep it, rebuild with the "
+          "`neo4j` feature (install.sh builds it when neo4j is selected), or copy it once "
+          "with `engram-graph-to-sqlite`, then set addons.graph: sqlite")
     # Under the env var every arm says to unset it, never a key the variable overrides.
     for env in ("native", "neo4j", "graphiti", "graphiti_compat"):
         got = hint("addons: {graph: sqlite}\ngraph: {backend: sqlite}\n", env)
         assert "unset ENGRAM_GRAPH_BACKEND or set it to sqlite" in got, (env, got)
         # The Graphiti tail says how to GET the add-on (a build with the feature, which
         # install.sh does for addons.graph), not how to switch away from it.
-        switch_part = got.split("; to keep Graphiti, ")[0]
+        switch_part = got.split("; to keep Graphiti, ")[0].split("; to keep it, ")[0]
         assert "graph.backend" not in switch_part and "addons.graph" not in switch_part, (env, got)
         assert "graph.backend" not in got, (env, got)
     check("env native", hint("backend: ollama\n", "native"),
-          "graph add-on 'native' (neo4j) is not built into this engram; copy it once with "
-          "`engram-graph-to-sqlite`, then unset ENGRAM_GRAPH_BACKEND or set it to sqlite")
+          "graph add-on 'native' (neo4j) is not built into this engram; to keep it, rebuild "
+          "with the `neo4j` feature (install.sh builds it when neo4j is selected), or copy "
+          "it once with `engram-graph-to-sqlite`, then unset ENGRAM_GRAPH_BACKEND or set it "
+          "to sqlite")
 
     # An unknown name names the known add-ons.
     check("unknown", hint("addons: {graph: kuzu}\n"),
@@ -366,14 +370,16 @@ def test_daemon_task_graph_refuses_a_non_sqlite_selection(claude):
     check("graph.backend graphiti_compat returns False", result, False)
     assert footprint in text and "engram-graph-to-sqlite" not in text, text
 
-    # graph.backend native: the copy-tool advice survives.
-    result, text = task("backend: ollama\ngraph:\n  backend: native\n")
-    check("graph.backend native returns False", result, False)
-    assert "engram-graph-to-sqlite" in text and "removed in 1.5.0" in text, text
-
-    result, text = task("backend: ollama\naddons: {graph: neo4j}\n")
-    check("addons neo4j returns False", result, False)
-    assert "engram-graph-to-sqlite" in text and "addons.graph: sqlite" in text, text
+    # neo4j (either spelling) goes to the Rust sync, like sqlite: whether the binary has
+    # the add-on is the binary's to say (a build without it prints the not-built hint,
+    # with the copy-tool advice). Python never refuses it. Here the throwaway config has
+    # no usable models, so the Rust sync's own gate defers.
+    for text_cfg in ("backend: ollama\ngraph:\n  backend: native\n",
+                     "backend: ollama\naddons: {graph: neo4j}\n"):
+        result, text = task(text_cfg)
+        check(f"{text_cfg!r} returns False", result, False)
+        assert "the Rust sync cannot serve this config" in text, text
+        assert "not built into this engram" not in text and "removed in 1.5.0" not in text, text
 
     # The env override selects graphiti too (and beats addons.graph: sqlite).
     result, text = task("backend: ollama\naddons: {graph: sqlite}\n", env="graphiti")

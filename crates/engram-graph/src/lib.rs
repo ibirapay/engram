@@ -9,6 +9,9 @@ pub mod contract;
 #[cfg(feature = "graphiti")]
 pub mod graphiti;
 pub mod neo4j;
+#[cfg(feature = "neo4j")]
+pub mod neo4j_native;
+mod rank;
 pub mod sqlite;
 
 pub use contract::*;
@@ -20,6 +23,8 @@ pub use contract::*;
 // reporting an add-on this build does not contain.
 const _: () =
     assert!(engram_addons::GraphAddon::Graphiti.is_compiled() == cfg!(feature = "graphiti"));
+// The same for the Neo4j add-on and its `neo4j` feature.
+const _: () = assert!(engram_addons::GraphAddon::Neo4j.is_compiled() == cfg!(feature = "neo4j"));
 
 use engram_config::{Config, GraphSource};
 use engram_tenant::GraphScope;
@@ -181,6 +186,8 @@ pub struct GraphClient {
 #[derive(Clone)]
 enum Backend {
     Sqlite(sqlite::SqliteGraph),
+    #[cfg(feature = "neo4j")]
+    Neo4j(neo4j_native::Neo4jGraph),
     #[cfg(feature = "graphiti")]
     Graphiti(graphiti::GraphitiGraph),
 }
@@ -192,6 +199,8 @@ macro_rules! dispatch {
     ($client:expr, $trait:ident::$method:ident($($arg:expr),* $(,)?)) => {
         match &$client.backend {
             Backend::Sqlite(graph) => $trait::$method(graph, $($arg),*).await,
+            #[cfg(feature = "neo4j")]
+            Backend::Neo4j(graph) => $trait::$method(graph, $($arg),*).await,
             #[cfg(feature = "graphiti")]
             Backend::Graphiti(graph) => $trait::$method(graph, $($arg),*).await,
         }
@@ -205,6 +214,8 @@ macro_rules! dispatch_write {
     ($client:expr, GraphWrite::$method:ident($($arg:expr),* $(,)?)) => {
         match &$client.backend {
             Backend::Sqlite(graph) => GraphWrite::$method(graph, $($arg),*).await,
+            #[cfg(feature = "neo4j")]
+            Backend::Neo4j(graph) => GraphWrite::$method(graph, $($arg),*).await,
             #[cfg(feature = "graphiti")]
             Backend::Graphiti(_) => Err(GraphError::Unsupported {
                 addon: GraphAddon::Graphiti.name(),
@@ -256,8 +267,9 @@ fn not_built(addon: GraphAddon, raw: &str, source: GraphSource) -> String {
                 engram_config::Graph::legacy_message(raw)
             }
             _ => format!(
-                "{named} is not built into this engram; copy it once with \
-                 `engram-graph-to-sqlite`, then {switch}"
+                "{named} is not built into this engram; to keep it, rebuild with the \
+                 `neo4j` feature (install.sh builds it when neo4j is selected), or \
+                 copy it once with `engram-graph-to-sqlite`, then {switch}"
             ),
         },
         _ => format!("{named} is not built into this engram; {switch}"),
@@ -280,6 +292,16 @@ pub fn selection_refusal(selection: &engram_config::GraphSelection) -> Option<St
 
 /// Lets a test (or a later phase) hold a client over an already-built Graphiti graph
 /// without going through the environment-reading [`GraphClient::connect`].
+/// The same for a Neo4j graph over an already-made transport.
+#[cfg(feature = "neo4j")]
+impl From<neo4j_native::Neo4jGraph> for GraphClient {
+    fn from(graph: neo4j_native::Neo4jGraph) -> Self {
+        Self {
+            backend: Backend::Neo4j(graph),
+        }
+    }
+}
+
 #[cfg(feature = "graphiti")]
 impl From<graphiti::GraphitiGraph> for GraphClient {
     fn from(graph: graphiti::GraphitiGraph) -> Self {
@@ -337,11 +359,15 @@ impl GraphClient {
         config: &Config,
         config_path: &std::path::Path,
     ) -> Result<Self, GraphError> {
-        // `config` is read by the Graphiti arm only.
-        #[cfg(not(feature = "graphiti"))]
+        // `config` is read by the Neo4j and Graphiti arms only.
+        #[cfg(not(any(feature = "graphiti", feature = "neo4j")))]
         let _ = config;
         match addon {
             GraphAddon::Sqlite => Self::open(&engram_paths::graph_db_path(config_path)),
+            #[cfg(feature = "neo4j")]
+            GraphAddon::Neo4j => Ok(Self {
+                backend: Backend::Neo4j(neo4j_native::Neo4jGraph::open(config)?),
+            }),
             #[cfg(feature = "graphiti")]
             GraphAddon::Graphiti => Ok(Self {
                 backend: Backend::Graphiti(graphiti::GraphitiGraph::open(
@@ -349,6 +375,9 @@ impl GraphClient {
                     &engram_paths::graph_dir(),
                 )?),
             }),
+            // Every add-on is compiled in a build with every feature, so this arm
+            // exists only in the builds where it can be reached.
+            #[cfg(not(all(feature = "graphiti", feature = "neo4j")))]
             other => Err(GraphError::AddonUnavailable(not_built(
                 other,
                 other.name(),
@@ -360,6 +389,8 @@ impl GraphClient {
     pub fn addon(&self) -> GraphAddon {
         match &self.backend {
             Backend::Sqlite(graph) => GraphBackend::addon(graph),
+            #[cfg(feature = "neo4j")]
+            Backend::Neo4j(graph) => GraphBackend::addon(graph),
             #[cfg(feature = "graphiti")]
             Backend::Graphiti(graph) => GraphBackend::addon(graph),
         }
@@ -443,6 +474,14 @@ impl GraphClient {
     ) -> Vec<Result<Vec<FileEvidence>, GraphError>> {
         match &self.backend {
             Backend::Sqlite(graph) => {
+                let mut answers = Vec::with_capacity(scopes.len());
+                for scope in scopes {
+                    answers.push(GraphRead::evidence(graph, scope).await);
+                }
+                answers
+            }
+            #[cfg(feature = "neo4j")]
+            Backend::Neo4j(graph) => {
                 let mut answers = Vec::with_capacity(scopes.len());
                 for scope in scopes {
                     answers.push(GraphRead::evidence(graph, scope).await);
@@ -828,6 +867,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "neo4j"))]
     fn an_unbuilt_addon_refuses_with_its_hint() -> TestResult {
         for (yaml, expect, absent) in [
             // The legacy `native` spelling keeps the 1.5.0 migration text.
@@ -840,14 +880,18 @@ mod tests {
             // Under `addons.graph` the hint names that key, not `graph.backend`.
             (
                 "addons: {graph: native}\n",
-                "graph add-on 'native' (neo4j) is not built into this engram; copy it once \
-                 with `engram-graph-to-sqlite`, then set addons.graph: sqlite",
+                "graph add-on 'native' (neo4j) is not built into this engram; to keep it, \
+                 rebuild with the `neo4j` feature (install.sh builds it when neo4j \
+                 is selected), or copy it once with `engram-graph-to-sqlite`, then set \
+                 addons.graph: sqlite",
                 "graph.backend",
             ),
             (
                 "addons: {graph: neo4j}\n",
-                "graph add-on 'neo4j' is not built into this engram; copy it once with \
-                 `engram-graph-to-sqlite`, then set addons.graph: sqlite",
+                "graph add-on 'neo4j' is not built into this engram; to keep it, rebuild \
+                 with the `neo4j` feature (install.sh builds it when neo4j is \
+                 selected), or copy it once with `engram-graph-to-sqlite`, then set \
+                 addons.graph: sqlite",
                 "graph.backend",
             ),
         ] {
@@ -875,14 +919,17 @@ mod tests {
         for (env, expect) in [
             (
                 "native",
-                "graph add-on 'native' (neo4j) is not built into this engram; copy it once \
-                 with `engram-graph-to-sqlite`, then unset ENGRAM_GRAPH_BACKEND or set it to \
-                 sqlite",
+                "graph add-on 'native' (neo4j) is not built into this engram; to keep it, \
+                 rebuild with the `neo4j` feature (install.sh builds it when neo4j \
+                 is selected), or copy it once with `engram-graph-to-sqlite`, then unset \
+                 ENGRAM_GRAPH_BACKEND or set it to sqlite",
             ),
             (
                 "neo4j",
-                "graph add-on 'neo4j' is not built into this engram; copy it once with \
-                 `engram-graph-to-sqlite`, then unset ENGRAM_GRAPH_BACKEND or set it to sqlite",
+                "graph add-on 'neo4j' is not built into this engram; to keep it, rebuild \
+                 with the `neo4j` feature (install.sh builds it when neo4j is \
+                 selected), or copy it once with `engram-graph-to-sqlite`, then unset \
+                 ENGRAM_GRAPH_BACKEND or set it to sqlite",
             ),
         ] {
             let hint = refusal(GraphClient::connect_selected(
@@ -1012,6 +1059,28 @@ mod tests {
         Ok(())
     }
 
+    /// With the feature, every spelling of Neo4j opens it: `graph.backend: native`
+    /// (a 1.4 config) gets its graph back instead of the 1.5.0 removal text. With no
+    /// password anywhere the open fails before any request, naming the setting.
+    #[test]
+    #[cfg(feature = "neo4j")]
+    fn a_built_neo4j_is_not_refused() -> TestResult {
+        for (yaml, env) in [
+            ("addons: {graph: neo4j}\n", None),
+            ("addons: {graph: native}\n", None),
+            ("graph: {backend: native}\n", None),
+            ("graph: {backend: sqlite}\n", Some("neo4j")),
+        ] {
+            let (dir, path, config) = config_in_tempdir(yaml)?;
+            let selection = config.graph_selection_from(env);
+            assert_eq!(selection.addon, Ok(GraphAddon::Neo4j), "{yaml:?} {env:?}");
+            assert_eq!(selection_refusal(&selection), None, "{yaml:?} {env:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = path;
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_unknown_selection_names_the_known_addons() -> TestResult {
         let (dir, path, config) = config_in_tempdir("graph: {backend: sqlite}\n")?;
@@ -1033,6 +1102,7 @@ mod tests {
     /// literal so a change to both sides cannot pass). The `graphiti_compat` twin is
     /// `the_graphiti_hint_says_how_to_keep_the_graph_and_how_to_get_the_addon`.
     #[test]
+    #[cfg(not(feature = "neo4j"))]
     fn the_legacy_graph_backend_hints_are_exact() -> TestResult {
         let (dir, path, config) = config_in_tempdir("graph: {backend: native}\n")?;
         let hint = refusal(GraphClient::connect_selected(

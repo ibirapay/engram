@@ -15,7 +15,7 @@
 //! (~500 ms on the reference install); here the substring prefilter is an `instr`
 //! over a pre-lowercased column and only the survivors get the word-boundary check.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -23,9 +23,10 @@ use engram_tenant::GraphScope;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::contract::{
-    EvidenceState, FileEvidence, GraphAddon, GraphBackend, GraphRead, GraphResult, GraphStats,
-    GraphWrite, Neighbor, SyncedFile, WriterStatus,
+    FileEvidence, GraphAddon, GraphBackend, GraphRead, GraphResult, GraphStats, GraphWrite,
+    Neighbor, SyncedFile, WriterStatus,
 };
+use crate::rank;
 use crate::{GraphError, NativeTriple, RecallHit, is_valid_relation, supersession_targets};
 use crate::{triple_key, triple_status};
 
@@ -153,38 +154,6 @@ fn embedding_from(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Neo4j's `vector.similarity.cosine`: the cosine mapped from [-1, 1] to [0, 1].
-/// Kept so `score > 0` and anything reading the score mean what they always meant.
-fn similarity(left: &[f32], right: &[f32]) -> Option<f64> {
-    if left.len() != right.len() || left.is_empty() {
-        return None;
-    }
-    let (mut dot, mut norm_l, mut norm_r) = (0.0f64, 0.0f64, 0.0f64);
-    for (a, b) in left.iter().zip(right) {
-        let (a, b) = (f64::from(*a), f64::from(*b));
-        dot += a * b;
-        norm_l += a * a;
-        norm_r += b * b;
-    }
-    if norm_l == 0.0 || norm_r == 0.0 {
-        return None;
-    }
-    Some((1.0 + dot / (norm_l.sqrt() * norm_r.sqrt())) / 2.0)
-}
-
-/// `needle` occurs in `haystack` delimited by non-alphanumerics (or the ends): the
-/// whole-word rule the Cypher expressed as a regex. Both arguments are lowercase.
-fn has_word(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    haystack.match_indices(needle).any(|(start, _)| {
-        let before = haystack[..start].chars().next_back();
-        let after = haystack[start + needle.len()..].chars().next();
-        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-    })
-}
-
 impl SqliteGraph {
     pub fn open(path: &Path) -> Result<Self, GraphError> {
         if let Some(parent) = path.parent() {
@@ -257,9 +226,10 @@ impl SqliteGraph {
             return Ok(Vec::new());
         }
         let (tenant, slug) = (scope.tenant(), scope.slug());
-        self.with(|conn| {
+        let names: Vec<String> = tokens.iter().map(|token| token.to_lowercase()).collect();
+        let per_token = self.with(|conn| {
             let mut triples = conn.prepare_cached(
-                "SELECT subject, relation, object, subject_l, object_l FROM triples
+                "SELECT subject, relation, object FROM triples
                  WHERE tenant = ?1 AND slug = ?2 AND status = 'active' AND valid_until IS NULL
                    AND (instr(subject_l, ?3) > 0 OR instr(object_l, ?3) > 0)",
             )?;
@@ -269,77 +239,28 @@ impl SqliteGraph {
                    AND (subject_l = ?3 OR object_l = ?3)
                  ORDER BY text LIMIT 3",
             )?;
-            // (fact, score as bits) rows across all tokens, one set per token: the
-            // UNION inside the CALL dedupes a row within a token, not across them.
-            let mut rows: Vec<(String, u64)> = Vec::new();
-            for token in tokens {
-                let name = token.to_lowercase();
-                let mut best: BTreeMap<String, f64> = BTreeMap::new();
-                let found = triples.query_map(params![tenant, slug, name], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                })?;
-                for entry in found {
-                    let (subject, relation, object, subject_l, object_l) = entry?;
-                    if !(has_word(&subject_l, &name) || has_word(&object_l, &name)) {
-                        continue;
-                    }
-                    let score = if subject_l == name || object_l == name {
-                        2.0
-                    } else {
-                        1.0
-                    };
-                    let slot = best
-                        .entry(format!("{subject} {relation} {object}"))
-                        .or_insert(0.0);
-                    if score > *slot {
-                        *slot = score;
-                    }
-                }
-                let mut ranked: Vec<(String, f64)> = best.into_iter().collect();
-                ranked.sort_by(|left, right| {
-                    right
-                        .1
-                        .total_cmp(&left.1)
-                        .then_with(|| left.0.cmp(&right.0))
+            let mut per_token = Vec::with_capacity(names.len());
+            for name in &names {
+                let found = triples
+                    .query_map(params![tenant, slug, name], |row| {
+                        Ok(rank::TripleCandidate {
+                            subject: row.get(0)?,
+                            relation: row.get(1)?,
+                            object: row.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let from_facts = facts
+                    .query_map(params![tenant, slug, name], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                per_token.push(rank::TokenRows {
+                    triples: found,
+                    facts: from_facts,
                 });
-                ranked.truncate(3);
-                let mut token_rows: HashSet<(String, u64)> = ranked
-                    .into_iter()
-                    .map(|(fact, score)| (fact, score.to_bits()))
-                    .collect();
-                let from_facts =
-                    facts.query_map(params![tenant, slug, name], |row| row.get::<_, String>(0))?;
-                for fact in from_facts {
-                    token_rows.insert((fact?, 2.0f64.to_bits()));
-                }
-                rows.extend(token_rows);
             }
-            let mut by_fact: HashMap<String, (f64, usize)> = HashMap::new();
-            for (fact, bits) in rows {
-                let entry = by_fact.entry(fact).or_insert((0.0, 0));
-                entry.0 = entry.0.max(f64::from_bits(bits));
-                entry.1 += 1;
-            }
-            let mut ordered: Vec<(String, f64, usize)> = by_fact
-                .into_iter()
-                .map(|(fact, (score, support))| (fact, score, support))
-                .collect();
-            ordered.sort_by(|left, right| {
-                right
-                    .1
-                    .total_cmp(&left.1)
-                    .then_with(|| right.2.cmp(&left.2))
-                    .then_with(|| left.0.cmp(&right.0))
-            });
-            ordered.truncate(limit);
-            Ok(ordered.into_iter().map(|(fact, _, _)| fact).collect())
-        })
+            Ok(per_token)
+        })?;
+        Ok(rank::facts_for_tokens(&names, per_token, limit))
     }
 
     /// Mirrors `NATIVE_KEYWORD_FILES`: a memory scores one point per token found in
@@ -355,13 +276,8 @@ impl SqliteGraph {
             return Ok(Vec::new());
         }
         let (tenant, slug) = (scope.tenant(), scope.slug());
-        self.with(|conn| {
-            #[derive(Default)]
-            struct Acc {
-                score: usize,
-                facts: Vec<String>,
-            }
-            let mut files: BTreeMap<String, Acc> = BTreeMap::new();
+        let (memory_hits, facts, triples) = self.with(|conn| {
+            let mut memory_hits: Vec<String> = Vec::new();
             {
                 let mut stmt = conn.prepare_cached(
                     "SELECT file FROM memories
@@ -371,7 +287,7 @@ impl SqliteGraph {
                     for file in
                         stmt.query_map(params![tenant, slug, token], |row| row.get::<_, String>(0))?
                     {
-                        files.entry(file?).or_default().score += 1;
+                        memory_hits.push(file?);
                     }
                 }
             }
@@ -383,59 +299,25 @@ impl SqliteGraph {
             };
             let mut bind: Vec<&dyn rusqlite::ToSql> = vec![&tenant, &slug];
             bind.extend(tokens.iter().map(|token| token as &dyn rusqlite::ToSql));
-            {
-                let sql = format!(
-                    "SELECT memory_file, text FROM facts
-                     WHERE tenant = ?1 AND slug = ?2 AND valid_until IS NULL AND ({})",
-                    any("fact_l")
-                );
+            let pairs = |sql: String| -> Result<Vec<(String, String)>, rusqlite::Error> {
                 let mut stmt = conn.prepare(&sql)?;
-                for row in stmt.query_map(bind.as_slice(), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })? {
-                    let (file, text) = row?;
-                    let acc = files.entry(file).or_default();
-                    acc.score += 1;
-                    acc.facts.push(text);
-                }
-            }
-            {
-                let sql = format!(
-                    "SELECT memory_file, subject || ' ' || relation || ' ' || object FROM triples
-                     WHERE tenant = ?1 AND slug = ?2 AND status = 'active'
-                       AND valid_until IS NULL AND ({})",
-                    any("triple_l")
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                for row in stmt.query_map(bind.as_slice(), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })? {
-                    let (file, text) = row?;
-                    let acc = files.entry(file).or_default();
-                    acc.score += 1;
-                    if !acc.facts.contains(&text) {
-                        acc.facts.push(text);
-                    }
-                }
-            }
-            let mut hits: Vec<RecallHit> = files
-                .into_iter()
-                .filter(|(_, acc)| acc.score > 0)
-                .map(|(file, acc)| RecallHit {
-                    file,
-                    facts: acc.facts,
-                    score: acc.score as f64,
-                })
-                .collect();
-            hits.sort_by(|left, right| {
-                right
-                    .score
-                    .total_cmp(&left.score)
-                    .then_with(|| left.file.cmp(&right.file))
-            });
-            hits.truncate(limit);
-            Ok(hits)
-        })
+                stmt.query_map(bind.as_slice(), |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            };
+            let facts = pairs(format!(
+                "SELECT memory_file, text FROM facts
+                 WHERE tenant = ?1 AND slug = ?2 AND valid_until IS NULL AND ({})",
+                any("fact_l")
+            ))?;
+            let triples = pairs(format!(
+                "SELECT memory_file, subject || ' ' || relation || ' ' || object FROM triples
+                 WHERE tenant = ?1 AND slug = ?2 AND status = 'active'
+                   AND valid_until IS NULL AND ({})",
+                any("triple_l")
+            ))?;
+            Ok((memory_hits, facts, triples))
+        })?;
+        Ok(rank::keyword_files(memory_hits, facts, triples, limit))
     }
 
     /// Mirrors `NATIVE_SEMANTIC_FILES`: best fact similarity per memory.
@@ -446,46 +328,22 @@ impl SqliteGraph {
         limit: usize,
     ) -> Result<Vec<RecallHit>, GraphError> {
         let (tenant, slug) = (scope.tenant(), scope.slug());
-        self.with(|conn| {
+        let rows = self.with(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT memory_file, text, embedding FROM facts
                  WHERE tenant = ?1 AND slug = ?2 AND valid_until IS NULL
                    AND embedding IS NOT NULL",
             )?;
-            let mut best: BTreeMap<String, (f64, Vec<String>)> = BTreeMap::new();
-            for row in stmt.query_map(params![tenant, slug], |row| {
+            stmt.query_map(params![tenant, slug], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
+                    embedding_from(&row.get::<_, Vec<u8>>(2)?),
                 ))
-            })? {
-                let (file, text, blob) = row?;
-                let Some(score) = similarity(&embedding_from(&blob), vector) else {
-                    continue;
-                };
-                if score <= 0.0 {
-                    continue;
-                }
-                let entry = best.entry(file).or_insert((0.0, Vec::new()));
-                entry.0 = entry.0.max(score);
-                if !entry.1.contains(&text) {
-                    entry.1.push(text);
-                }
-            }
-            let mut hits: Vec<RecallHit> = best
-                .into_iter()
-                .map(|(file, (score, facts))| RecallHit { file, facts, score })
-                .collect();
-            hits.sort_by(|left, right| {
-                right
-                    .score
-                    .total_cmp(&left.score)
-                    .then_with(|| left.file.cmp(&right.file))
-            });
-            hits.truncate(limit);
-            Ok(hits)
-        })
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        })?;
+        Ok(rank::semantic_files(rows, vector, limit))
     }
 
     pub fn memory_files(&self, scope: &GraphScope) -> Result<Vec<String>, GraphError> {
@@ -595,31 +453,16 @@ impl SqliteGraph {
                  WHERE m.tenant = ?1 AND m.slug = ?2
                  ORDER BY m.file",
             )?;
-            let rows = stmt.query_map(params![scope.tenant(), scope.slug()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            let mut files: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
-            for row in rows {
-                let (file, indexed, entity) = row?;
-                let entry = files.entry(file).or_default();
-                entry.0 = indexed;
-                entry.1.extend(entity);
-            }
-            Ok(files
-                .into_iter()
-                .map(|(file, (indexed, entities))| {
-                    let state = if indexed {
-                        EvidenceState::Indexed
-                    } else {
-                        EvidenceState::Partial
-                    };
-                    FileEvidence::new(file, state, entities)
-                })
-                .collect())
+            let rows = stmt
+                .query_map(params![scope.tenant(), scope.slug()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rank::evidence(rows))
         })
     }
 
@@ -1225,6 +1068,8 @@ impl WriterStatus for SqliteGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::EvidenceState;
+    use crate::rank::has_word;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

@@ -354,6 +354,11 @@ mod tests {
         fn addon(&self) -> GraphAddon {
             GraphAddon::Neo4j
         }
+
+        // Declares nothing whatever this build contains.
+        fn supports(&self, _capability: Capability) -> bool {
+            false
+        }
     }
 
     impl GraphRead for Bare {}

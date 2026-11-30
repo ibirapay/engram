@@ -162,7 +162,9 @@ def graph_refusal(cfg: dict, env=None):
     """Why the graph leg cannot run on this config, or None for sqlite.
 
     A config whose `addons:` block Rust refuses to load (config_error) is refused first.
-    The Python side builds no add-on, so anything but sqlite is refused. The daemon
+    The Python side builds no add-on, so anything but sqlite is refused; the daemon
+    does not call this for a neo4j selection either (the Rust sync it runs says whether
+    its binary has the add-on). The daemon
     does not call this for a graphiti selection: it serves that add-on itself, with the
     Python writer in the add-on venv (daemon `task_graph`), and asks here only for
     every other selection. The graphiti text below is the Rust hint's twin, for a caller
@@ -199,7 +201,8 @@ def graph_refusal(cfg: dict, env=None):
                 % (named, switch))
     if source == SOURCE_GRAPH_BACKEND and raw in GRAPH_ALIASES:
         return _legacy_native_message(raw)
-    return ("%s is not built into this engram; copy it once with "
+    return ("%s is not built into this engram; to keep it, rebuild with the `neo4j` "
+            "feature (install.sh builds it when neo4j is selected), or copy it once with "
             "`engram-graph-to-sqlite`, then %s" % (named, switch))
 
 

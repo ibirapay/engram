@@ -863,14 +863,18 @@ mod tests {
     /// leg says what to do and the keyword leg still answers.
     #[tokio::test]
     async fn a_legacy_graph_backend_degrades_with_the_migration_message() {
-        // `native` is a Neo4j graph, which `engram-graph-to-sqlite` copies.
+        // `native` is a Neo4j graph, which `engram-graph-to-sqlite` copies. A build
+        // with the `neo4j` add-on opens it instead (here it has no password, so the
+        // leg reports that); either way the keyword leg answers.
         let output =
             recall_with_graph_config("legacy-native", "graph: {backend: native}", Mode::Fast).await;
-        assert!(
-            output.legs["graph"].contains("engram-graph-to-sqlite"),
-            "the leg must say how to migrate, got {:?}",
-            output.legs["graph"]
-        );
+        if !engram_graph::GraphAddon::Neo4j.is_compiled() {
+            assert!(
+                output.legs["graph"].contains("engram-graph-to-sqlite"),
+                "the leg must say how to migrate, got {:?}",
+                output.legs["graph"]
+            );
+        }
         assert_eq!(output.legs["keyword"], "ok");
         assert_eq!(
             output.results.first().map(|hit| hit.file.as_str()),

@@ -200,8 +200,7 @@ struct GraphAddonOption {
     /// Whether THIS binary contains it.
     compiled: bool,
     selected: bool,
-    /// The Cargo feature `install.sh` rebuilds with; `None` = always built, or not
-    /// buildable yet (neo4j).
+    /// The Cargo feature `install.sh` rebuilds with; `None` = always built.
     feature: Option<&'static str>,
 }
 
@@ -564,10 +563,10 @@ impl GraphWrite {
 ///
 /// * the same value as the file has, or a spelling that resolves to the same add-on
 ///   (including an unbuilt or unknown current value): unchanged, nothing is written;
-/// * an unknown name, or an add-on with no feature that builds it (neo4j until it is
-///   implemented): refused;
-/// * an add-on this binary lacks but a feature builds (graphiti on a default build):
-///   a switch, with a warning that it takes effect after `install.sh` rebuilds;
+/// * an unknown name, or an add-on this binary lacks that no feature builds (no row is
+///   like that today): refused;
+/// * an add-on this binary lacks but a feature builds (graphiti or neo4j on a default
+///   build): a switch, with a warning that it takes effect after `install.sh` rebuilds;
 /// * any other: a switch.
 fn plan_graph(current: &Config, requested: &str) -> Result<GraphPlan, String> {
     let requested = requested.trim();
@@ -1778,7 +1777,7 @@ mod tests {
 
     /// Switching to an add-on whose code is in the tree but not in this binary is the
     /// upgrade path (`install.sh` rebuilds with the feature the selected row names):
-    /// accepted, with a warning. One with no feature at all (neo4j) is refused.
+    /// accepted, with a warning.
     #[cfg(not(feature = "graphiti"))]
     #[test]
     fn an_unbuilt_add_on_with_a_feature_is_accepted_with_a_warning() {
@@ -1818,8 +1817,10 @@ mod tests {
         fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
+    /// Neo4j is a switch like any other add-on (with the rebuild warning when this
+    /// binary lacks it), under either spelling; an unknown name is refused.
     #[test]
-    fn an_add_on_with_no_feature_is_refused_and_so_is_an_unknown_one() {
+    fn neo4j_is_a_switch_and_an_unknown_name_is_refused() {
         let path = scratch(
             "editor-refused",
             "backend: llama_cpp\n\
@@ -1829,11 +1830,14 @@ mod tests {
         for target in ["neo4j", "native"] {
             let mut next = edit();
             next.graph.backend = target.into();
-            let error = validate_edit(&path, next).err().expect(target);
-            assert!(
-                error.contains("not available in this engram version"),
-                "{target}: {error}"
-            );
+            let validated = validate_edit(&path, next).expect(target);
+            assert_eq!(validated.graph.switch.as_ref().unwrap().to, "neo4j");
+            let warned = validated
+                .graph
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("feature `neo4j`"));
+            assert_eq!(warned, !cfg!(feature = "neo4j"), "{target}");
         }
         for target in ["nonsense", "Graphiti", "SQLITE"] {
             let mut next = edit();
@@ -1862,7 +1866,8 @@ mod tests {
         assert_eq!(selected, ["graphiti"]);
         let row = |name: &str| rows.iter().find(|r| r.name == name).unwrap();
         assert!(row("sqlite").compiled && row("sqlite").feature.is_none());
-        assert!(!row("neo4j").compiled && row("neo4j").feature.is_none());
+        assert_eq!(row("neo4j").feature, Some("neo4j"));
+        assert_eq!(row("neo4j").compiled, cfg!(feature = "neo4j"));
         assert_eq!(row("graphiti").feature, Some("graphiti"));
         assert_eq!(row("graphiti").compiled, cfg!(feature = "graphiti"));
         let json = serde_json::to_value(row("graphiti")).unwrap();

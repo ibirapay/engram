@@ -80,11 +80,29 @@ impl CypherHttp {
         statement: &str,
         parameters: serde_json::Value,
     ) -> Result<Vec<Vec<serde_json::Value>>, GraphError> {
+        let mut sets = self.transaction(&[(statement, parameters)]).await?;
+        Ok(sets.pop().unwrap_or_default())
+    }
+
+    /// Run several statements in ONE request, which the transaction endpoint
+    /// executes as one transaction: either every statement commits or none does
+    /// (Neo4j rolls the whole request back on the first error). Returns the rows of
+    /// each statement, in order.
+    pub async fn transaction(
+        &self,
+        statements: &[(&str, serde_json::Value)],
+    ) -> Result<Vec<Vec<Vec<serde_json::Value>>>, GraphError> {
+        let body: Vec<serde_json::Value> = statements
+            .iter()
+            .map(|(statement, parameters)| {
+                serde_json::json!({"statement": statement, "parameters": parameters})
+            })
+            .collect();
         let response = self
             .client
             .post(&self.endpoint)
             .basic_auth(&self.user, Some(&self.password))
-            .json(&serde_json::json!({"statements": [{"statement": statement, "parameters": parameters}]}))
+            .json(&serde_json::json!({ "statements": body }))
             .send()
             .await?
             .error_for_status()?
@@ -96,8 +114,7 @@ impl CypherHttp {
         Ok(response
             .results
             .into_iter()
-            .flat_map(|set| set.data)
-            .map(|data| data.row)
+            .map(|set| set.data.into_iter().map(|data| data.row).collect())
             .collect())
     }
 }

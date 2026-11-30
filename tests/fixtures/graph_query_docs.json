@@ -433,7 +433,8 @@
   },
   {
    "name": "add-on not built",
-   "runner": "cli",
+   "unless_feature": "neo4j",
+      "runner": "cli",
    "addon": "neo4j",
    "config": "neo4j",
    "argv": [
@@ -446,7 +447,7 @@
     "contract": 1,
     "error": {
      "kind": "addon_unavailable",
-     "message": "graph add-on 'neo4j' is not built into this engram; copy it once with `engram-graph-to-sqlite`, then set addons.graph: sqlite"
+     "message": "graph add-on 'neo4j' is not built into this engram; to keep it, rebuild with the `neo4j` feature (install.sh builds it when neo4j is selected), or copy it once with `engram-graph-to-sqlite`, then set addons.graph: sqlite"
     },
     "ok": false,
     "tool": "engram-graph-query",

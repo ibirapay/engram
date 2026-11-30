@@ -9,6 +9,9 @@ license.workspace = true
 # row reads `compiled: true` with its capabilities; lib.rs pins the two together with a
 # const assertion. engram-hybrid and engram-app forward it in turn.
 graphiti = ["engram-addons/graphiti"]
+# The native Neo4j add-on (`neo4j_native.rs`): engram's own model in a Neo4j
+# server. Forwards to the registry like `graphiti`.
+neo4j = ["engram-addons/neo4j"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }

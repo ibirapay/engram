@@ -167,10 +167,27 @@ check("unknown tenant: kind", error.kind if error else None, "tenant")
 error = raises("config that does not load", gq.GraphQueryUsage,
                lambda: gq.stats(["-root"], config=tmp / "missing" / "engram.yaml", env=env()))
 check("config that does not load: kind", error.kind if error else None, "config")
-neo4j = world("neo4j", config="addons:\n  graph: neo4j\n", db=False)
-error = raises("an add-on that is not built", gq.GraphQueryRefused,
-               lambda: gq.evidence(["-root"], config=neo4j, env=env()))
-check("an add-on that is not built: kind", error.kind if error else None, "addon_unavailable")
+# An add-on this binary lacks is refused as unavailable (exit 3). Which one that is
+# depends on the build's features, so each optional add-on is tried: one it lacks must be
+# refused; one it has answers as a backend that cannot connect (no password here), never
+# as "unavailable".
+refused_any = False
+for name in ("neo4j", "graphiti"):
+    w = world(name, config="addons:\n  graph: %s\n" % name, db=False)
+    try:
+        rows = gq.evidence(["-root"], config=w, env=env())
+        # built in: it is asked, and with no server its row carries the error
+        check("%s: built in, no server: the row is not ok" % name,
+              rows.get("-root", {}).get("ok"), False)
+    except gq.GraphQueryRefused as error:
+        check("an add-on that is not built (%s): kind" % name, error.kind, "addon_unavailable")
+        refused_any = True
+    except gq.GraphQueryError as error:
+        check("a built add-on with no server (%s) is not 'unavailable'" % name,
+              getattr(error, "kind", None) != "addon_unavailable", True)
+if not refused_any:
+    print("note: this binary has every optional graph add-on; the not-built refusal is "
+          "covered by the Rust tests")
 
 # --- version skew: a request the binary does not know is "unavailable", not a caller bug ----
 # clap refuses it and the binary prints a usage document with verb null (exit 2). The
