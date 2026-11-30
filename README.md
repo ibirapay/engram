@@ -197,6 +197,10 @@ binaries with the `graphiti` Cargo feature, installs the Python writer into `~/.
 its venv with `uv` (an existing venv is never recreated), starts Neo4j with `docker compose` and
 registers the `engram-graph` MCP server. See [CONFIG.md](CONFIG.md#the-graphiti-add-on).
 
+> **Python 3.10 or newer** runs the engine (3.12 recommended). `install.sh` checks it before
+> building or placing anything; on a host whose `python3` is older, name a newer one with
+> `ENGRAM_PYTHON=/usr/bin/python3.12 ./install.sh ...` (the daemon unit is written with it).
+
 > **Trying it without touching an existing `~/.claude`?** Install into a sandbox:
 > `ENGRAM_CLAUDE_HOME=~/engram-sandbox/.claude ./install.sh --yes`
 
@@ -215,17 +219,25 @@ cd engram
 # then restart Claude Code / opencode so they reload the commands, plugin and MCP servers
 ```
 
-- **Safe pull:** fast-forward only; refuses a dirty tree, a non-default branch or a
-  diverged one.
+- **Safe pull:** fast-forward only; refuses a diverged tree. A dirty tree is refused
+  unless you pass `--stash` (the edits are stashed under an `engram-update-…` name and left
+  there; the update never re-applies them). Deploys the default branch, or the branch
+  `--branch <name>` names, which must be the one checked out.
 - **Same daemon mode:** re-runs `install.sh --yes --daemon <mode>` with the mode the box
-  already uses (`systemd` when `engram.timer` is enabled, else `none`), so a manual-only
-  box is never switched back to a scheduled one. Override with `--daemon`; pass extra
-  installer flags after `--`.
+  already uses (`systemd` when the user `engram.timer` or the system-wide
+  `engram-daemon.service` is enabled, else `none`), so a manual-only box is never switched
+  back to a scheduled one. Override with `--daemon`; pass extra installer flags after `--`.
+- **Preflight:** every `engram*.service` unit, user or system, must run an `ExecStart`
+  program that exists, and a Python one must be 3.10 or newer; `--apply` refuses until
+  they do (the dry run lists them). Unless `ENGRAM_PYTHON` is set, `install.sh` is given
+  the interpreter the daemon unit already runs.
 - **Local overrides:** every file under `~/.claude/engram-local-overrides/` is copied back
   over `~/.claude` after the install (e.g. a hand-customised
   `commands/memory-reformat.md`), which a reinstall would otherwise overwrite.
 - **Atlas and Rust API:** rebuilds the Atlas (`npm ci`, only when `atlas/` changed) and
-  restarts `engram-atlas` / `engram-api` when those user services exist.
+  restarts every unit that runs `atlas_api.py`, and `engram-api` when it is active, each in
+  the scope it lives in (`systemctl --user` or system; a system unit it cannot restart is
+  reported with the `sudo systemctl restart` to run).
 - **Verified:** runs the registered recall hook on a probe prompt and checks the Atlas
   answers; exits 1 with the rollback command if either fails.
 

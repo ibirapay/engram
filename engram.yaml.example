@@ -270,11 +270,12 @@ graph:
   # out; addons.graph above wins whenever it is set. It stays valid so a config written
   # for an older engram keeps loading (an older engram ignores `addons:` and reads this).
   #
-  # To move an old Neo4j (`native`) graph to sqlite, run once
-  #   engram-graph-to-sqlite                 (read-only on Neo4j; checks every count; safe to re-run)
-  # then set addons.graph: sqlite. That tool copies only native Engram* graphs: on a
-  # Graphiti graph it would leave an empty copy, so do not use it for one. The neo4j_*
-  # keys below are read by that command. Under the graphiti add-on the Rust side reads
+  # To move a graph between add-ons, copy it once per store, then switch addons.graph:
+  #   engram-graph-copy --from graphiti|neo4j|sqlite --to neo4j|sqlite --slug <store>
+  # (never writes the source; verifies the copy row by row; a Graphiti graph is copied
+  # store-driven, see CONFIG.md "Copying a graph"). The older engram-graph-to-sqlite
+  # still copies a native Neo4j graph to sqlite and refuses a Graphiti one. The neo4j_*
+  # keys below are read by both commands. Under the graphiti add-on the Rust side reads
   # them all (environment > these keys > graph/.env), but the Python writer, recall child
   # and MCP server read only neo4j_uri from here: user from NEO4J_USER, password from
   # NEO4J_PASSWORD or graph/.env, default database. So under graphiti set only neo4j_uri

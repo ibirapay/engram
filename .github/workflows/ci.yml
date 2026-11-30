@@ -146,6 +146,19 @@ jobs:
       - run: cargo build --locked -p engram-app --bin engram-mcp --bin engram-recall-hook --bin engram-graph-query
       - run: bash tests/run_all.sh --python
 
+  minimal-install:
+    name: Minimal install in a container (core + sqlite)
+    runs-on: ubuntu-latest
+    # A bare Debian with a Rust toolchain: no Docker, Neo4j, Qdrant, uv, LLM or agent CLI.
+    # The real install.sh builds and places everything; the script then checks that the
+    # core starts and recalls and that no add-on footprint appeared.
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tools a fresh box has
+        run: apt-get update -qq && apt-get install -y -qq python3 python3-yaml jq >/dev/null
+      - run: bash tests/ci_minimal_install.sh
+
   portability:
     name: No host-specific defaults
     runs-on: ubuntu-latest
@@ -162,10 +175,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the shipped binaries
         run: cargo build --release --locked -p engram-app --bins
-      - name: Assert all eleven shipped binaries were built
+      - name: Assert all twelve shipped binaries were built
         run: |
           set -euo pipefail
-          for b in engram-app engram-embed engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall-hook engram-recall engram-wiki-index; do
+          for b in engram-app engram-embed engram-graph-copy engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall-hook engram-recall engram-wiki-index; do
             test -x "target/release/$b" || { echo "::error::target/release/$b was not built"; exit 1; }
           done
       - name: The add-on registry is reachable from the shipped binary

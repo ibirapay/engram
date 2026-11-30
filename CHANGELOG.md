@@ -4,6 +4,14 @@
 
 Local carries merged on top of upstream 1.9.2.
 
+**In short: 2.0 is a modular core with add-ons.** What 1.5.0 and 1.6.0 removed (the Neo4j
+native backend, Graphiti and its tools) and what 53fada3 switched off (the wiki MCP tools)
+are back as **opt-in add-ons**, each behind its own switch and, for code with dependencies, its
+own Cargo feature: `addons.graph: sqlite` (the default, unchanged) `| neo4j | graphiti`, and
+`addons.wiki: auto | true | false`. A default build and a default install are the 1.9.2 ones
+plus the registry (`engram-app addons list`), the Python seam (`engram-graph-query`) and the
+copy tool (`engram-graph-copy`). The entries below are grouped by series.
+
 - **Add-ons: a registry, `addons.graph`, and `engram-app addons list`.** An add-on is an optional
   piece of an engram build, named in one const table (new crate `engram-addons`: graph `sqlite`,
   `neo4j`, `graphiti`; embed `onnx`). Nothing changes for a SQLite install; the graph add-on is
@@ -319,6 +327,33 @@ Local carries merged on top of upstream 1.9.2.
   feature, no capabilities, contract 0). `selected` is `true`/`false` on llm rows (the top-level
   `backend:`) and on the vector row (`vector_store.enabled`), `null` on agent rows. Nothing new
   is read under `addons:`.
+
+- **`update.sh`: system units, `--branch`, `--stash`, and an interpreter preflight.** Units are
+  found and restarted in the scope they live in (user or system, per unit), so a host that runs
+  engram system-wide (`engram-daemon.service`, `engram-api.service`, an Atlas unit under any
+  name that runs `atlas_api.py`) is updated as one that runs it per user; a system-wide
+  `engram-daemon.service` counts as `--daemon systemd`. `--branch <name>` deploys a branch other
+  than the default (it must be checked out). `--stash` stashes local edits on `--apply` instead
+  of refusing, and leaves them stashed. A preflight checks every engram unit's `ExecStart`
+  program (present; Python 3.10+; an Atlas interpreter that cannot import fastapi is warned
+  about) and `--apply` refuses while one fails. `install.sh` is given the daemon unit's
+  interpreter unless `ENGRAM_PYTHON` is set. The Atlas step no longer `pip install`s fastapi
+  into the graph venv (a uv venv has no pip, and Atlas needs no venv). The probe now runs a hook
+  command registered with arguments. `ENGRAM_SYSTEMCTL` replaces systemctl in tests.
+
+- **`install.sh`: `ENGRAM_PYTHON` and a Python 3.10+ preflight.** Upstream's engine no longer
+  runs on Python 3.9 (an f-string in `memory_distill_verified.py`), and the daemon unit was
+  written with whatever `python3` came first on PATH. `ENGRAM_PYTHON` names the interpreter;
+  it is checked (3.10 or newer) before anything is built or placed, every Python step of the
+  installer runs on it, and the daemon unit's `ExecStart` is written with it.
+
+- **CI: a minimal install in a container.** New job `minimal-install` runs the real
+  `install.sh` in `rust:1-bookworm` (no Docker, Neo4j, Qdrant, uv, LLM or agent CLI) and
+  `tests/ci_minimal_install.sh` checks that the core binaries are installed and nothing an
+  add-on brings is (no engram-embed, engram-wiki-index, Graphiti venv/compose/.env, vector venv
+  or SilverBullet file), that `addons list` reports sqlite selected and the wiki off, that
+  `engram-recall` finds a memory and that `engram-mcp` lists the two core recall tools. The
+  portability job's binary list includes `engram-graph-copy`.
 
 - **`install.sh` builds the Rust binaries before it places any file, and a failed build stops
   the install.** It used to build after the engine was copied and only warn on failure, so a

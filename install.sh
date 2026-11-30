@@ -34,7 +34,9 @@
 #                                overrides that. Same as ENGRAM_EMBED_ONNX=yes|no)
 #   --yes                       (accept defaults, no prompts)
 #
-# Environment: ENGRAM_RUST_BUILD=require|best-effort|skip   (default require)
+# Environment: ENGRAM_PYTHON=/path/to/python3   (default: python3 on PATH; must be 3.10+,
+#   checked before anything is built or placed; also what the daemon unit runs)
+# ENGRAM_RUST_BUILD=require|best-effort|skip   (default require)
 #   The Rust binaries are built BEFORE any file is placed; require stops the install
 #   (nothing changed on disk) when the build fails. best-effort warns and keeps the
 #   installed binaries; skip never runs cargo (tests, emergencies). A missing cargo is
@@ -121,6 +123,24 @@ case "$RUST_BUILD_MODE" in
   require|best-effort|skip) ;;
   *) echo "ENGRAM_RUST_BUILD must be require, best-effort or skip (got '$RUST_BUILD_MODE')" >&2; exit 2;;
 esac
+
+# ---- the Python interpreter (checked before anything is built or placed) ----
+# The engine needs Python 3.10+ (3.12 recommended). ENGRAM_PYTHON names the interpreter
+# (e.g. /usr/bin/python3.12 on a host whose python3 is older); otherwise python3 on PATH.
+# It runs every Python step below (the bare `python3` calls go through the function) and
+# is what the daemon unit's ExecStart is written with. update.sh passes the daemon unit's
+# current interpreter here when ENGRAM_PYTHON is unset.
+PY="${ENGRAM_PYTHON:-python3}"
+PY_PATH="$(command -v -- "$PY" 2>/dev/null || true)"
+if [[ -z "$PY_PATH" ]]; then
+  echo "python3 required: '$PY' not found (set ENGRAM_PYTHON=/path/to/python3.12)" >&2; exit 1
+fi
+if ! "$PY_PATH" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+  echo "Python 3.10 or newer required: $PY_PATH is $("$PY_PATH" -V 2>&1 || echo 'unusable'). Install python3.12 and re-run with ENGRAM_PYTHON=/path/to/python3.12" >&2
+  exit 1
+fi
+PY="$PY_PATH"
+python3() { "$PY" "$@"; }
 
 say()  { printf '\033[1;36m[engram]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[engram] warning:\033[0m %s\n' "$*"; }
@@ -976,7 +996,7 @@ graph_addon_apply(){
 }
 
 # ---- prereqs ----
-command -v python3 >/dev/null || { echo "python3 required" >&2; exit 1; }
+# python3 was checked (3.10+, or ENGRAM_PYTHON) before the build; see the top.
 command -v jq >/dev/null || warn "jq not found — settings.json hook merge will be skipped (install jq + re-run)"
 
 # ---- choices ----
@@ -1777,7 +1797,7 @@ PYT
 DENV
     fi
     chmod 600 "$DAEMON_ENV"
-    sed "s|^ExecStart=.*|ExecStart=$(command -v python3) $CLAUDE/engram-daemon.py --once|" "$REPO/daemon/engram.service" > "$HOME/.config/systemd/user/engram.service"
+    sed "s|^ExecStart=.*|ExecStart=$PY $CLAUDE/engram-daemon.py --once|" "$REPO/daemon/engram.service" > "$HOME/.config/systemd/user/engram.service"
     sed "s|%h/.claude|$CLAUDE|g" "$REPO/daemon/engram-api.service" > "$HOME/.config/systemd/user/engram-api.service"
     cp "$REPO/daemon/engram.timer" "$HOME/.config/systemd/user/engram.timer"
     # Optional nightly Codex-gated curate+fixate APPLY (headless Claude). ExecStart is

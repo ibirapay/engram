@@ -188,6 +188,30 @@ if run_install sk ENGRAM_RUST_BUILD=skip --; then ok "skip: the install succeeds
 # 2e. an unknown mode is refused up front
 run_install bad1 ENGRAM_RUST_BUILD=maybe -- && bad "an unknown ENGRAM_RUST_BUILD must be refused" || ok "an unknown ENGRAM_RUST_BUILD is refused"
 
+# 2e'. the interpreter: ENGRAM_PYTHON must name a Python 3.10+, checked before anything
+#      is built or placed; the daemon unit is written with it.
+printf '#!/usr/bin/env bash\ncase "$*" in -V) echo "Python 3.9.18";; *) exit 1;; esac\n' > "$T/python3.9"
+chmod +x "$T/python3.9"
+if run_install py39 ENGRAM_PYTHON="$T/python3.9" --; then bad "a Python 3.9 must be refused"
+else ok "ENGRAM_PYTHON naming Python 3.9 is refused"; fi
+grep -q "Python 3.10 or newer required: $T/python3.9 is Python 3.9.18" "$T/py39/out" \
+    && ok "the refusal names the interpreter and its version" || bad "py39 message: $(tail -3 "$T/py39/out")"
+[[ ! -e "$(cl py39)" && ! -s "$T/py39/cargo.log" ]] \
+    && ok "an old Python stops the install before the build and before any file" || bad "py39 built or placed something"
+run_install pyno ENGRAM_PYTHON=/nonexistent/python3 -- && bad "a missing ENGRAM_PYTHON must be refused" \
+    || { grep -q "'/nonexistent/python3' not found" "$T/pyno/out" && ok "a missing ENGRAM_PYTHON is refused by name" \
+         || bad "pyno message: $(tail -3 "$T/pyno/out")"; }
+GOODPY="$(command -v python3)"
+if "$GOODPY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+  run_install pyok ENGRAM_PYTHON="$GOODPY" -- --daemon systemd \
+      || bad "install with ENGRAM_PYTHON failed: $(tail -5 "$T/pyok/out")"
+  grep -qx "ExecStart=$GOODPY $(cl pyok)/engram-daemon.py --once" "$T/pyok/home/.config/systemd/user/engram.service" 2>/dev/null \
+      && ok "the daemon unit runs ENGRAM_PYTHON" \
+      || bad "engram.service ExecStart: $(grep ExecStart "$T/pyok/home/.config/systemd/user/engram.service" 2>/dev/null)"
+else
+  echo "  note: python3 on PATH is older than 3.10; the ENGRAM_PYTHON unit check needs a newer one"
+fi
+
 # 2f. default build: feature off; a stale target/release/engram-embed is NOT installed
 mkdir -p "$T/def/target/release"; printf 'STALE\n' > "$T/def/target/release/engram-embed"; chmod 755 "$T/def/target/release/engram-embed"
 if run_install def --; then ok "default build installs"; else bad "default install failed: $(tail -8 "$T/def/out")"; fi
