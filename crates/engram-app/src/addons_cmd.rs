@@ -23,9 +23,10 @@ pub struct AddonsReport {
 pub struct AddonRow {
     #[serde(flatten)]
     pub descriptor: &'static AddonDescriptor,
-    /// `true`/`false` on graph rows when a config loaded, and on the wiki row (the
-    /// wiki is on for at least one tenant); `null` otherwise, and on every kind that
-    /// has no selection key yet.
+    /// When a config loaded: `true`/`false` on graph rows, on the wiki row (the wiki
+    /// is on for at least one tenant), on llm rows (the top-level `backend:` names it)
+    /// and on the vector row (`vector_store.enabled`). `null` otherwise, and on the
+    /// kinds with no selection key (embed, agent).
     pub selected: Option<bool>,
 }
 
@@ -116,6 +117,14 @@ pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport
         .as_ref()
         .map(|report| report.addon.clone().unwrap_or_default());
     let wiki_effective = wiki.as_ref().map(|report| report.effective);
+    let backend = loaded
+        .as_ref()
+        .ok()
+        .map(|config| config.backend.trim().to_string());
+    let vector_enabled = loaded
+        .as_ref()
+        .ok()
+        .map(|config| config.vector_store.enabled);
     let addons = ADDONS
         .iter()
         .map(|descriptor| AddonRow {
@@ -123,6 +132,8 @@ pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport
             selected: match (descriptor.kind, &selected_graph) {
                 (AddonKind::Graph, Some(name)) => Some(descriptor.name == name),
                 (AddonKind::Wiki, _) => wiki_effective,
+                (AddonKind::Llm, _) => backend.as_deref().map(|name| descriptor.name == name),
+                (AddonKind::Vector, _) => vector_enabled,
                 _ => None,
             },
         })
@@ -424,6 +435,16 @@ mod tests {
         );
         // Kinds with no selection key report null, not false.
         assert!(row(&json, "embed", "onnx")["selected"].is_null());
+        assert!(row(&json, "agent", "codex")["selected"].is_null());
+        // The descriptor-only kinds: `backend:` picks the llm row, the vector row is
+        // `vector_store.enabled` (off by default).
+        assert_eq!(row(&json, "llm", "ollama")["selected"], true);
+        assert_eq!(row(&json, "llm", "llama_cpp")["selected"], false);
+        assert_eq!(row(&json, "vector", "qdrant")["selected"], false);
+        assert_eq!(
+            row(&json, "vector", "qdrant")["services"][0]["config_key"],
+            "vector_store.url"
+        );
         assert_eq!(
             row(&json, "embed", "onnx")["compiled"],
             cfg!(feature = "embed-onnx")
@@ -435,6 +456,38 @@ mod tests {
         assert!(graph["ignored_graph_backend"].is_null());
         assert_eq!(json["config"]["loaded"], true);
         assert!(json["config"]["error"].is_null());
+    }
+
+    #[test]
+    fn the_llm_and_vector_rows_follow_their_config_keys() {
+        let path = config("llm", "backend: llama_cpp\nvector_store: {enabled: true}\n");
+        let report = addons_report_with(&path, None);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        let json = json_of(&report);
+        let llm: Vec<(&str, bool)> = json["addons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "llm")
+            .map(|row| (row["name"].as_str().unwrap(), row["selected"] == true))
+            .collect();
+        assert_eq!(
+            llm,
+            [
+                ("ollama", false),
+                ("llama_cpp", true),
+                ("claude", false),
+                ("ccg", false)
+            ]
+        );
+        assert_eq!(row(&json, "vector", "qdrant")["selected"], true);
+        let human = render_human(&report);
+        assert!(
+            human.lines().any(|line| line.starts_with("llm")
+                && line.contains("llama_cpp")
+                && line.contains("yes")),
+            "{human}"
+        );
     }
 
     #[test]
@@ -503,6 +556,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
+                .filter(|row| row["kind"] == "graph")
                 .all(|row| row["selected"] != true)
         );
         assert!(render_human(&report).contains("unknown graph add-on 'kuzu'"));

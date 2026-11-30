@@ -189,11 +189,23 @@ and a fresh install's `engram.yaml` says `addons.graph: sqlite` explicitly.
 ### Add-ons
 
 An add-on is an optional piece of an engram build, named in a fixed registry inside the
-binary. Today the registry has the graph add-ons `sqlite`, `neo4j` and `graphiti`, and the
-embed add-on `onnx` (the `engram-embed` server). `sqlite` is always built in. `onnx` is built
-with the `embed-onnx` Cargo feature and `graphiti` with the `graphiti` Cargo feature (off by
-default; `install.sh` turns it on when the config selects it, see "The graphiti add-on" below).
-`neo4j` has no code yet: it is listed so the config and the hints can name it.
+binary. Today the registry has the graph add-ons `sqlite`, `neo4j` and `graphiti`, the embed
+add-on `onnx` (the `engram-embed` server) and the wiki add-on `vault`. `sqlite` and `vault` are
+always built in. `onnx` is built with the `embed-onnx` Cargo feature, and `neo4j` and `graphiti`
+with Cargo features of the same names (off by default; `install.sh` turns each on when the config
+selects it, see "The neo4j add-on" and "The graphiti add-on" below).
+
+Three more kinds are **descriptors only**: rows that `addons list` shows so the whole build is in
+one table, with no trait, no Cargo feature and no capabilities, because each has a single
+implementation (or, for agents, no engram-side code to swap). They are always built, and their
+`selected` column follows the key that already picks them; nothing about them is configured
+under `addons:`.
+
+| kind | rows | `selected` |
+|---|---|---|
+| `vector` | `qdrant` (service `vector_store.url`, compose `vector/docker-compose.yml`) | `vector_store.enabled` |
+| `llm` | `ollama` (`ollama.host`), `llama_cpp` (`llama_cpp.url`), `claude`, `ccg` | the top-level `backend:` names it |
+| `agent` | `claude_code`, `codex`, `hermes`, `opencode` | `-` (the installer wires each client it finds) |
 
 `engram-app addons list` prints the table (`--json` for scripts: `registry_version`, one row per add-on
 with its `compiled` flag, capabilities and `selected`, and a `config` block, excerpted below). It reads

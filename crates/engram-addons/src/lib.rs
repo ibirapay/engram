@@ -18,8 +18,11 @@
 
 use serde::{Serialize, Serializer};
 
+pub mod agent;
 pub mod embed;
 pub mod graph;
+pub mod llm;
+pub mod vector;
 pub mod wiki;
 
 pub use graph::{GRAPH_CONTRACT_VERSION, GraphAddon};
@@ -28,13 +31,18 @@ pub use wiki::WikiMode;
 /// Schema version of `engram-app addons list --json`.
 pub const REGISTRY_VERSION: u32 = 1;
 
-/// What kind of piece an add-on is. Later phases add vector, llm and agent.
+/// What kind of piece an add-on is. `graph` and `wiki` have real seams (traits,
+/// features, a config switch); `vector`, `llm` and `agent` are descriptors only, listed
+/// so `addons list` shows the whole build, until a kind has a second implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AddonKind {
     Graph,
     Embed,
     Wiki,
+    Vector,
+    Llm,
+    Agent,
 }
 
 impl AddonKind {
@@ -43,6 +51,9 @@ impl AddonKind {
             AddonKind::Graph => "graph",
             AddonKind::Embed => "embed",
             AddonKind::Wiki => "wiki",
+            AddonKind::Vector => "vector",
+            AddonKind::Llm => "llm",
+            AddonKind::Agent => "agent",
         }
     }
 }
@@ -174,6 +185,15 @@ pub static ADDONS: &[AddonDescriptor] = &[
     graph::GRAPHITI,
     embed::ONNX,
     wiki::VAULT,
+    vector::QDRANT,
+    llm::OLLAMA,
+    llm::LLAMA_CPP,
+    llm::CLAUDE,
+    llm::CCG,
+    agent::CLAUDE_CODE,
+    agent::CODEX,
+    agent::HERMES,
+    agent::OPENCODE,
 ];
 
 #[cfg(test)]
@@ -639,6 +659,64 @@ mod tests {
         ] {
             assert_eq!(mode.enabled_for(vault), on, "{mode:?} vault={vault}");
         }
+    }
+
+    /// The descriptor-only kinds: always built, no feature, no contract, no
+    /// capabilities (nothing in the code dispatches on them yet).
+    #[test]
+    fn the_descriptor_only_kinds_are_listed_and_claim_nothing() {
+        let rows: Vec<(&str, &str)> = ADDONS
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.kind,
+                    AddonKind::Vector | AddonKind::Llm | AddonKind::Agent
+                )
+            })
+            .map(|row| (row.kind.name(), row.name))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("vector", "qdrant"),
+                ("llm", "ollama"),
+                ("llm", "llama_cpp"),
+                ("llm", "claude"),
+                ("llm", "ccg"),
+                ("agent", "claude_code"),
+                ("agent", "codex"),
+                ("agent", "hermes"),
+                ("agent", "opencode"),
+            ]
+        );
+        for row in ADDONS.iter().filter(|row| {
+            matches!(
+                row.kind,
+                AddonKind::Vector | AddonKind::Llm | AddonKind::Agent
+            )
+        }) {
+            assert!(row.compiled, "{}", row.name);
+            assert_eq!(row.feature, None, "{}", row.name);
+            assert_eq!(row.contract_version, 0, "{}", row.name);
+            assert!(row.capabilities.is_empty(), "{}", row.name);
+            assert!(row.aliases.is_empty(), "{}", row.name);
+        }
+        assert_eq!(
+            serde_json::to_value(vector::QDRANT).unwrap()["services"],
+            serde_json::json!([{"name": "qdrant", "config_key": "vector_store.url"}])
+        );
+        assert_eq!(
+            serde_json::to_value(vector::QDRANT).unwrap()["install_deps"],
+            serde_json::json!([{"type": "compose", "file": "vector/docker-compose.yml"}])
+        );
+        assert_eq!(llm::LLAMA_CPP.services[0].config_key, "llama_cpp.url");
+        assert_eq!(llm::OLLAMA.services[0].config_key, "ollama.host");
+        assert_eq!(
+            serde_json::to_value(AddonKind::Llm).unwrap(),
+            serde_json::json!("llm")
+        );
+        assert_eq!(AddonKind::Vector.name(), "vector");
+        assert_eq!(AddonKind::Agent.name(), "agent");
     }
 
     #[test]

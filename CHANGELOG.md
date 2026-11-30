@@ -312,6 +312,14 @@ Local carries merged on top of upstream 1.9.2.
     committed only when complete, and the Graphiti nodes unchanged afterwards). The binary's own
     rules are tested over SQLite files (`crates/engram-app/tests/graph_copy_cli.rs`).
 
+- **Registry descriptors for `vector`, `llm` and `agent`.** `engram-app addons list` now shows the
+  whole build: `vector/qdrant`, `llm/ollama|llama_cpp|claude|ccg` and
+  `agent/claude_code|codex|hermes|opencode` join the graph, embed and wiki rows (appended, so the
+  existing rows keep their positions in `--json`). They are descriptors only (no trait, no Cargo
+  feature, no capabilities, contract 0). `selected` is `true`/`false` on llm rows (the top-level
+  `backend:`) and on the vector row (`vector_store.enabled`), `null` on agent rows. Nothing new
+  is read under `addons:`.
+
 - **`install.sh` builds the Rust binaries before it places any file, and a failed build stops
   the install.** It used to build after the engine was copied and only warn on failure, so a
   box whose build failed (for example the `engram-embed` link, below) kept every old Rust binary
