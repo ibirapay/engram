@@ -34,6 +34,13 @@ jobs:
             features: "--no-default-features --features engram-app/graphiti"
           - name: default + graphiti
             features: "--features engram-app/graphiti"
+          # The native Neo4j add-on (`addons.graph: neo4j`), off by default like
+          # Graphiti. Its conformance scenarios run here on SQLite only; the Neo4j leg
+          # needs a server (neo4j-live.yml).
+          - name: neo4j
+            features: "--no-default-features --features engram-app/neo4j"
+          - name: every graph add-on
+            features: "--no-default-features --features engram-app/neo4j,engram-app/graphiti"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -102,6 +109,23 @@ jobs:
           cargo tree --workspace --no-default-features --locked --prefix none | sort -u > tree-off.txt
           cargo tree --workspace --no-default-features --features engram-app/graphiti --locked --prefix none | sort -u > tree-on.txt
           diff tree-off.txt tree-on.txt || { echo "::error::the graphiti feature changed the dependency tree"; exit 1; }
+      # The same two guards for the neo4j feature: pinned to the registry by a const
+      # assertion in engram-graph, and built from dependencies the slim build already has.
+      - name: A partly enabled neo4j feature does not compile
+        if: matrix.name == 'neo4j'
+        run: |
+          set -uo pipefail
+          if cargo build -p engram-graph --features engram-addons/neo4j --locked 2> graph.err; then
+            echo "::error::engram-graph built with engram-addons/neo4j but without its own neo4j feature"; exit 1
+          fi
+          grep -q 'evaluation panicked' graph.err || { cat graph.err; echo "::error::expected the const assertion to fail"; exit 1; }
+      - name: The neo4j feature adds no dependency
+        if: matrix.name == 'neo4j'
+        run: |
+          set -euo pipefail
+          cargo tree --workspace --no-default-features --locked --prefix none | sort -u > tree-off.txt
+          cargo tree --workspace --no-default-features --features engram-app/neo4j --locked --prefix none | sort -u > tree-on.txt
+          diff tree-off.txt tree-on.txt || { echo "::error::the neo4j feature changed the dependency tree"; exit 1; }
 
   python:
     name: Python and shell

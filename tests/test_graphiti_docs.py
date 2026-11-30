@@ -118,9 +118,12 @@ def main():
     for needle in ("--graph-addon", "ENGRAM_GRAPH_ADDON", "uv pip install", "--no-start-services",
                    "ENGRAM_GRAPH_PYTHON", "uv venv --python 3.12"):
         check_true(f"CONFIG.md names `{needle}`", needle in config)
-    check_true("the installer refuses neo4j on a fresh install in the words the docs use",
-               "cannot be built from this engram yet" in install
-               and "cannot be built from this engram yet" in config_f)
+    # neo4j is buildable now: the docs show its flag, and no doc says it cannot be built
+    check_true("CONFIG.md and the example show --graph-addon neo4j",
+               "./install.sh --graph-addon neo4j" in config_f and "--graph-addon neo4j" in example)
+    check_true("no doc says the neo4j add-on cannot be built",
+               "cannot be built from this engram yet" not in config_f
+               and "Not built in." not in example)
     check_true("the README shows the flag", "--graph-addon graphiti" in readme)
     check_true("the example config names the flag", "--graph-addon graphiti" in example)
     check_true("every doc says an existing engram.yaml is never edited",

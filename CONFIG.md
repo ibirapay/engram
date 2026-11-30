@@ -177,7 +177,7 @@ degrades independently.
 
 ```yaml
 addons:
-  graph: sqlite                  # sqlite (built in) | neo4j (not built) | graphiti (needs the `graphiti` feature)
+  graph: sqlite                  # sqlite (built in) | neo4j (needs the `neo4j` feature) | graphiti (needs the `graphiti` feature)
 ```
 
 The graph is a SQLite file, `~/.claude/index/graph.db` (override with `ENGRAM_GRAPH_DB`),
@@ -268,8 +268,11 @@ on what was selected and where, because the fix is different:
 - `graph.backend: native` (the legacy spelling, from the file): the 1.5.0 text, `graph.backend:
   native was removed in 1.5.0. Copy the graph once with engram-graph-to-sqlite, then set
   graph.backend: sqlite`.
-- `neo4j` or `native` from `addons.graph`: copy it once with `engram-graph-to-sqlite`, then set
-  `addons.graph: sqlite`.
+- `neo4j` or `native` from `addons.graph`, in a build without the `neo4j` feature: "to keep it,
+  rebuild with the `neo4j` feature (install.sh builds it when neo4j is selected), or copy it once
+  with `engram-graph-to-sqlite`, then set `addons.graph: sqlite`". In a build with the feature
+  there is no hint: the add-on is selectable, under either spelling, and `graph.backend: native`
+  opens it too (a 1.4 config gets its graph back).
 - `graphiti` or `graphiti_compat`, from any source, in a build without the `graphiti`
   feature: the graphiti add-on is not built into this engram, the existing Graphiti graph is
   not read, written or changed, `addons.graph: sqlite` switches to the built-in SQLite graph
@@ -281,10 +284,11 @@ on what was selected and where, because the fix is different:
 - From `ENGRAM_GRAPH_BACKEND` (which beats `addons.graph`, so naming a config key would not
   help): every hint says to unset `ENGRAM_GRAPH_BACKEND` or set it to `sqlite`.
 
-To move an old Neo4j graph across, run `engram-graph-to-sqlite` (read-only on Neo4j; it fails
-unless memories, facts, embedded facts and triples all match) and set `addons.graph: sqlite`
-(or `graph.backend: sqlite`, the same thing). The `neo4j_*` keys are read by that command and
-by the graphiti add-on (see below).
+To keep an old Neo4j (`native`) graph where it is, select the neo4j add-on (see "The neo4j
+add-on" below). To move it to SQLite instead, run `engram-graph-to-sqlite` (read-only on Neo4j;
+it fails unless memories, facts, embedded facts and triples all match) and set
+`addons.graph: sqlite` (or `graph.backend: sqlite`, the same thing). The `neo4j_*` keys are read
+by that command and by the neo4j and graphiti add-ons.
 
 The Atlas and `engram-app` config editors show the selected value as written (the
 environment is not part of it: they edit the file) and can change it:
@@ -298,9 +302,8 @@ environment is not part of it: they edit the file) and can change it:
 - **A change** needs confirmation: validate returns `graph_switch: {from, to}` and `warnings`, and
   save must carry `confirm_graph_switch` naming the target (Atlas shows a checkbox). The server
   checks it after the revision check, so a request without it is a 400. An unknown target is
-  refused. A target that is not built and has no Cargo feature (`neo4j`) is refused ("not
-  available in this engram version"). A target that is not built but names a feature (`graphiti`
-  on a default build) is accepted with a warning: it takes effect after `install.sh` rebuilds with
+  refused. A target that is not built but names a feature (`graphiti` or `neo4j` on a default
+  build) is accepted with a warning: it takes effect after `install.sh` rebuilds with
   that feature, and until then the graph leg is off.
 - **What is written**, on a change only: the key the readers use. `addons.graph` gets the canonical
   name, and a non-default `graph.backend` already in the file is rewritten too, with the legacy
@@ -425,6 +428,37 @@ graph views work on a sqlite box and on a graphiti box. Design: ARCHITECTURE.md 
   unavailable rather than wrong. After an install, restart `engram-api` first (a running pre-2.0 API
   accepts a graph-add-on change with no confirmation), then Atlas.
 
+### The neo4j add-on
+
+```yaml
+addons:
+  graph: neo4j                   # or graph.backend: native (the 1.4 spelling)
+graph:
+  neo4j_uri: bolt://127.0.0.1:7687
+  neo4j_http_url: ""             # required for a non-loopback server, e.g. https://neo.example:7473
+  neo4j_user: neo4j
+  neo4j_database: neo4j
+  # neo4j_password, or NEO4J_PASSWORD, or NEO4J_PASSWORD= in <graph dir>/.env
+```
+
+engram's own graph (the one `sqlite` keeps in `graph.db`) in a Neo4j server, for a graph several
+hosts share. It is the 1.4 `native` backend brought back as an add-on:
+
+| | |
+|---|---|
+| Build | the `neo4j` Cargo feature (`cargo build -p engram-app --features neo4j`); `install.sh` adds it when the config selects `neo4j` or `native`, and `./install.sh --graph-addon neo4j` writes `addons.graph: neo4j` into a fresh `engram.yaml`. No venv, no Docker, no extra crate: the transport is the HTTP client every build already has. |
+| Server | yours. The installer starts nothing. Any Neo4j 5 answering the HTTP transaction endpoint; a non-loopback server needs `graph.neo4j_http_url` (the derived endpoint is plain `http://`, loopback only). An empty password refuses to open, before any request. |
+| Model | the 1.4 labels and properties: `EngramMemory {tenant, slug, file, ...}`, `EngramFact`, `EngramTriple`, joined by `HAS_FACT` / `HAS_TRIPLE`. A graph 1.4 wrote is read as it is (its orphaned, retired facts are never read) and its commit markers count, so nothing is re-extracted; `engram-graph-to-sqlite` copies a graph written here. Not written any more: `EngramEntity` and its `MENTIONS` / `SUBJECT` / `OBJECT` edges (nothing read them). A retired fact or triple is deleted, as SQLite deletes the row. |
+| Writer | `engram-native-graph-sync`, the daemon's graph task, exactly as for sqlite (same argv, same `daemon.graph_sync_limit`). Each write is one transaction. The first write of a sync creates three lookup indexes if they are missing (`engram_memory_key`, `engram_fact_key`, `engram_triple_key`). |
+| Recall | identical to sqlite: the same legs and fusion, and the same ranking code (the conformance suite pins it). Facts are scored in Rust, so no vector index or `vector.*` function is needed; semantic recall reads every live, embedded fact of the store per query, which is the price of the shared server. Reads use the recall deadline (`recall.timeout_ms`, at least 250 ms); writes 120 s. |
+| Scope | `(tenant, slug)` in every statement, like sqlite (`scope:slug`). |
+| `memory_recall` | described as "keyword index, vector search and the Neo4j graph, fused". |
+| Not here | the Graphiti tools (`memory_search_facts` etc.): those are the graphiti add-on. A graph that Graphiti wrote is not read by this add-on (it has no `Engram*` nodes); select `graphiti` for it. |
+
+Switching between `sqlite` and `neo4j` copies nothing: the other graph starts as it is (empty on a
+new server) until the sync fills it. To carry the SQLite graph over, wait for `engram-graph-copy`
+(planned) or let the sync rebuild it.
+
 ### The graphiti add-on
 
 `addons.graph: graphiti` keeps the Graphiti knowledge graph (Neo4j, the old `graphiti_compat`
@@ -445,9 +479,8 @@ no dependency, and with it off nothing here runs.
 **Install.** On a fresh box: `./install.sh --graph-addon graphiti` (or `ENGRAM_GRAPH_ADDON=graphiti`)
 writes `addons.graph: graphiti` into the new `engram.yaml`. An existing `engram.yaml` is never edited:
 if it selects something else the installer exits 2 and changes nothing, so set `addons.graph:
-graphiti` yourself and re-run. `--graph-addon neo4j` on a fresh install exits 2 (`the neo4j graph
-add-on cannot be built from this engram yet`); an existing config that selects `neo4j` or `native`
-still only warns, as before. With graphiti selected the installer, in this order:
+graphiti` yourself and re-run. `--graph-addon neo4j` is the neo4j add-on's
+install (see "The neo4j add-on"). With graphiti selected the installer, in this order:
 
 1. builds the binaries with the `graphiti` feature (see "The installer and the Rust build");
 2. runs its hard stops before placing any file (below);

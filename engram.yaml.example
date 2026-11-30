@@ -230,7 +230,10 @@ embed:
 #   sqlite    the built-in graph, a local file (<engram home>/index/graph.db, or
 #             ENGRAM_GRAPH_DB): no Neo4j, no JVM. The only graph add-on built into every
 #             engram.
-#   neo4j     Neo4j / memgraph over Bolt (the old `native` backend). Not built in.
+#   neo4j     engram's own graph in a Neo4j server (the old `native` backend), for a
+#             graph several hosts share. Same recall as sqlite; built with the `neo4j`
+#             Cargo feature (install.sh does that when you select it; on a fresh install
+#             pass --graph-addon neo4j). The server is yours: set `graph.neo4j_*` below.
 #   graphiti  the Graphiti knowledge graph in Neo4j (the old `graphiti_compat` backend):
 #             a Python writer plus a Rust read side, built with the `graphiti` Cargo
 #             feature (install.sh does that when you select it; on a fresh install pass

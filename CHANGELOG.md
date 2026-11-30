@@ -9,8 +9,8 @@ Local carries merged on top of upstream 1.9.2.
   `neo4j`, `graphiti`; embed `onnx`). Nothing changes for a SQLite install; the graph add-on is
   now chosen in one place:
   - **`addons.graph`** selects it: `sqlite` (built in, the default), `neo4j` or `graphiti` (not
-    built into a default build; named so the hints can say so; `graphiti` is built with its own
-    Cargo feature, see the graphiti entry below). Precedence is
+    built into a default build; each is built with its own Cargo feature, see the graphiti and
+    neo4j entries below). Precedence is
     `ENGRAM_GRAPH_BACKEND`, then `addons.graph`, then `graph.backend`, then `sqlite`, resolved by
     `Config::graph_selection` in Rust and by `bin/engram_addons.py` in the daemon and Atlas; a
     shared fixture (`tests/fixtures/addon_aliases.json`) keeps the two equal. `native` and
@@ -237,6 +237,52 @@ Local carries merged on top of upstream 1.9.2.
     `tests/test_engram_env_pins.py`, `tests/test_install_env_reserved.sh`,
     `tests/test_install_rust_build.sh`, `crates/engram-app/tests/graph_query_cli.rs` and the new
     `engram-graph`, `engram-addons` and `engram-app` unit tests.
+- **The neo4j add-on (Cargo feature `neo4j`, off by default; `addons.graph: neo4j`, or the 1.4
+  `graph.backend: native`).** 1.5.0 removed the Neo4j native backend; it is back as an opt-in
+  add-on for a graph several hosts share. A default build is unchanged (no new dependency: the
+  transport is the HTTP client every build has; CI diffs the dependency tree).
+  - **`Neo4jGraph`** (`engram-graph/src/neo4j_native.rs`) implements `GraphRead`, `GraphWrite` and
+    `WriterStatus` over the 1.4 model (`EngramMemory` / `EngramFact` / `EngramTriple`, the same
+    property names, so a 1.4 graph reads as it is and its commit markers count). Not written any
+    more: `EngramEntity` and its edges (no query read them). A retired fact or triple is deleted
+    rather than orphaned. Every statement binds `$tenant` and `$slug` (a test checks it). Each
+    write is one transaction (`CypherHttp::transaction`, several statements in one request).
+  - **Recall is identical to sqlite by construction.** The ranking moved out of `sqlite.rs` into
+    `rank.rs` (no behaviour change for sqlite; its tests are unchanged), and both backends only
+    fetch candidate rows. `engram-graph/tests/conformance.rs` runs 17 scenarios on each backend,
+    a differential test (one generated store written to both, 231 reads compared) and a
+    read of a graph shaped the way 1.4 wrote it (orphans, `legacy_name`, datetime timestamps).
+    Its Neo4j leg runs against a server named by `ENGRAM_TEST_NEO4J_HTTP` and refuses the
+    loopback ports 7474/7687 (the guard `graphiti_live.rs` had, now shared in
+    `tests/common/live_guard.rs`). Allowed differences: none in what recall returns; the order of
+    the facts inside one keyword or semantic hit is not contractual on either backend.
+  - **Registry.** The neo4j row names `feature: neo4j`, the `neo4j` service
+    (`graph.neo4j_uri`) and, when built, SQLite's eight capabilities. A const assertion pins the
+    row to the feature, as for graphiti.
+  - **Hints (wording change).** Without the feature, `addons.graph: neo4j|native` and
+    `ENGRAM_GRAPH_BACKEND=neo4j|native` now say "to keep it, rebuild with the `neo4j` feature
+    (install.sh builds it when neo4j is selected), or copy it once with `engram-graph-to-sqlite`,
+    then ..." (Rust, `engram_addons.py` and `install.sh` alike). `graph.backend: native` keeps the
+    1.5.0 text byte for byte (R-HINT). With the feature there is no hint.
+  - **Writer and daemon.** `engram-native-graph-sync` writes it unchanged. The daemon's graph task
+    runs that sync for neo4j as for sqlite instead of refusing in Python; a binary without the
+    feature refuses with the hint and the task fails.
+  - **Installer.** The registry row is what the preflight reads, so a neo4j selection is built again
+    with `--features neo4j`, like graphiti. `./install.sh --graph-addon neo4j` on a fresh box now
+    installs (it exited 2 before). Nothing of the graphiti footprint is touched (no venv, uv, compose
+    or `engram-graph` MCP server; an existing `engram-graph` entry is retired as for sqlite). The
+    server is the operator's: the installer starts none.
+  - **Editors.** neo4j is a switch like graphiti (with the rebuild warning on a build without it),
+    no longer refused. The "no feature" refusal stays in the code for a future row.
+  - **MCP.** `memory_recall` says "the Neo4j graph" on a neo4j install; nothing else in the list
+    changes.
+  - **CI.** Matrix legs `neo4j` and `every graph add-on`; on the `neo4j` leg a partly enabled feature
+    must not compile and the feature must not change the dependency tree. A new opt-in workflow,
+    `neo4j-live.yml`, runs the conformance suite against a Neo4j service and fails if a Neo4j test
+    skipped.
+  - **Not here.** Copying between graphs (`engram-graph-copy`, planned). A Graphiti graph is not
+    read by this add-on (no `Engram*` nodes); that is the graphiti add-on.
+
 - **`install.sh` builds the Rust binaries before it places any file, and a failed build stops
   the install.** It used to build after the engine was copied and only warn on failure, so a
   box whose build failed (for example the `engram-embed` link, below) kept every old Rust binary

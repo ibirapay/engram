@@ -271,7 +271,7 @@ Run in any Claude session. Each is **dry-run first** — it shows a plan and you
 - **Auto-recall** (the `UserPromptSubmit` hook): every prompt gets the memories that match it injected automatically — no waiting for Claude to think of calling a recall tool. Names + one-line descriptions only, **at most once per memory per session**, ~0.3s, fail-open. The installer uses the Rust hook when available. Off with `recall.inject.enabled: false`.
 - **Rust hybrid recall** (`engram-rust` MCP): `memory_recall_hybrid` fuses Markdown, Qdrant, and SQLite-graph rankings via Reciprocal Rank Fusion. Native triples use a controlled relation taxonomy, temporal state, and confidence quarantine.
 - **Hybrid recall** (`memory_recall` / `memory_recall_hybrid`, on the `engram-rust` MCP): the single recall path — fuses graph + vector + keyword (BM25) into one ranking via Reciprocal Rank Fusion, keyed by the memory filename, embedding the query once. Degrades to keyword+vector when no graph is installed. Each ranker degrades independently; optional `type` filter.
-- **Graph**: lives in `~/.claude/index/graph.db`; the Python `engram-graph` MCP server was removed in 1.6.0 (recall is on `engram-rust`). With the opt-in `graphiti` add-on (`addons.graph: graphiti`) the graph is Neo4j instead and `engram-graph` is back, with `memory_search_facts`, `memory_neighbors` and `memory_stats`; recall itself is still on `engram-rust`.
+- **Graph**: lives in `~/.claude/index/graph.db`; the Python `engram-graph` MCP server was removed in 1.6.0 (recall is on `engram-rust`). With the opt-in `neo4j` add-on (`addons.graph: neo4j`, built with the `neo4j` Cargo feature) the same graph lives in a Neo4j server several hosts can share, with the same recall. With the opt-in `graphiti` add-on (`addons.graph: graphiti`) the graph is a Graphiti graph in Neo4j instead and `engram-graph` is back, with `memory_search_facts`, `memory_neighbors` and `memory_stats`; recall itself is still on `engram-rust`.
 - **Vector inspection** (the optional `engram-vector` MCP): `memory_vector_search`, `memory_vector_stats` — raw dense-search debugging ("is there a memory about X") and index stats via Qdrant. Off by default; enable with `./install.sh --vector`.
 
 - **Other agents** (`opencode`, `hermes`): if the CLI is on `PATH` the installer registers the `engram` MCP server with it (`--no-opencode` / `--no-hermes` skip it). opencode also gets the `engram-recall` plugin, so recall happens on every prompt; Hermes gets a managed block in its `SOUL.md` that teaches it when to recall and how to save. A **local Ollama model** driven through Hermes can therefore recall your memories from the terminal: `hermes -z "recall what you know about X"`. Their sessions are exported to `<store>/.sources/` (`bin/engram_sources.py`: user and assistant text only, no tools, reasoning, sub-agents or cron) and harvested like Claude Code transcripts.
@@ -345,6 +345,10 @@ claims from recall. An install that still has the old Neo4j graph copies it once
 before it reports success; then set `addons.graph: sqlite` (the default). `engram-app addons list`
 shows which graph add-on this build contains and which one the config selects; see
 [CONFIG.md](CONFIG.md#the-graph).
+
+An install that still has a 1.4 **native** Neo4j graph can keep it where it is: select the opt-in
+**neo4j add-on** (`addons.graph: neo4j`; `graph.backend: native` is the same), which reads that
+graph as it is.
 
 An install that already has a **Graphiti** graph does not copy it: `engram-graph-to-sqlite` handles
 only the older native `Engram*` Neo4j graphs and would leave an empty SQLite copy of a Graphiti one.

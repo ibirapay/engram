@@ -92,14 +92,14 @@ Rows are always present, so an add-on that is not built in can still be listed a
 hint. Two kinds of field depend on the build differently: `feature`, `services` and
 `install_deps` say how to get an add-on whose code is in the tree and are listed in every
 build; `capabilities` say what this binary serves and are empty while `compiled` is false, so
-`GraphAddon::supports` stays truthful. A row with no `feature` that is not compiled (`neo4j`)
-has none of them. The table is a `const`, not a plugin loader: a new
+`GraphAddon::supports` stays truthful. A row with no `feature` that is not compiled would
+have none of them (no row is like that today). The table is a `const`, not a plugin loader: a new
 add-on is a new row plus its code in the same PR, and the registry is closed at build time.
 
 | kind | name | alias | built in |
 |---|---|---|---|
 | graph | `sqlite` | | always (the default) |
-| graph | `neo4j` | `native` | no |
+| graph | `neo4j` | `native` | with the `neo4j` feature (off by default) |
 | graph | `graphiti` | `graphiti_compat` | with the `graphiti` feature (off by default) |
 | embed | `onnx` | | with the `embed-onnx` feature (on by default in `engram-app`) |
 
@@ -108,14 +108,27 @@ add-on is a new row plus its code in the same PR, and the registry is closed at 
   Python reads the same rule through `bin/engram_addons.py`; a shared fixture
   (`tests/fixtures/addon_aliases.json`) keeps the two copies equal. See CONFIG.md.
 - **The graph seam** is three traits in `engram-graph` (`GraphRead`, `GraphWrite`,
-  `WriterStatus`) that `SqliteGraph` implements. Callers hold a `GraphClient`, a facade over
+  `WriterStatus`) that `SqliteGraph` and `Neo4jGraph` implement. Callers hold a `GraphClient`, a facade over
   a private enum, and get one with `GraphClient::connect(&config, config_path)`, the single
   place the selection is turned into a backend (`connect_selected(&selection, config,
   config_path)` is the same step for a caller that resolved the selection itself). A phase that
   adds an add-on adds an enum arm and flips `is_compiled`; no caller changes. For sqlite the facade serves exactly what it served
   before (fact lookup, keyword and semantic file recall, the sync protocol). `stats`, `neighbors`,
   `synced_files`, `pending_count` and `evidence` are in the trait contract and the capability list and
-  are facade methods for both add-ons; their caller is `engram-graph-query` (4a-ter).
+  are facade methods for every add-on; their caller is `engram-graph-query` (4a-ter).
+- **Native backends rank in one place.** `sqlite` and `neo4j` hold the same model
+  (`EngramMemory` / `EngramFact` / `EngramTriple`, scoped by tenant and slug; on Neo4j the
+  labels and properties 1.4 wrote, so its graphs read and `engram-graph-to-sqlite` still copies
+  them). Each backend only fetches candidate rows for one scope (SQLite: `instr` prefilters;
+  Neo4j: `toLower(..) CONTAINS` through the memory, so 1.4's orphans are never read); the
+  whole-word rule, scores, per-token caps, tie-breaks and limits are applied by
+  `engram-graph/src/rank.rs` for both. The conformance suite (`tests/conformance.rs`) runs one
+  set of scenarios on each backend, plus a differential test that writes one generated store
+  to both and compares every read; its Neo4j leg needs a server (`neo4j-live.yml`, never the
+  loopback ports 7474/7687). A Neo4j write is one transaction per call (several statements
+  in one request to the transaction endpoint), as each SQLite write is one transaction.
+  Neighbours are returned in write order on both: SQLite by row id, Neo4j by a `seq` set at
+  creation (milliseconds times 1000 plus the position in the write).
 - **Loads, refuses with a hint.** A selected add-on that is unknown or not built in does not
   make the config unloadable. `connect` returns `GraphError::AddonUnavailable` carrying an
   operator hint; the graph leg of recall puts it in its leg status and the other legs still
@@ -272,9 +285,9 @@ helper, `bin/engram_graph_query.py`, so the scoped reads have a single implement
   instructions when `engram.env` has a pin line, and carries on when it has none.
 - **Config editors.** The Rust editor and Atlas offer every graph add-on (`graph_addons`: name,
   summary, compiled, selected, feature). An unchanged selection saves and writes no graph key. A
-  change needs `confirm_graph_switch` naming the target, checked server-side; an unknown target and
-  a target with no Cargo feature that is not built (`neo4j`) are refused; a target that is not built
-  but names a feature (`graphiti` on a default build) is accepted with a warning that it takes effect
+  change needs `confirm_graph_switch` naming the target, checked server-side; an unknown target is
+  refused; a target that is not built but names a feature (`graphiti` or `neo4j` on a default build)
+  is accepted with a warning that it takes effect
   after `install.sh` rebuilds. Only the key in use is written (`addons.graph` canonical, or
   `graph.backend` in its legacy spelling via `GraphAddon::graph_backend_value()`); `addons.graph`
   is never created in a file that lacks it. The Python fallback (Rust API down) saves only an
