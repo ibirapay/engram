@@ -6,6 +6,7 @@
 //! read-only source of the one-time copy into SQLite.
 
 pub mod contract;
+pub mod copy;
 #[cfg(feature = "graphiti")]
 pub mod graphiti;
 pub mod neo4j;

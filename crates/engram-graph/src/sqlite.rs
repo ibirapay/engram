@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use engram_tenant::GraphScope;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::contract::{
     FileEvidence, GraphAddon, GraphBackend, GraphRead, GraphResult, GraphStats, GraphWrite,
@@ -160,6 +160,28 @@ impl SqliteGraph {
             std::fs::create_dir_all(parent).map_err(db)?;
         }
         Self::init(Connection::open(path).map_err(db)?)
+    }
+
+    /// Open an existing graph file for reading only: no file, directory, schema or
+    /// journal-mode change is made, so a copy can read a graph it must not write.
+    /// A missing file is an error rather than a new empty graph.
+    pub fn open_read_only(path: &Path) -> Result<Self, GraphError> {
+        if !path.is_file() {
+            return Err(GraphError::Database(format!(
+                "sqlite: no graph file at {}",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(db)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(db)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     pub fn open_in_memory() -> Result<Self, GraphError> {
@@ -923,6 +945,81 @@ impl SqliteGraph {
             tx.commit()
         })?;
         self.counts()
+    }
+}
+
+impl SqliteGraph {
+    /// Every row of one store, in the shape [`SqliteGraph::import`] takes: memories by
+    /// file, facts by memory and text, triples in the order they were written (the
+    /// order `neighbors` answers in). Reads only.
+    pub fn export(&self, scope: &GraphScope) -> Result<crate::copy::CopySet, GraphError> {
+        self.with(|conn| {
+            let at = params![scope.tenant(), scope.slug()];
+            let memories = conn
+                .prepare(
+                    "SELECT file, name, description, body, source_mtime, sha,
+                            embedding_space, triple_version
+                     FROM memories WHERE tenant = ?1 AND slug = ?2 ORDER BY file",
+                )?
+                .query_map(at, |row| {
+                    Ok(ImportMemory {
+                        file: row.get(0)?,
+                        name: row.get(1)?,
+                        description: row.get(2)?,
+                        body: row.get(3)?,
+                        source_mtime: row.get(4)?,
+                        sha: row.get(5)?,
+                        embedding_space: row.get(6)?,
+                        triple_version: row.get(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let facts = conn
+                .prepare(
+                    "SELECT memory_file, text, legacy_name, subject, object, embedding,
+                            valid_until
+                     FROM facts WHERE tenant = ?1 AND slug = ?2 ORDER BY memory_file, text",
+                )?
+                .query_map(at, |row| {
+                    Ok(ImportFact {
+                        memory_file: row.get(0)?,
+                        text: row.get(1)?,
+                        legacy_name: row.get(2)?,
+                        subject: row.get(3)?,
+                        object: row.get(4)?,
+                        embedding: row
+                            .get::<_, Option<Vec<u8>>>(5)?
+                            .map(|bytes| embedding_from(&bytes)),
+                        valid_until: row.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let triples = conn
+                .prepare(
+                    "SELECT memory_file, key, subject, relation, object, confidence, temporal,
+                            status, valid_until
+                     FROM triples WHERE tenant = ?1 AND slug = ?2 ORDER BY id",
+                )?
+                .query_map(at, |row| {
+                    Ok(ImportTriple {
+                        memory_file: row.get(0)?,
+                        key: row.get(1)?,
+                        subject: row.get(2)?,
+                        relation: row.get(3)?,
+                        object: row.get(4)?,
+                        confidence: row.get::<_, Option<f64>>(5)?.unwrap_or_default(),
+                        temporal: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                        status: row.get(7)?,
+                        valid_until: row.get(8)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(crate::copy::CopySet {
+                memories,
+                facts,
+                triples,
+            })
+        })
     }
 }
 

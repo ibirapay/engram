@@ -129,6 +129,12 @@ add-on is a new row plus its code in the same PR, and the registry is closed at 
   in one request to the transaction endpoint), as each SQLite write is one transaction.
   Neighbours are returned in write order on both: SQLite by row id, Neo4j by a `seq` set at
   creation (milliseconds times 1000 plus the position in the write).
+- **Copying between add-ons** is `engram-graph-copy` over `engram_graph::copy`: a store is read
+  into plain rows (`CopySet`: `SqliteGraph::export` on a read-only file, `copy::read_neo4j`, or
+  `copy::read_graphiti`, which is store-driven and keeps only files whose current bytes an
+  episode ingested), written with `SqliteGraph::import` or `Neo4jGraph::import` (each replaces
+  the scope atomically), read back, and accepted only when both manifests (counts plus a SHA-256
+  of every row, sorted) are equal. No reader has a write statement (a test checks it).
 - **Loads, refuses with a hint.** A selected add-on that is unknown or not built in does not
   make the config unloadable. `connect` returns `GraphError::AddonUnavailable` carrying an
   operator hint; the graph leg of recall puts it in its leg status and the other legs still

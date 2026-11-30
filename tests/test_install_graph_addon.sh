@@ -58,7 +58,7 @@ if [[ "${STUB_CARGO_FAIL_GRAPHITI:-0}" == 1 && "$*" == *graphiti* ]]; then
   echo "error[E0000]: stub graphiti build failure" >&2; exit 101
 fi
 out="${CARGO_TARGET_DIR:?}/release"; mkdir -p "$out"
-for b in engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp \
+for b in engram-graph-copy engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp \
          engram-native-graph-sync engram-recall engram-recall-hook engram-wiki-index; do
   printf 'BUILT\n' > "$out/$b"; chmod 755 "$out/$b"
 done

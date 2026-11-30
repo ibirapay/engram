@@ -13,7 +13,6 @@ use engram_graph::{Capability, GraphClient, NativeTriple, RELATION_TAXONOMY, is_
 use engram_models::OpenAiCompatibleClient;
 use engram_store::load;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 /// See `engram-index`: "this configuration is not mine to serve".
@@ -256,16 +255,9 @@ fn files_to_keep(files: Vec<engram_store::FileStamp>) -> Option<Vec<String>> {
 }
 
 fn memory_sha(space: &str, memory: &engram_store::Memory) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "{space}\u{0}{}\u{0}{}\u{0}{}",
-                memory.name, memory.description, memory.body
-            )
-            .as_bytes()
-        )
-    )
+    // One definition for the sync and engram-graph-copy, so a memory the copy marks
+    // committed is one this finds current.
+    engram_graph::copy::memory_sha(space, &memory.name, &memory.description, &memory.body)
 }
 
 #[allow(clippy::too_many_arguments)]

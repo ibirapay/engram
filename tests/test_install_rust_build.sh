@@ -51,7 +51,7 @@ if [[ "${STUB_CARGO_RC:-0}" != 0 ]]; then
   exit "$STUB_CARGO_RC"
 fi
 out="${CARGO_TARGET_DIR:?}/release"; mkdir -p "$out"
-for b in engram-app engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp \
+for b in engram-app engram-graph-copy engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp \
          engram-native-graph-sync engram-recall engram-recall-hook engram-wiki-index; do
   printf 'BUILT\n' > "$out/$b"; chmod 755 "$out/$b"
 done

@@ -280,8 +280,37 @@ Local carries merged on top of upstream 1.9.2.
     must not compile and the feature must not change the dependency tree. A new opt-in workflow,
     `neo4j-live.yml`, runs the conformance suite against a Neo4j service and fails if a Neo4j test
     skipped.
-  - **Not here.** Copying between graphs (`engram-graph-copy`, planned). A Graphiti graph is not
-    read by this add-on (no `Engram*` nodes); that is the graphiti add-on.
+  - **Not here.** A Graphiti graph is not read by this add-on (no `Engram*` nodes); that is the
+    graphiti add-on. Copying between graphs is `engram-graph-copy` (next entry).
+
+- **`engram-graph-copy`: copy one store's graph between add-ons, verified, never writing the
+  source.** `--from graphiti|neo4j|sqlite --to neo4j|sqlite --slug S` (new binary, installed with
+  the others; writing to Neo4j needs the `neo4j` feature).
+  - **Verified by manifest.** Four counts plus a SHA-256 over every row, sorted, are computed on
+    what was read and on the destination read back; any difference fails. The destination's scope is
+    replaced (one SQLite transaction, one Neo4j request). Refused: a missing `--slug`, a slug of
+    another tenant, the same graph at both ends (Neo4j to Neo4j, or one SQLite file), an empty
+    source without `--allow-empty`, a missing source file (opened read-only, never created), and a
+    native read of a scope that is really a Graphiti graph.
+  - **From Graphiti, store-driven** (the 1.4 `--bootstrap-from-legacy` rules, moved into
+    `engram_graph::copy` with `verified_episode`, `valid_wins` and `redacted_fact`): only files
+    whose current bytes an episode of the tenant's group ingested, with that episode's facts; live
+    beats superseded; everything redacted; edited and never-ingested files listed. Graphiti's
+    embeddings only with `--keep-embeddings`; a memory is copied committed (the sync's own key,
+    now one function, `engram_graph::copy::memory_sha`) only when every fact kept a vector.
+    Entities, `LINKS_TO` and triples are not copied.
+  - **New library surface.** `SqliteGraph::open_read_only` and `SqliteGraph::export`,
+    `Neo4jGraph::import` (one transaction; `seq` follows the row order, so neighbour order
+    survives), `copy::read_neo4j` (through the memory, ordered as `neighbors` answers, fact count
+    checked), `copy::read_graphiti`, `CopySet::manifest`.
+  - **`engram-graph-to-sqlite`** refuses a scope with no native memory whose group holds Graphiti
+    episodes (it used to "succeed" with an empty copy) and names the `engram-graph-copy` command.
+  - **Tests.** In the conformance suite: SQLite to SQLite (manifest and every read equal, a second
+    copy replaces), the read-only source, sqlite to neo4j to sqlite (manifests equal at every hop,
+    every read equal on all three), and a Graphiti fixture (byte-identical episode only,
+    edited/never-ingested reported, live beats superseded, redaction, another group never read,
+    committed only when complete, and the Graphiti nodes unchanged afterwards). The binary's own
+    rules are tested over SQLite files (`crates/engram-app/tests/graph_copy_cli.rs`).
 
 - **`install.sh` builds the Rust binaries before it places any file, and a failed build stops
   the install.** It used to build after the engine was copied and only warn on failure, so a

@@ -286,7 +286,8 @@ on what was selected and where, because the fix is different:
 
 To keep an old Neo4j (`native`) graph where it is, select the neo4j add-on (see "The neo4j
 add-on" below). To move it to SQLite instead, run `engram-graph-to-sqlite` (read-only on Neo4j;
-it fails unless memories, facts, embedded facts and triples all match) and set
+it fails unless memories, facts, embedded facts and triples all match) or `engram-graph-copy
+--from neo4j --to sqlite` (verified row by row, see "Copying a graph") and set
 `addons.graph: sqlite` (or `graph.backend: sqlite`, the same thing). The `neo4j_*` keys are read
 by that command and by the neo4j and graphiti add-ons.
 
@@ -456,8 +457,61 @@ hosts share. It is the 1.4 `native` backend brought back as an add-on:
 | Not here | the Graphiti tools (`memory_search_facts` etc.): those are the graphiti add-on. A graph that Graphiti wrote is not read by this add-on (it has no `Engram*` nodes); select `graphiti` for it. |
 
 Switching between `sqlite` and `neo4j` copies nothing: the other graph starts as it is (empty on a
-new server) until the sync fills it. To carry the SQLite graph over, wait for `engram-graph-copy`
-(planned) or let the sync rebuild it.
+new server) until the sync fills it. To carry the graph over, copy it with `engram-graph-copy`
+(below), or let the sync rebuild it.
+
+### Copying a graph: `engram-graph-copy`
+
+```bash
+engram-graph-copy --from graphiti|neo4j|sqlite --to neo4j|sqlite --slug <store> [--tenant <t>]
+                  [--from-db PATH] [--to-db PATH] [--keep-embeddings] [--allow-empty]
+                  [--dry-run] [--json]
+```
+
+Copies one store's graph from one add-on to another, **never writing to the source**, and then
+proves the copy: it reads the destination back and compares a manifest (memories, facts, embedded
+facts, triples, and a SHA-256 over every row, sorted) with the source's. Any difference fails the
+command. `--slug` is required (a copy always names its store); the tenant is the slug's owner, as
+for every CLI, and a slug of another tenant is refused.
+
+| End | What it is |
+|---|---|
+| `sqlite` | `<engram home>/index/graph.db`, or `--from-db` / `--to-db`. A source file is opened read-only and must exist; a destination file is created if missing. SQLite to SQLite needs two different files. |
+| `neo4j` | engram's native model in the Neo4j the `graph.neo4j_*` keys name. Reading needs nothing; writing needs a build with the `neo4j` feature (otherwise refused with the rebuild hint). Neo4j to Neo4j is refused: copy through SQLite. |
+| `graphiti` | the same Neo4j read as a Graphiti graph (source only). See below. |
+
+The destination's scope is **replaced** in one transaction (SQLite) or one request (Neo4j), so a
+re-run is safe. A neighbour list keeps its order across a copy. The command refuses:
+
+- an empty source, unless `--allow-empty` (which then empties the destination's scope);
+- `--from neo4j` on a scope with no `EngramMemory` whose group holds Graphiti episodes ("this is a
+  Graphiti graph; copy it with --from graphiti"). `engram-graph-to-sqlite` now refuses the same
+  case instead of producing an empty copy;
+- a Neo4j fact read that does not add up to the fact count (a page cut short, or a graph changing
+  during the read).
+
+**From Graphiti.** The read is store-driven, with the 1.4 bootstrap's rules:
+
+- Only the store's files are considered, and a file is copied only when one of its tenant group's
+  episodes ingested **exactly its current bytes** (`Episodic.source_md`). An episode of an older
+  version never seeds it, so superseded facts from it never arrive. Edited files and files no
+  episode ingested are skipped and listed (`skipped.edited`, `skipped.not_ingested` in `--json`).
+- A copied memory gets that episode's facts (`RELATES_TO.fact`, with the endpoint names as
+  subject and object and the relation name as `legacy_name`). A superseded edge (`invalid_at` or
+  `expired_at`) is copied as history; when a claim exists both live and superseded, the live copy
+  wins. Graphiti's entities, `MENTIONS` and `LINKS_TO` are not copied, and its free-text relations
+  are not native triples, so a copied memory has none.
+- Everything is redacted as the native sync redacts (name, description, body, and each fact's
+  text, endpoints and relation name). A redacted fact loses its vector.
+- Graphiti's fact embeddings are carried only with `--keep-embeddings`, which is right only when
+  Graphiti's embedder is the model `embed:` names. A memory whose every fact kept its vector is
+  copied **committed** (the native sync's own freshness key, so the sync finds it current and does
+  not re-extract it); any other memory is copied without the marker and the sync re-extracts it
+  (and its triples) when it runs.
+
+Typical uses: `--from graphiti --to sqlite` to leave Graphiti, `--from sqlite --to neo4j` to share
+a graph, `--from neo4j --to sqlite` to come back (`engram-graph-to-sqlite` still does that one,
+checked by counts). Copying selects nothing: switch `addons.graph` yourself afterwards.
 
 ### The graphiti add-on
 
@@ -606,7 +660,8 @@ registry row, `install.sh` and the daemon each repeat.
 - `health` adds `neo4j: true|false` when graphiti is selected.
 
 **Not covered.** `engram-graph-to-sqlite` is never the answer for a Graphiti graph (it copies only
-native `Engram*` graphs). The installer does not edit an existing `engram.yaml`, an existing
+native `Engram*` graphs, and now refuses a Graphiti one); `engram-graph-copy --from graphiti` is
+(see "Copying a graph"). The installer does not edit an existing `engram.yaml`, an existing
 `~/.claude.json` or any Hermes profile. The opt-in live tests (`tests/test_graphiti_live.py`,
 `crates/engram-graph/tests/graphiti_live.rs`, workflow `graphiti-live.yml`) need a throwaway Neo4j
 named by `ENGRAM_TEST_NEO4J_HTTP` (plus `ENGRAM_TEST_NEO4J_PASSWORD`); they skip without it and

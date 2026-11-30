@@ -1486,7 +1486,7 @@ warn_atlas_units(){
 # cutover, so a missing Rust toolchain never turns an update into an outage.
 if [[ "$RUST_BUILT" == 1 ]]; then
   mkdir -p "$CLAUDE/rust"
-  for rust_bin in engram-app engram-embed engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall engram-recall-hook engram-wiki-index; do
+  for rust_bin in engram-app engram-embed engram-graph-copy engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall engram-recall-hook engram-wiki-index; do
     # engram-embed only when THIS run built it: a target/release/engram-embed left by an
     # earlier default-feature build is stale. An already-installed copy is never deleted.
     [[ "$rust_bin" == engram-embed && "$EMBED_BUILT" != 1 ]] && continue

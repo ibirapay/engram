@@ -261,6 +261,59 @@ OPTIONAL MATCH (m)-[:HAS_FACT]->(f:EngramFact) \
 OPTIONAL MATCH (m)-[:HAS_TRIPLE]->(t:EngramTriple) \
 DETACH DELETE f, t, m";
 
+// ---- the copy's bulk load (`Neo4jGraph::import`) --------------------------------
+
+/// Replace a scope: its triples, facts and memories go first, orphans included
+/// (anything carrying the scope's tenant and slug), so nothing of the old graph
+/// survives under the new one.
+const IMPORT_CLEAR: [&str; 3] = [
+    "MATCH (t:EngramTriple {tenant: $tenant, slug: $slug}) DETACH DELETE t",
+    "MATCH (f:EngramFact {tenant: $tenant, slug: $slug}) DETACH DELETE f",
+    "MATCH (m:EngramMemory {tenant: $tenant, slug: $slug}) DETACH DELETE m",
+];
+
+/// A memory with a commit marker gets a sync time, as the sync writes it.
+const IMPORT_MEMORIES: &str = "\
+UNWIND $rows AS row \
+CREATE (m:EngramMemory {tenant: $tenant, slug: $slug, file: row.file}) \
+SET m.name = row.name, m.description = row.description, m.body = row.body, \
+    m.source_mtime = row.source_mtime, m.sha = row.sha, \
+    m.embedding_space = row.embedding_space, m.native_triple_version = row.triple_version, \
+    m.native_triples_synced_at = CASE WHEN row.sha IS NULL THEN null ELSE datetime() END, \
+    m.updated_at = datetime()";
+
+const IMPORT_FACTS: &str = "\
+UNWIND $rows AS row \
+MATCH (m:EngramMemory {tenant: $tenant, slug: $slug, file: row.memory_file}) \
+CREATE (f:EngramFact {tenant: $tenant, slug: $slug, memory_file: row.memory_file, \
+                      text: row.text}) \
+SET f.legacy_name = row.legacy_name, f.subject = row.subject, f.object = row.object, \
+    f.embedding = row.embedding, \
+    f.embedding_updated_at = CASE WHEN row.embedding IS NULL THEN null ELSE datetime() END, \
+    f.valid_until = CASE WHEN row.valid_until IS NULL THEN null \
+                         ELSE datetime({epochSeconds: row.valid_until}) END, \
+    f.valid_from = datetime(), f.created_at = datetime(), f.updated_at = datetime() \
+CREATE (m)-[:HAS_FACT]->(f)";
+
+/// `seq` follows the order the rows are given in, which is the order `neighbors`
+/// then answers in.
+const IMPORT_TRIPLES: &str = "\
+UNWIND $rows AS row \
+MATCH (m:EngramMemory {tenant: $tenant, slug: $slug, file: row.memory_file}) \
+CREATE (t:EngramTriple {tenant: $tenant, slug: $slug, memory_file: row.memory_file, \
+                        key: row.key}) \
+SET t.subject = row.subject, t.relation = row.relation, t.object = row.object, \
+    t.confidence = row.confidence, t.temporal = row.temporal, t.status = row.status, \
+    t.valid_until = CASE WHEN row.valid_until IS NULL THEN null \
+                         ELSE datetime({epochSeconds: row.valid_until}) END, \
+    t.seq = $base + row.ordinal, \
+    t.valid_from = datetime(), t.created_at = datetime(), t.updated_at = datetime() \
+CREATE (m)-[:HAS_TRIPLE]->(t)";
+
+/// Rows per statement of the bulk load: a statement's parameters are one JSON
+/// document, and a page of facts with their vectors is already megabytes.
+const IMPORT_CHUNK: usize = 500;
+
 /// Every statement this backend sends that reads or writes a store. Each one is
 /// bound to `$tenant` AND `$slug` (checked by a test), so none can reach another
 /// store.
@@ -290,6 +343,12 @@ const SCOPED_STATEMENTS: &[&str] = &[
     APPLY_SUPERSESSION,
     MARK_MEMORY_CURRENT,
     PRUNE_MISSING,
+    IMPORT_CLEAR[0],
+    IMPORT_CLEAR[1],
+    IMPORT_CLEAR[2],
+    IMPORT_MEMORIES,
+    IMPORT_FACTS,
+    IMPORT_TRIPLES,
 ];
 
 // ---- row access ---------------------------------------------------------------
@@ -393,6 +452,68 @@ impl Neo4jGraph {
             self.write.rows(statement, json!({})).await?;
         }
         Ok(())
+    }
+
+    /// Replace one scope with `set` (as `SqliteGraph::import` does), in ONE
+    /// transaction: either the whole copy commits or the scope is left as it was.
+    /// Rows are sent in chunks of [`IMPORT_CHUNK`] statements within it. A fact or
+    /// triple whose memory is not in the set is not written.
+    ///
+    /// The caller verifies the result by reading the scope back
+    /// ([`crate::copy::read_neo4j`]) and comparing manifests.
+    pub async fn import(&self, scope: &GraphScope, set: &crate::copy::CopySet) -> GraphResult<()> {
+        self.ensure_schema().await?;
+        let mut statements: Vec<(&str, Value)> = IMPORT_CLEAR
+            .iter()
+            .map(|statement| (*statement, with_scope(scope, json!({}))))
+            .collect();
+        let memories: Vec<Value> = set
+            .memories
+            .iter()
+            .map(|m| {
+                json!({"file": m.file, "name": m.name, "description": m.description,
+                    "body": m.body, "source_mtime": m.source_mtime, "sha": m.sha,
+                    "embedding_space": m.embedding_space, "triple_version": m.triple_version})
+            })
+            .collect();
+        let facts: Vec<Value> = set
+            .facts
+            .iter()
+            .map(|f| {
+                json!({"memory_file": f.memory_file, "text": f.text,
+                    "legacy_name": f.legacy_name, "subject": f.subject, "object": f.object,
+                    "embedding": f.embedding, "valid_until": f.valid_until})
+            })
+            .collect();
+        let triples: Vec<Value> = set
+            .triples
+            .iter()
+            .enumerate()
+            .map(|(ordinal, t)| {
+                json!({"memory_file": t.memory_file, "key": t.key, "subject": t.subject,
+                    "relation": t.relation, "object": t.object, "confidence": t.confidence,
+                    "temporal": t.temporal, "status": t.status, "valid_until": t.valid_until,
+                    "ordinal": ordinal})
+            })
+            .collect();
+        for chunk in memories.chunks(IMPORT_CHUNK) {
+            statements.push((IMPORT_MEMORIES, with_scope(scope, json!({"rows": chunk}))));
+        }
+        for chunk in facts.chunks(IMPORT_CHUNK) {
+            statements.push((IMPORT_FACTS, with_scope(scope, json!({"rows": chunk}))));
+        }
+        // The same base for every chunk, so `seq` is the row's position in `set`.
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|age| i64::try_from(age.as_millis()).unwrap_or(i64::MAX / 2) * 1000)
+            .unwrap_or_default();
+        for chunk in triples.chunks(IMPORT_CHUNK) {
+            statements.push((
+                IMPORT_TRIPLES,
+                with_scope(scope, json!({"rows": chunk, "base": base})),
+            ));
+        }
+        self.write_all(&statements).await
     }
 
     async fn read_rows(&self, statement: &str, params: Value) -> GraphResult<Vec<Vec<Value>>> {

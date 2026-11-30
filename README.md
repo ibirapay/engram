@@ -350,9 +350,11 @@ An install that still has a 1.4 **native** Neo4j graph can keep it where it is: 
 **neo4j add-on** (`addons.graph: neo4j`; `graph.backend: native` is the same), which reads that
 graph as it is.
 
-An install that already has a **Graphiti** graph does not copy it: `engram-graph-to-sqlite` handles
-only the older native `Engram*` Neo4j graphs and would leave an empty SQLite copy of a Graphiti one.
-Select the opt-in **graphiti add-on** instead (`addons.graph: graphiti`, built with the `graphiti`
+An install that already has a **Graphiti** graph has two choices. To leave Graphiti, copy it with
+`engram-graph-copy --from graphiti --to sqlite --slug <store>` (store-driven: only memories whose
+file is byte-identical to what Graphiti ingested are copied, with their facts; the rest is listed
+and left for the native sync). `engram-graph-to-sqlite` handles only native `Engram*` graphs and
+refuses a Graphiti one. To keep it, select the opt-in **graphiti add-on** (`addons.graph: graphiti`, built with the `graphiti`
 Cargo feature, which `install.sh` turns on for you). Neo4j stays the store; Rust reads it for the
 prompt hook, a Python child in the add-on venv serves full recall, and the daemon runs the Python
 writer (plus its `reconcile` report, and an `export` report that is off unless you set `daemon.graphiti_export: true`: it writes a verbatim git-versioned copy of the memories under `~/.claude/graph/export/`). Graphiti recall fails closed and keeps its own

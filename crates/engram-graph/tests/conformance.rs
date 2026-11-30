@@ -1189,7 +1189,63 @@ mod sqlite {
     }
 
     scenarios!(sqlite_leg);
+
+    /// `engram-graph-copy`'s SQLite ends: a store exported and imported elsewhere
+    /// has its source's manifest and answers every read the same.
+    #[tokio::test]
+    async fn a_copy_reads_like_its_source_and_has_its_manifest() {
+        let at = Scopes::new("t");
+        let source = SqliteGraph::open_in_memory().unwrap();
+        generated_store(&source, &at).await;
+        let copy = SqliteGraph::open_in_memory().unwrap();
+        for slug in GENERATED_SLUGS {
+            let scope = at.slug(slug);
+            let set = source.export(&scope).unwrap().normalized();
+            copy.import(&scope, &set.memories, &set.facts, &set.triples)
+                .unwrap();
+            assert_eq!(copy.export(&scope).unwrap().manifest(), set.manifest());
+        }
+        assert_eq!(every_read(&source, &at).await, every_read(&copy, &at).await);
+        let main = source.export(&at.main()).unwrap().manifest();
+        assert!(main.triples > 0 && main.facts_embedded > 0, "{main:?}");
+        // Copying again replaces the scope; it does not add to it.
+        let set = source.export(&at.main()).unwrap();
+        copy.import(&at.main(), &set.memories, &set.facts, &set.triples)
+            .unwrap();
+        assert_eq!(copy.export(&at.main()).unwrap().manifest(), main);
+    }
+
+    /// A source graph file is read without being written, and a missing one is an
+    /// error, not a new empty graph.
+    #[tokio::test]
+    async fn a_source_file_is_opened_read_only() {
+        let dir = std::env::temp_dir().join(format!("engram-copy-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("graph.db");
+        let at = Scopes::new("t");
+        {
+            let graph = SqliteGraph::open(&path).unwrap();
+            generated_store(&graph, &at).await;
+        }
+        let before = std::fs::read(&path).unwrap();
+        let graph = SqliteGraph::open_read_only(&path).unwrap();
+        assert!(graph.export(&at.main()).unwrap().manifest().memories > 0);
+        assert!(
+            graph
+                .upsert_memory(&at.main(), "x.md", "x", "", "", 1)
+                .is_err()
+        );
+        drop(graph);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let missing = dir.join("missing.db");
+        assert!(SqliteGraph::open_read_only(&missing).is_err());
+        assert!(!missing.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
+
+/// The stores `generated_store` writes.
+const GENERATED_SLUGS: [&str; 3] = ["s", "outro", "vazio"];
 
 #[cfg(feature = "neo4j")]
 #[path = "common/live_guard.rs"]
@@ -1384,5 +1440,229 @@ mod neo4j {
             )
             .await
             .unwrap();
+    }
+
+    /// sqlite -> neo4j -> sqlite: every hop has the first one's manifest, and the
+    /// Neo4j copy answers every read as its SQLite source does (neighbour order
+    /// included, through `seq`).
+    #[tokio::test]
+    async fn a_copy_round_trips_through_neo4j() {
+        let Some(cypher) = server() else {
+            eprintln!("skip: ENGRAM_TEST_NEO4J_HTTP is not set");
+            return;
+        };
+        let tenant = tenant("a_copy_round_trips_through_neo4j");
+        clean(&cypher, &tenant).await;
+        let at = Scopes::new(&tenant);
+        let lite = SqliteGraph::open_in_memory().unwrap();
+        generated_store(&lite, &at).await;
+        let neo = graph(&cypher);
+        let back = SqliteGraph::open_in_memory().unwrap();
+        for slug in GENERATED_SLUGS {
+            let scope = at.slug(slug);
+            let set = lite.export(&scope).unwrap().normalized();
+            let manifest = set.manifest();
+            neo.import(&scope, &set).await.unwrap();
+            let read = engram_graph::copy::read_neo4j(&cypher, &scope)
+                .await
+                .unwrap();
+            assert_eq!(read.manifest(), manifest, "{slug}");
+            back.import(&scope, &read.memories, &read.facts, &read.triples)
+                .unwrap();
+            assert_eq!(back.export(&scope).unwrap().manifest(), manifest, "{slug}");
+        }
+        let expected = every_read(&lite, &at).await;
+        assert_eq!(every_read(&neo, &at).await, expected);
+        assert_eq!(every_read(&back, &at).await, expected);
+        // A second copy replaces the scope.
+        let set = lite.export(&at.main()).unwrap();
+        neo.import(&at.main(), &set).await.unwrap();
+        let read = engram_graph::copy::read_neo4j(&cypher, &at.main())
+            .await
+            .unwrap();
+        assert_eq!(read.manifest(), set.manifest());
+        clean(&cypher, &tenant).await;
+    }
+
+    async fn clean_groups(cypher: &CypherHttp, tenant: &str) {
+        cypher
+            .rows(
+                "MATCH (n) WHERE n.group_id IN [$tenant, $tenant + '-u'] DETACH DELETE n",
+                serde_json::json!({ "tenant": tenant }),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn store_file(file: &str, bytes: &str) -> engram_graph::copy::StoreFile {
+        engram_graph::copy::StoreFile {
+            file: file.into(),
+            bytes: bytes.as_bytes().to_vec(),
+            name: format!("name of {file}"),
+            description: "desc".into(),
+            body: bytes.into(),
+            source_mtime: Some(7),
+        }
+    }
+
+    /// A Graphiti graph is copied store-driven: only the episode that ingested a
+    /// file's current bytes seeds it, its facts only, live beating superseded,
+    /// secrets redacted; edited and never-ingested files are reported; another
+    /// group is never read; and the source is not written.
+    #[tokio::test]
+    async fn a_graphiti_graph_is_copied_store_driven() {
+        use engram_graph::copy::{GraphitiOptions, memory_sha, read_graphiti, read_neo4j};
+        let Some(cypher) = server() else {
+            eprintln!("skip: ENGRAM_TEST_NEO4J_HTTP is not set");
+            return;
+        };
+        let tenant = tenant("a_graphiti_graph_is_copied_store_driven");
+        clean(&cypher, &tenant).await;
+        clean_groups(&cypher, &tenant).await;
+        cypher
+            .transaction(&[(
+                "CREATE (:Episodic {group_id: $t, uuid: 'ep-a1', file: 'a.md', source_md: 'A v1'}) \
+                 CREATE (:Episodic {group_id: $t, uuid: 'ep-a2', file: 'a.md', source_md: 'A v2'}) \
+                 CREATE (:Episodic {group_id: $t, uuid: 'ep-b1', file: 'b.md', source_md: 'B v1'}) \
+                 CREATE (:Episodic {group_id: $t, uuid: 'ep-d1', file: 'd.md', source_md: 'D'}) \
+                 CREATE (:Episodic {group_id: $u, uuid: 'ep-x', file: 'a.md', source_md: 'A v2'}) \
+                 CREATE (g:Entity {group_id: $t, name: 'Gateway'}) \
+                 CREATE (n:Entity {group_id: $t, name: 'Unbound'}) \
+                 CREATE (b:Entity {group_id: $t, name: 'bind'}) \
+                 CREATE (svc:Entity {group_id: $t, name: 'svc'}) \
+                 CREATE (gx:Entity {group_id: $u, name: 'Gateway'}) \
+                 CREATE (nx:Entity {group_id: $u, name: 'Unbound'}) \
+                 CREATE (g)-[:RELATES_TO {group_id: $t, name: 'RESOLVES_VIA', \
+                   fact: 'gateway resolves via unbound', episodes: ['ep-a2'], \
+                   fact_embedding: [1.0, 0.0]}]->(n) \
+                 CREATE (g)-[:RELATES_TO {group_id: $t, name: 'RESOLVES_VIA', \
+                   fact: 'gateway resolves via unbound', episodes: ['ep-a2'], \
+                   fact_embedding: [0.5, 0.5], invalid_at: datetime('2026-01-01T00:00:00Z')}]->(n) \
+                 CREATE (g)-[:RELATES_TO {group_id: $t, name: 'USED', fact: 'gateway used bind', \
+                   episodes: ['ep-a2'], fact_embedding: [0.0, 1.0], \
+                   expired_at: datetime('2026-01-01T00:00:00Z')}]->(b) \
+                 CREATE (g)-[:RELATES_TO {group_id: $t, name: 'OLD', fact: 'old fact from v1', \
+                   episodes: ['ep-a1'], fact_embedding: [1.0, 1.0]}]->(n) \
+                 CREATE (svc)-[:RELATES_TO {group_id: $t, name: 'USES', \
+                   fact: 'svc uses api_key=sk-proj-abcdefghijklmnopqrstuvwxyz1234', \
+                   episodes: ['ep-a2'], fact_embedding: [1.0, 0.0]}]->(n) \
+                 CREATE (g)-[:RELATES_TO {group_id: $t, name: 'B', fact: 'b fact', \
+                   episodes: ['ep-b1'], fact_embedding: [1.0, 0.0]}]->(n) \
+                 CREATE (g)-[:RELATES_TO {group_id: $t, name: 'D', fact: 'd fact', \
+                   episodes: ['ep-d1'], fact_embedding: [0.0, 1.0]}]->(n) \
+                 CREATE (gx)-[:RELATES_TO {group_id: $u, name: 'X', fact: 'foreign fact', \
+                   episodes: ['ep-x'], fact_embedding: [1.0, 0.0]}]->(nx)",
+                serde_json::json!({ "t": tenant, "u": format!("{tenant}-u") }),
+            )])
+            .await
+            .unwrap();
+        let source_shape = "MATCH (n) WHERE n.group_id IN [$t, $t + '-u'] \
+             OPTIONAL MATCH (n)-[r]->() RETURN count(DISTINCT n), count(r)";
+        let before = cypher
+            .rows(source_shape, serde_json::json!({ "t": tenant }))
+            .await
+            .unwrap();
+        let scope = GraphScope::unchecked(tenant.clone(), "s");
+        let files = [
+            store_file("a.md", "A v2"),
+            store_file("b.md", "B v2 edited"),
+            store_file("c.md", "C"),
+            store_file("d.md", "D"),
+        ];
+
+        // A native read of a Graphiti-only scope refuses instead of copying nothing.
+        let refusal = read_neo4j(&cypher, &scope).await.err().unwrap().to_string();
+        assert!(refusal.contains("--from graphiti"), "{refusal}");
+
+        let plain = read_graphiti(
+            &cypher,
+            &scope,
+            &files,
+            &GraphitiOptions {
+                space: "space".into(),
+                keep_embeddings: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain.edited, vec!["b.md"]);
+        assert_eq!(plain.not_ingested, vec!["c.md"]);
+        assert_eq!(plain.redacted, 1);
+        assert_eq!(plain.committed, 0);
+        let files_copied: Vec<&str> = plain.set.memories.iter().map(|m| m.file.as_str()).collect();
+        assert_eq!(files_copied, vec!["a.md", "d.md"]);
+        assert!(plain.set.memories.iter().all(|m| m.sha.is_none()));
+        assert!(plain.set.facts.iter().all(|f| f.embedding.is_none()));
+        assert!(plain.set.triples.is_empty());
+        let facts: Vec<(&str, &str, Option<i64>)> = plain
+            .set
+            .facts
+            .iter()
+            .map(|f| (f.memory_file.as_str(), f.text.as_str(), f.valid_until))
+            .collect();
+        assert_eq!(facts.len(), 4, "{facts:?}");
+        assert!(facts.contains(&("a.md", "gateway resolves via unbound", None)));
+        assert!(facts.contains(&("a.md", "gateway used bind", Some(1_767_225_600))));
+        assert!(facts.contains(&("d.md", "d fact", None)));
+        assert!(!format!("{facts:?}").contains("sk-proj-"));
+        assert!(!format!("{facts:?}").contains("old fact"));
+        assert!(!format!("{facts:?}").contains("foreign"));
+        let resolves = plain
+            .set
+            .facts
+            .iter()
+            .find(|f| f.text == "gateway resolves via unbound")
+            .unwrap();
+        assert_eq!(resolves.subject.as_deref(), Some("Gateway"));
+        assert_eq!(resolves.object.as_deref(), Some("Unbound"));
+        assert_eq!(resolves.legacy_name.as_deref(), Some("RESOLVES_VIA"));
+
+        let kept = read_graphiti(
+            &cypher,
+            &scope,
+            &files,
+            &GraphitiOptions {
+                space: "space".into(),
+                keep_embeddings: true,
+            },
+        )
+        .await
+        .unwrap();
+        // a.md has a redacted fact without a vector: left for re-extraction. d.md is
+        // complete: committed with the sync's own key.
+        assert_eq!(kept.committed, 1);
+        let a = kept.set.memories.iter().find(|m| m.file == "a.md").unwrap();
+        let d = kept.set.memories.iter().find(|m| m.file == "d.md").unwrap();
+        assert!(a.sha.is_none());
+        assert_eq!(
+            d.sha.as_deref(),
+            Some(memory_sha("space", "name of d.md", "desc", "D").as_str())
+        );
+        assert_eq!(d.triple_version, Some(2));
+        let resolves = kept
+            .set
+            .facts
+            .iter()
+            .find(|f| f.text == "gateway resolves via unbound")
+            .unwrap();
+        assert_eq!(resolves.embedding.as_deref(), Some(&[1.0f32, 0.0][..]));
+
+        // graphiti -> neo4j on the same server: the labels are disjoint.
+        let neo = graph(&cypher);
+        neo.import(&scope, &kept.set).await.unwrap();
+        let copied = read_neo4j(&cypher, &scope).await.unwrap();
+        assert_eq!(copied.manifest(), kept.set.manifest());
+        assert!(
+            neo.memory_is_current(&scope, "d.md", d.sha.as_deref().unwrap(), "space")
+                .await
+                .unwrap()
+        );
+        let after = cypher
+            .rows(source_shape, serde_json::json!({ "t": tenant }))
+            .await
+            .unwrap();
+        assert_eq!(before, after, "the Graphiti source was written");
+        clean(&cypher, &tenant).await;
+        clean_groups(&cypher, &tenant).await;
     }
 }
