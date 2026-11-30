@@ -187,7 +187,9 @@ add-on's own: Rust reads, Python writes.
   disables the keyword and vector legs, takes Graphiti's own order from the Python child (no RRF) and
   fails closed if the child fails. The child runs in the add-on venv (`ENGRAM_GRAPH_PYTHON`, no
   `python3` fallback), under the recall deadline, and its reply must carry `contract: 1`
-  (`check_contract`), so scripts and binary that disagree are refused instead of half parsed. The fast
+  (`check_contract`), so scripts and binary that disagree are refused instead of half parsed. With
+  `recall.graphiti_fuse` the child's order is instead one RRF voter beside the keyword and vector legs,
+  and a failed child degrades to them (reported in `legs.graph`). The fast
   path is the native read, behind a tenant-scope guard (untenanted, only the pinned store is served).
   A `RecallEnv` carries everything the mode reads from the process (selection, pinned store, paths) so
   tests drive it without touching the environment.

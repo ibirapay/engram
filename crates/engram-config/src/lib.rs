@@ -367,6 +367,16 @@ pub struct Recall {
     pub hybrid: Hybrid,
     #[serde(default)]
     pub inject: Inject,
+    /// With the Graphiti add-on, fuse Graphiti's ranking with the keyword and vector
+    /// legs (RRF, `hybrid.weights`) instead of returning Graphiti's order alone.
+    ///
+    /// Graphiti only knows a memory once its episode is extracted (~40 s each, capped
+    /// per daemon run), so a new or edited memory is invisible to Graphiti-only recall
+    /// until then. Fused, the local legs find it meanwhile, and a failed Graphiti leg
+    /// degrades to the local legs (reported in `legs.graph`) instead of failing the
+    /// recall. Off by default: the add-on's documented contract is Graphiti's order.
+    #[serde(default)]
+    pub graphiti_fuse: bool,
 }
 
 impl Default for Recall {
@@ -376,6 +386,7 @@ impl Default for Recall {
             timeout_ms: default_recall_timeout_ms(),
             hybrid: Hybrid::default(),
             inject: Inject::default(),
+            graphiti_fuse: false,
         }
     }
 }
@@ -403,6 +414,45 @@ pub struct Inject {
     pub max_facts: usize,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Relevance floor for injected memories: the cosine similarity between the
+    /// prompt and the memory, from the vector leg the hook already runs. `0` (the
+    /// default) turns the floor off. RRF fuses by rank only, so without a floor the
+    /// hook injects `k` memories on nearly every prompt, related or not.
+    #[serde(default)]
+    pub min_cosine: f64,
+    /// What the floor does: `shadow` (default) logs what it would drop to
+    /// `logs/rust-recall-inject/floor.jsonl` and injects as before; `enforce` drops
+    /// those memories (and logs). A memory whose score is unknown (the vector leg
+    /// failed or timed out, or it is not indexed yet) is always kept.
+    ///
+    /// A string, read through [`Inject::floor`]: an enum would make a typo here a
+    /// deserialization error, and an unloadable config turns the whole hook off.
+    #[serde(default)]
+    pub floor_mode: String,
+}
+
+/// `recall.inject.floor_mode`, resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloorMode {
+    Shadow,
+    Enforce,
+}
+
+impl Inject {
+    /// The relevance floor, when one is configured: `min_cosine` strictly between 0
+    /// and 1 (anything else, including a percentage typed as `45`, is off rather
+    /// than a floor that drops everything), and the mode, where only the exact word
+    /// `enforce` enforces.
+    pub fn floor(&self) -> Option<(f64, FloorMode)> {
+        let floor = self.min_cosine;
+        (floor > 0.0 && floor < 1.0).then(|| {
+            let mode = match self.floor_mode.trim() {
+                "enforce" => FloorMode::Enforce,
+                _ => FloorMode::Shadow,
+            };
+            (floor, mode)
+        })
+    }
 }
 
 fn default_true() -> bool {
@@ -516,6 +566,8 @@ impl Default for Inject {
             k: default_inject_k(),
             max_facts: default_max_facts(),
             timeout_ms: default_timeout_ms(),
+            min_cosine: 0.0,
+            floor_mode: String::new(),
         }
     }
 }
@@ -1349,6 +1401,44 @@ mod tests {
         assert!(config.recall.inject.enabled);
         assert_eq!(config.recall.inject.timeout_ms, 2500);
         assert_eq!(config.recall.inject.k, 4);
+    }
+
+    #[test]
+    fn the_injection_floor_is_off_unless_a_sane_cosine_is_set() {
+        let floor = |yaml: &str| {
+            serde_yaml::from_str::<Config>(yaml)
+                .unwrap()
+                .recall
+                .inject
+                .floor()
+        };
+        assert_eq!(floor("backend: ollama\n"), None);
+        for off in ["0", "-0.2", "1", "45"] {
+            assert_eq!(
+                floor(&format!("recall: {{inject: {{min_cosine: {off}}}}}\n")),
+                None,
+                "{off}"
+            );
+        }
+        assert_eq!(
+            floor("recall: {inject: {min_cosine: 0.45}}\n"),
+            Some((0.45, FloorMode::Shadow))
+        );
+        assert_eq!(
+            floor("recall: {inject: {min_cosine: 0.45, floor_mode: enforce}}\n"),
+            Some((0.45, FloorMode::Enforce))
+        );
+        // A typo is shadow, not an unloadable config.
+        assert_eq!(
+            floor("recall: {inject: {min_cosine: 0.45, floor_mode: enforced}}\n"),
+            Some((0.45, FloorMode::Shadow))
+        );
+        assert!(
+            !serde_yaml::from_str::<Config>("backend: ollama\n")
+                .unwrap()
+                .recall
+                .graphiti_fuse
+        );
     }
 
     fn from_yaml(yaml: &str) -> Config {

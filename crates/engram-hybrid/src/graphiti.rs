@@ -208,12 +208,11 @@ fn is_named_tenant(scope: &GraphScope) -> bool {
 #[cfg(test)]
 pub(crate) mod fake {
     use super::GraphitiPaths;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     /// A fixture `<graph dir>` standing in for the add-on: `memory_graph_recall.py`
-    /// is the given script, and `venv/bin/python` is a shim that runs it under the
-    /// box's `python3`, so the leg is driven through the same argv it uses for real.
+    /// is the given script, and `venv/bin/python` is a symlink to the box's `python3`,
+    /// so the leg is driven through the same argv it uses for real.
     pub(crate) struct FakeGraphiti {
         pub(crate) dir: PathBuf,
         pub(crate) paths: GraphitiPaths,
@@ -223,9 +222,12 @@ pub(crate) mod fake {
         pub(crate) fn new(name: &str, script: &str) -> Self {
             let dir = Self::dir(name);
             std::fs::create_dir_all(dir.join("venv/bin")).unwrap();
+            // A symlink to the `python3` on PATH, not a `#!/bin/sh` shim: a shim is
+            // written and then executed, and a test on another thread that forks in
+            // between briefly holds the write fd, so the exec fails with ETXTBSY
+            // ("Text file busy"). A symlink is never open for writing.
             let python = dir.join("venv/bin/python");
-            std::fs::write(&python, "#!/bin/sh\nexec python3 \"$@\"\n").unwrap();
-            std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(Self::python3_on_path(), &python).unwrap();
             let script_path = dir.join("memory_graph_recall.py");
             std::fs::write(&script_path, script).unwrap();
             Self {
@@ -235,6 +237,16 @@ pub(crate) mod fake {
                     script: script_path,
                 },
             }
+        }
+
+        /// The first `python3` on PATH (what the shim used to `exec`).
+        fn python3_on_path() -> PathBuf {
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths)
+                .map(|dir| dir.join("python3"))
+                .find(|candidate| candidate.is_file())
+                .expect("python3 on PATH")
         }
 
         /// The script exists but there is no venv.

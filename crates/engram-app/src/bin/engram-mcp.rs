@@ -88,6 +88,7 @@ async fn main() {
             wiki: false,
             graphiti: false,
             neo4j: false,
+            fused: false,
         });
     let default_slug = args.slug.clone().unwrap_or(derived);
     let stdin = std::io::stdin();
@@ -151,6 +152,9 @@ struct Listing {
     graphiti: bool,
     /// The Neo4j add-on is the graph leg: selected and built in.
     neo4j: bool,
+    /// With `graphiti`: `recall.graphiti_fuse` makes Graphiti's ranking one voter
+    /// among the local legs instead of the whole answer.
+    fused: bool,
 }
 
 /// `memory_recall` as upstream 1.9.2 describes it: every leg runs and is fused.
@@ -166,6 +170,11 @@ const RECALL_DESCRIPTION_NEO4J: &str =
 /// returned (`engram_hybrid`'s `graphiti_mode`).
 const RECALL_DESCRIPTION_GRAPHITI: &str = "Primary memory recall. Uses the configured graph backend; Graphiti compatibility preserves Graphiti ordering exactly.";
 
+/// The Graphiti add-on with `recall.graphiti_fuse`: Graphiti's ranking is fused with
+/// the local legs, so the exact-order claim above would be false.
+const RECALL_DESCRIPTION_GRAPHITI_FUSED: &str =
+    "Primary memory recall: keyword index, vector search and the Graphiti graph, fused.";
+
 /// The listing `config` calls for, for the tenant this process resolved at startup.
 /// The wiki is listed exactly where [`engram_tenant::Tenant::wiki_gate`] would serve it.
 fn listing(config: &engram_config::Config, tenant: &engram_tenant::Tenant) -> Listing {
@@ -177,6 +186,7 @@ fn listing(config: &engram_config::Config, tenant: &engram_tenant::Tenant) -> Li
         ),
         neo4j: engram_addons::GraphAddon::Neo4j.is_compiled()
             && config.graph_selection().addon == Ok(engram_addons::GraphAddon::Neo4j),
+        fused: config.recall.graphiti_fuse,
     }
 }
 
@@ -211,7 +221,9 @@ fn wiki_gate(config: &Path, tenant: &engram_tenant::Tenant) -> Result<(), String
 /// lacks): upstream removed the wiki tools until a host has a vault. A
 /// Graphiti install with a vault lists exactly what `pre-2.0-local` listed.
 fn tool_list(listing: Listing) -> Value {
-    let recall = if listing.graphiti {
+    let recall = if listing.graphiti && listing.fused {
+        RECALL_DESCRIPTION_GRAPHITI_FUSED
+    } else if listing.graphiti {
         RECALL_DESCRIPTION_GRAPHITI
     } else if listing.neo4j {
         RECALL_DESCRIPTION_NEO4J
@@ -429,22 +441,45 @@ mod tests {
         wiki: false,
         graphiti: false,
         neo4j: false,
+        fused: false,
     };
     const ON: Listing = Listing {
         wiki: true,
         graphiti: false,
         neo4j: false,
+        fused: false,
     };
     const GRAPHITI: Listing = Listing {
         wiki: false,
         graphiti: true,
         neo4j: false,
+        fused: false,
     };
     const GRAPHITI_WITH_WIKI: Listing = Listing {
         wiki: true,
         graphiti: true,
         neo4j: false,
+        fused: false,
     };
+
+    /// A fused Graphiti install says it fuses; nothing else in the list changes.
+    #[test]
+    fn a_fused_graphiti_install_describes_the_fusion() {
+        let fused = Listing {
+            fused: true,
+            ..GRAPHITI
+        };
+        let listed = tool_list(fused);
+        assert_eq!(
+            listed["tools"][0]["description"],
+            json!(RECALL_DESCRIPTION_GRAPHITI_FUSED)
+        );
+        let mut expected = tool_list(GRAPHITI);
+        expected["tools"][0]["description"] = json!(RECALL_DESCRIPTION_GRAPHITI_FUSED);
+        assert_eq!(listed, expected);
+        // `fused` means nothing without Graphiti.
+        assert_eq!(tool_list(Listing { fused: true, ..OFF }), tool_list(OFF));
+    }
 
     /// A Neo4j install says its graph is Neo4j; nothing else in the list changes.
     #[test]
@@ -453,6 +488,7 @@ mod tests {
             wiki: false,
             graphiti: false,
             neo4j: true,
+            fused: false,
         };
         let listed = tool_list(neo4j);
         assert_eq!(

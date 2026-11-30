@@ -44,6 +44,16 @@ pub struct ResultItem {
     /// away the attribution: a caller could see twelve facts and not know which
     /// memory any of them came from.
     pub facts: Vec<String>,
+    /// Cosine similarity between the query and this memory, when the vector leg
+    /// scored it (it keeps scores for a wider window than the files that vote).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cosine: Option<f64>,
+    /// When the vector leg answered without scoring this memory: its cosine is at most
+    /// this (the window's lowest score, or the Qdrant threshold) — if it is indexed at
+    /// all. Absent when nothing can be said (the leg did not answer, or it returned
+    /// every indexed memory in scope and this one was not among them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cosine_at_most: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,63 +218,125 @@ async fn recall_with_backend_in(
             store.display()
         )
     })?;
-    let mut legs = HashMap::new();
     // The Graphiti add-on returns its own ordering, so the local legs are suppressed
-    // and the fusion is skipped. The registry is the one gate: `is_compiled()` stays
-    // false until the add-on is selectable, and the body is absent without the feature.
+    // and the fusion is skipped — unless `recall.graphiti_fuse` makes Graphiti's
+    // ranking one RRF voter among the local legs. The registry is the one gate:
+    // `is_compiled()` stays false until the add-on is selectable, and the body is
+    // absent without the feature.
     let graphiti_mode = graphiti_mode(mode, &env.selection);
-    let keyword = if graphiti_mode {
-        legs.insert("keyword".into(), GRAPHITI_LEG_DISABLED.into());
-        Vec::new()
+    let fused_graphiti = graphiti_mode && config.recall.graphiti_fuse;
+    let local_legs = !graphiti_mode || fused_graphiti;
+    // In fast mode each remote leg gets its OWN deadline, a fraction of the prompt
+    // budget.
+    //
+    // The hook wraps this entire call in `recall.inject.timeout_ms`, so a slow
+    // embedding endpoint used to consume the whole budget and the prompt got NOTHING
+    // — including the local BM25 result that was already computed in ~66ms from
+    // markdown on disk. The slowest leg starving the fastest is the wrong failure:
+    // incomplete beats empty. A tenanted host indexes one store per tenant, so the
+    // embedding endpoint sees far more load than it did when the daemon owned a
+    // single store — and a queued request behind three indexing passes blew the 2.5s
+    // budget on every prompt. The fast graph read is bounded the same way.
+    let leg_budget = (mode == Mode::Fast)
+        .then(|| Duration::from_millis(config.recall.inject.timeout_ms.max(250) * 2 / 5));
+    let graph_limit = if graphiti_mode && !fused_graphiti {
+        k
     } else {
-        keyword_leg(config_path, &store, slug, query, k * 2, &mut legs)?
+        k * 2
     };
-    let vector = if graphiti_mode {
-        legs.insert("vector".into(), GRAPHITI_LEG_DISABLED.into());
-        Vec::new()
-    } else {
-        // In fast mode the vector leg gets its OWN, tighter deadline.
-        //
-        // The hook wraps this entire call in `recall.inject.timeout_ms`, so a
-        // slow embedding endpoint used to consume the whole budget and the
-        // prompt got NOTHING — including the local BM25 result that was already
-        // computed in ~66ms from markdown on disk. The slowest leg starving the
-        // fastest is the wrong failure: incomplete beats empty.
-        //
-        // This is not hypothetical. A tenanted host indexes one store per
-        // tenant, so the embedding endpoint sees far more load than it did when
-        // the daemon owned a single store — and a queued request behind three
-        // indexing passes blew the 2.5s budget on every prompt.
-        let leg_budget = (mode == Mode::Fast)
-            .then(|| Duration::from_millis(config.recall.inject.timeout_ms.max(250) * 2 / 5));
-        vector_leg(&config, tenant, query, slug, k * 2, &mut legs, leg_budget).await
-    };
-    let graph_limit = if graphiti_mode { k } else { k * 2 };
-    let graph = match mode {
-        Mode::Full => {
-            full_graph_leg(
-                &config,
-                config_path,
-                env,
-                graphiti_mode,
-                &scope,
-                query,
-                graph_limit,
-                &mut legs,
-            )
-            .await
+    // The legs are independent, so they run at once: the recall costs its slowest
+    // leg, not the sum, and each leg records its own status.
+    let mut keyword_legs = HashMap::new();
+    let mut vector_legs = HashMap::new();
+    let mut graph_legs = HashMap::new();
+    let keyword = async {
+        if !local_legs {
+            keyword_legs.insert("keyword".into(), GRAPHITI_LEG_DISABLED.into());
+            return Ok(Vec::new());
         }
-        Mode::Fast => fast_graph_leg(&config, config_path, env, &scope, query, &mut legs).await,
+        // In fast mode the keyword leg is bounded too (3/5 of the budget; it is
+        // normally the fastest leg). Its SQLite fsyncs can stall on a busy disk, and
+        // that must cost the prompt the keyword results, not the other legs'.
+        let deadline = (mode == Mode::Fast)
+            .then(|| Duration::from_millis(config.recall.inject.timeout_ms.max(250) * 3 / 5));
+        keyword_leg_off_thread(
+            config_path,
+            &store,
+            slug,
+            query,
+            k * 2,
+            mode,
+            deadline,
+            &mut keyword_legs,
+        )
+        .await
     };
+    let vector = async {
+        if !local_legs {
+            vector_legs.insert("vector".into(), GRAPHITI_LEG_DISABLED.into());
+            return VectorLeg::empty();
+        }
+        vector_leg(
+            &config,
+            tenant,
+            query,
+            slug,
+            k * 2,
+            &mut vector_legs,
+            leg_budget,
+        )
+        .await
+    };
+    let graph = async {
+        match (mode, leg_budget) {
+            (Mode::Fast, Some(budget)) => {
+                let leg = tokio::time::timeout(
+                    budget,
+                    fast_graph_leg(&config, config_path, env, &scope, query, &mut graph_legs),
+                )
+                .await;
+                leg.unwrap_or_else(|_| {
+                    graph_legs.insert(
+                        "graph".into(),
+                        format!(
+                            "fast: timed out after {}ms; the local legs still ran",
+                            budget.as_millis()
+                        ),
+                    );
+                    GraphLeg::empty()
+                })
+            }
+            _ => {
+                full_graph_leg(
+                    &config,
+                    config_path,
+                    env,
+                    graphiti_mode,
+                    &scope,
+                    query,
+                    graph_limit,
+                    &mut graph_legs,
+                )
+                .await
+            }
+        }
+    };
+    let (keyword, vector, graph) = tokio::join!(keyword, vector, graph);
+    let keyword = keyword?;
+    let mut legs = HashMap::new();
+    legs.extend(keyword_legs);
+    legs.extend(vector_legs);
+    legs.extend(graph_legs);
     // Fail closed. In this mode the ordering IS the product; a failed leg that fell
-    // through to an empty ranking would look like "no matches".
-    if graphiti_mode && !graphiti_leg_succeeded(&legs) {
+    // through to an empty ranking would look like "no matches". Fused, the local
+    // legs are a real ranking, so the failure is reported in `legs.graph` instead.
+    if graphiti_mode && !fused_graphiti && !graphiti_leg_succeeded(&legs) {
         return Err(format!(
             "Graphiti recall is unavailable: {}",
             legs.get("graph").map(String::as_str).unwrap_or("unknown")
         ));
     }
-    let ranked: Vec<String> = if graphiti_mode {
+    let ranked: Vec<String> = if graphiti_mode && !fused_graphiti {
         graph.files.clone()
     } else {
         // Weights and the RRF constant come from config; they were hardcoded to
@@ -280,7 +352,7 @@ async fn recall_with_backend_in(
                 .unwrap_or(1.0)
         };
         rrf_weighted(
-            &[keyword.clone(), vector.clone(), graph.files.clone()],
+            &[keyword.clone(), vector.files.clone(), graph.files.clone()],
             &[
                 weight_of("keyword"),
                 weight_of("vector"),
@@ -329,18 +401,24 @@ async fn recall_with_backend_in(
             if keyword.contains(&file) {
                 sources.push("keyword".into());
             }
-            if vector.contains(&file) {
+            if vector.files.contains(&file) {
                 sources.push("vector".into());
             }
             if graph.files.contains(&file) {
                 sources.push("graph".into());
             }
+            let cosine = vector.scores.get(&file).copied();
             Some(ResultItem {
                 file: memory.file.clone(),
                 name: memory.name.clone(),
                 description: memory.description.clone(),
                 sources,
                 facts: graph.facts_by_file.get(&file).cloned().unwrap_or_default(),
+                cosine,
+                cosine_at_most: cosine
+                    .is_none()
+                    .then_some(vector.unscored_at_most)
+                    .flatten(),
             })
         })
         .collect();
@@ -353,42 +431,215 @@ async fn recall_with_backend_in(
     })
 }
 
-/// The keyword leg: BM25 over the persistent SQLite index, falling back to scanning
-/// the store when the index cannot be opened or written (read-only disk, locked by a
-/// long writer). Same ranking either way; only the cost differs.
-fn keyword_leg(
+/// How long the prompt hook's keyword leg waits for an index lock another process
+/// (the daemon's re-index) holds before scanning the store instead.
+const FAST_INDEX_BUSY: Duration = Duration::from_millis(200);
+
+/// How long an explicit recall's keyword leg waits for that lock.
+const FULL_INDEX_BUSY: Duration = Duration::from_millis(3000);
+
+/// The keyword leg on the blocking pool. Its SQLite calls block the thread, and an
+/// async deadline cannot interrupt a blocked thread: on the runtime they would stall
+/// the other legs (and the hook's own timeout) for as long as SQLite waits.
+///
+/// The leg hands its answer back over a channel, so a fast-mode leg can answer from a
+/// scan and THEN bring the index up to date on the same thread. With a `deadline` the
+/// recall stops waiting then; the thread runs on until SQLite returns, so a short-lived
+/// caller must not wait for blocking tasks when it exits (the hook shuts its runtime
+/// down in the background, which also abandons a sync still running after the answer:
+/// its transaction rolls back, and the next recall picks it up).
+#[allow(clippy::too_many_arguments)]
+async fn keyword_leg_off_thread(
     config_path: &Path,
     store: &Path,
     slug: &str,
     query: &str,
     limit: usize,
+    mode: Mode,
+    deadline: Option<Duration>,
     legs: &mut HashMap<String, String>,
 ) -> Result<Vec<String>, String> {
-    let indexed = KeywordIndex::open(&engram_paths::keyword_index_path(config_path, slug))
-        .and_then(|mut index| {
-            index.sync(store)?;
-            index.rank(query, limit)
-        });
+    let index = engram_paths::keyword_index_path(config_path, slug);
+    let (store, query) = (store.to_path_buf(), query.to_string());
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    // Detached: the answer arrives over the channel, and a fast leg keeps working
+    // after it has answered.
+    drop(tokio::task::spawn_blocking(move || match mode {
+        Mode::Full => {
+            let mut legs = HashMap::new();
+            let hits = keyword_leg(&index, &store, &query, limit, FULL_INDEX_BUSY, &mut legs);
+            let _ = reply.send((hits, legs));
+        }
+        Mode::Fast => fast_keyword_leg(&index, &store, &query, limit, reply),
+    }));
+    let answered = match deadline {
+        Some(deadline) => match tokio::time::timeout(deadline, answer).await {
+            Ok(answered) => answered,
+            Err(_) => {
+                legs.insert(
+                    "keyword".into(),
+                    format!(
+                        "timed out after {}ms; the other legs still ran",
+                        deadline.as_millis()
+                    ),
+                );
+                return Ok(Vec::new());
+            }
+        },
+        None => answer.await,
+    };
+    match answered {
+        Ok((hits, own)) => {
+            legs.extend(own);
+            hits
+        }
+        Err(_) => Err("the keyword leg did not finish".into()),
+    }
+}
+
+/// What a keyword leg hands back: the ranked files (or why the store is unreadable)
+/// and its leg status.
+type KeywordAnswer = (Result<Vec<String>, String>, HashMap<String, String>);
+
+/// The prompt hook's keyword leg. A current index answers with nothing written. A
+/// stale, missing or locked one is not brought up to date first: the store is scanned
+/// (the same BM25 ranking, no fsync), the answer is sent, and only then is the index
+/// synced. A first build on a busy disk measured 14.7 s for 78 memories (0.01 s once
+/// built), so syncing first would cost the prompt its keyword results, or the whole
+/// prompt budget, on every prompt until some other recall built the index.
+fn fast_keyword_leg(
+    index: &Path,
+    store: &Path,
+    query: &str,
+    limit: usize,
+    reply: tokio::sync::oneshot::Sender<KeywordAnswer>,
+) {
+    let mut legs = HashMap::new();
+    if index.exists()
+        && let Ok(current) = KeywordIndex::open_with_busy_timeout(index, FAST_INDEX_BUSY)
+        && current.is_current(store).unwrap_or(false)
+        && let Ok(hits) = current.rank(query, limit)
+    {
+        legs.insert("keyword".into(), "ok".into());
+        let _ = reply.send((Ok(hits.into_iter().map(|hit| hit.file).collect()), legs));
+        return;
+    }
+    let scanned = scan_store(
+        store,
+        query,
+        limit,
+        &mut legs,
+        "the keyword index is not current; it is updated after this answer",
+    );
+    let readable = scanned.is_ok();
+    let _ = reply.send((scanned, legs));
+    // The prompt has its answer, so this may wait out a lock like any other writer.
+    if readable && let Ok(mut index) = KeywordIndex::open_with_busy_timeout(index, FULL_INDEX_BUSY)
+    {
+        let _ = index.sync(store);
+    }
+}
+
+/// BM25 over the store read from disk: the same ranking as the index, without it.
+fn scan_store(
+    store: &Path,
+    query: &str,
+    limit: usize,
+    legs: &mut HashMap<String, String>,
+    why: &str,
+) -> Result<Vec<String>, String> {
+    let memories = load(store).map_err(|error| {
+        format!(
+            "could not read the memory store at {}: {error}",
+            store.display()
+        )
+    })?;
+    legs.insert("keyword".into(), format!("ok (scanned the store: {why})"));
+    Ok(bm25(&memories, query, limit)
+        .into_iter()
+        .map(|hit| hit.file)
+        .collect())
+}
+
+/// The keyword leg: BM25 over the persistent SQLite index, falling back to scanning
+/// the store when the index cannot be opened or written (read-only disk, locked by a
+/// long writer). Same ranking either way; only the cost differs.
+fn keyword_leg(
+    index: &Path,
+    store: &Path,
+    query: &str,
+    limit: usize,
+    busy: Duration,
+    legs: &mut HashMap<String, String>,
+) -> Result<Vec<String>, String> {
+    let indexed = KeywordIndex::open_with_busy_timeout(index, busy).and_then(|mut index| {
+        index.sync(store)?;
+        index.rank(query, limit)
+    });
     match indexed {
         Ok(hits) => {
             legs.insert("keyword".into(), "ok".into());
             Ok(hits.into_iter().map(|hit| hit.file).collect())
         }
-        Err(error) => {
-            let memories = load(store).map_err(|error| {
-                format!(
-                    "could not read the memory store at {}: {error}",
-                    store.display()
-                )
-            })?;
-            legs.insert(
-                "keyword".into(),
-                format!("ok (scanned the store: keyword index unavailable: {error})"),
-            );
-            Ok(bm25(&memories, query, limit)
-                .into_iter()
-                .map(|hit| hit.file)
-                .collect())
+        Err(error) => scan_store(
+            store,
+            query,
+            limit,
+            legs,
+            &format!("keyword index unavailable: {error}"),
+        ),
+    }
+}
+
+/// How many vector hits a recall keeps scores for. Only the first `k * 2` vote in the
+/// fusion; the rest let a memory the keyword or graph leg found carry its cosine too
+/// (the injection floor reads it). Stores here hold tens to low hundreds of memories,
+/// and the payload is a few short fields, so the wider window costs Qdrant next to
+/// nothing and needs no second embedding.
+const SCORE_WINDOW: usize = 64;
+
+/// What the vector leg produced.
+struct VectorLeg {
+    /// The files that vote in the fusion, best first.
+    files: Vec<String>,
+    /// file -> cosine for every hit in the score window.
+    scores: HashMap<String, f64>,
+    /// An upper bound on the cosine of an indexed memory missing from `scores`:
+    /// the window's lowest score when the window was full, else the Qdrant
+    /// threshold when one is set. `None` when the leg did not answer, or when the
+    /// window held every indexed memory in scope.
+    unscored_at_most: Option<f64>,
+}
+
+impl VectorLeg {
+    fn empty() -> Self {
+        Self {
+            files: Vec::new(),
+            scores: HashMap::new(),
+            unscored_at_most: None,
+        }
+    }
+
+    fn from_hits(
+        hits: Vec<engram_vector::Hit>,
+        vote: usize,
+        window: usize,
+        threshold: f64,
+    ) -> Self {
+        let unscored_at_most = if hits.len() >= window {
+            hits.iter().map(|hit| hit.score).reduce(f64::min)
+        } else {
+            (threshold > 0.0).then_some(threshold)
+        };
+        let mut scores = HashMap::new();
+        for hit in &hits {
+            // The best score wins if a file appears twice (`scope_to_slug: false`).
+            scores.entry(hit.file.clone()).or_insert(hit.score);
+        }
+        Self {
+            files: hits.into_iter().take(vote).map(|hit| hit.file).collect(),
+            scores,
+            unscored_at_most,
         }
     }
 }
@@ -401,11 +652,12 @@ async fn vector_leg(
     k: usize,
     legs: &mut HashMap<String, String>,
     budget: Option<Duration>,
-) -> Vec<String> {
+) -> VectorLeg {
     if !config.vector_store.enabled {
         legs.insert("vector".into(), "disabled".into());
-        return Vec::new();
+        return VectorLeg::empty();
     }
+    let window = k.max(SCORE_WINDOW);
     let result = async {
         let embeddings = OpenAiCompatibleClient::new(config.embed_endpoint())?
             .with_api_key(config.embed.api_key.present())
@@ -428,7 +680,7 @@ async fn vector_leg(
             false => Scope::space(&space),
         };
         let hits = QdrantClient::for_tenant(config, tenant, Corpus::Memory)
-            .search(vector, k, scope)
+            .search(vector, window, scope)
             .await?;
         Ok::<_, Box<dyn std::error::Error>>(hits)
     };
@@ -441,11 +693,16 @@ async fn vector_leg(
     match result {
         Ok(Ok(hits)) => {
             legs.insert("vector".into(), "ok".into());
-            hits.into_iter().map(|hit| hit.file).collect()
+            VectorLeg::from_hits(
+                hits,
+                k,
+                window,
+                config.vector_store.recall.threshold.max(0.0),
+            )
         }
         Ok(Err(error)) => {
             legs.insert("vector".into(), error.to_string());
-            Vec::new()
+            VectorLeg::empty()
         }
         Err(_) => {
             legs.insert(
@@ -455,7 +712,7 @@ async fn vector_leg(
                     budget.unwrap_or_default().as_millis()
                 ),
             );
-            Vec::new()
+            VectorLeg::empty()
         }
     }
 }
@@ -667,6 +924,19 @@ async fn fast_graph_leg(
         legs.insert("graph".into(), why);
         return leg;
     }
+    // The SQLite graph is opened on this thread (its reads are synchronous), and
+    // opening a missing `graph.db` creates it: a schema write and its fsyncs, which on
+    // a busy disk can outlast the whole prompt budget with no deadline able to fire.
+    // A graph that does not exist has no facts; the daemon's graph task builds it.
+    if env.selection.addon == Ok(GraphAddon::Sqlite)
+        && !engram_paths::graph_db_path(config_path).exists()
+    {
+        legs.insert(
+            "graph".into(),
+            "fast: the sqlite graph has not been built yet".into(),
+        );
+        return leg;
+    }
     let client = match GraphClient::connect_selected(&env.selection, config, config_path) {
         Ok(client) => client,
         Err(GraphError::AddonUnavailable(hint)) => {
@@ -718,6 +988,22 @@ async fn embed_query(config: &Config, query: &str) -> Result<Vec<f32>, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Where the wall-clock tests put their stores and indexes: tmpfs when the box has
+/// one. On a disk-backed `/tmp` a SQLite fsync under a parallel test run (or any other
+/// disk load) can stall for seconds, and a budget test would measure the disk
+/// instead of the deadline logic it is about.
+#[cfg(test)]
+fn scratch_root() -> PathBuf {
+    let shm = Path::new("/dev/shm");
+    let writable =
+        shm.is_dir() && std::fs::metadata(shm).is_ok_and(|meta| !meta.permissions().readonly());
+    if writable {
+        shm.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +1030,40 @@ mod tests {
         Tenant::resolve(&config("backend: ollama\n"), None).unwrap()
     }
 
+    fn hit(file: &str, score: f64) -> engram_vector::Hit {
+        engram_vector::Hit {
+            file: file.into(),
+            name: String::new(),
+            description: String::new(),
+            score,
+        }
+    }
+
+    /// Only the first `vote` hits vote; every hit in the window keeps its score; and
+    /// the bound for an unscored memory is the window's floor when the window was
+    /// full, the Qdrant threshold otherwise, and nothing when neither says anything.
+    #[test]
+    fn the_vector_leg_keeps_scores_beyond_the_voters() {
+        let hits = vec![
+            hit("a.md", 0.7),
+            hit("b.md", 0.5),
+            hit("c.md", 0.3),
+            hit("a.md", 0.2),
+        ];
+        let full = VectorLeg::from_hits(hits.clone(), 2, 4, 0.0);
+        assert_eq!(full.files, ["a.md", "b.md"]);
+        assert_eq!(full.scores["c.md"], 0.3);
+        assert_eq!(
+            full.scores["a.md"], 0.7,
+            "a repeated file keeps its best score"
+        );
+        assert_eq!(full.unscored_at_most, Some(0.2));
+        let short = VectorLeg::from_hits(hits.clone(), 2, 64, 0.25);
+        assert_eq!(short.unscored_at_most, Some(0.25));
+        let everything = VectorLeg::from_hits(hits, 2, 64, 0.0);
+        assert_eq!(everything.unscored_at_most, None);
+    }
+
     #[test]
     fn facts_stay_attributed_to_their_memory() {
         let mut leg = GraphLeg::empty();
@@ -763,7 +1083,7 @@ mod tests {
     /// fact query, inside the 2.5s per-prompt budget.
     #[tokio::test]
     async fn fast_recall_uses_the_local_legs_and_the_sqlite_graph() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-fast-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -803,7 +1123,11 @@ mod tests {
             Some("reference_qdrant.md"),
             "the local BM25 leg must run in the fast path"
         );
-        assert_eq!(output.legs["keyword"], "ok");
+        assert!(
+            output.legs["keyword"].starts_with("ok"),
+            "{:?}",
+            output.legs
+        );
         assert!(
             output.legs["graph"].starts_with("fast"),
             "expected the single-query fact leg, got {:?}",
@@ -814,7 +1138,7 @@ mod tests {
 
     /// Recall over one stored memory under `graph_yaml`; returns the output.
     async fn recall_with_graph_config(label: &str, graph_yaml: &str, mode: Mode) -> Output {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-{label}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -875,7 +1199,11 @@ mod tests {
                 output.legs["graph"]
             );
         }
-        assert_eq!(output.legs["keyword"], "ok");
+        assert!(
+            output.legs["keyword"].starts_with("ok"),
+            "{:?}",
+            output.legs
+        );
         assert_eq!(
             output.results.first().map(|hit| hit.file.as_str()),
             Some("reference_qdrant.md")
@@ -896,7 +1224,11 @@ mod tests {
         let hint = &output.legs["graph"];
         assert!(hint.contains("not built into this engram"), "got {hint:?}");
         assert!(!hint.contains("engram-graph-to-sqlite"), "got {hint:?}");
-        assert_eq!(output.legs["keyword"], "ok");
+        assert!(
+            output.legs["keyword"].starts_with("ok"),
+            "{:?}",
+            output.legs
+        );
     }
 
     /// `addons.graph` selects the graph the same way `graph.backend` did: an add-on this
@@ -913,7 +1245,11 @@ mod tests {
             "the leg must name the add-on, got {hint:?}"
         );
         assert!(!hint.contains("engram-graph-to-sqlite"), "got {hint:?}");
-        assert_eq!(output.legs["keyword"], "ok");
+        assert!(
+            output.legs["keyword"].starts_with("ok"),
+            "{:?}",
+            output.legs
+        );
         assert_eq!(
             output.results.first().map(|hit| hit.file.as_str()),
             Some("reference_qdrant.md")
@@ -929,7 +1265,11 @@ mod tests {
             output.legs["graph"],
             "unknown graph add-on 'kuzu' (known: sqlite, neo4j, graphiti)"
         );
-        assert_eq!(output.legs["keyword"], "ok");
+        assert!(
+            output.legs["keyword"].starts_with("ok"),
+            "{:?}",
+            output.legs
+        );
     }
 
     /// The full (non-hook) recall reports an unavailable add-on exactly as fast recall
@@ -984,7 +1324,7 @@ mod tests {
 
     /// Recall over one stored memory, with the environment handed in.
     async fn recall_in(label: &str, yaml: &str, env: &RecallEnv, mode: Mode) -> Output {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-env-{label}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1029,7 +1369,11 @@ mod tests {
                 output.legs["graph"],
                 "unknown graph add-on 'kuzu' (known: sqlite, neo4j, graphiti)"
             );
-            assert_eq!(output.legs["keyword"], "ok");
+            assert!(
+                output.legs["keyword"].starts_with("ok"),
+                "{:?}",
+                output.legs
+            );
         }
     }
 
@@ -1123,7 +1467,7 @@ mod tests {
     /// 2.515s with zero results while a direct embedding call took 0.6s.
     #[tokio::test]
     async fn a_stalled_vector_leg_does_not_starve_the_local_legs() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-legbudget-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1190,6 +1534,211 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The hook never makes a prompt wait for an index build: a stale index answers
+    /// from a scan, the index is synced after the answer, and the next prompt reads it.
+    #[tokio::test]
+    async fn the_fast_keyword_leg_scans_first_and_indexes_after_answering() {
+        let dir = scratch_root().join(format!(
+            "engram-hybrid-scanfirst-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let store = dir.join("projects/-test/memory");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join("reference_unbound.md"),
+            "---\nname: unbound-resolver\ndescription: the gateway resolver\n---\n\
+             The gateway resolves through unbound.\n",
+        )
+        .unwrap();
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(
+            &config_path,
+            "graph: {backend: sqlite}\nvector_store: {enabled: false}\n",
+        )
+        .unwrap();
+        let tenant = legacy_tenant();
+        let fast = || recall_fast(&config_path, &tenant, "-test", "gateway unbound", 4);
+
+        let first = fast().await.unwrap();
+        assert!(
+            first.legs["keyword"]
+                .starts_with("ok (scanned the store: the keyword index is not current"),
+            "{:?}",
+            first.legs
+        );
+        assert_eq!(first.results[0].file, "reference_unbound.md");
+        // The sync runs on after the answer; wait for it rather than for a fixed time.
+        let index = engram_paths::keyword_index_path(&config_path, "-test");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Only once the sync has created the file: opening it first would create it here
+        // and race the sync for the schema write.
+        while !(index.exists()
+            && KeywordIndex::open(&index)
+                .is_ok_and(|built| built.is_current(&store).unwrap_or(false)))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the index was never built"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let second = fast().await.unwrap();
+        assert_eq!(second.legs["keyword"], "ok", "the built index answers");
+        assert_eq!(second.results[0].file, "reference_unbound.md");
+        // A missing sqlite graph is reported, not created, by the fast path.
+        assert_eq!(
+            second.legs["graph"],
+            "fast: the sqlite graph has not been built yet"
+        );
+        assert!(!engram_paths::graph_db_path(&config_path).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The daemon re-indexing (a held write lock on the keyword index) costs the
+    /// hook a short wait and a store scan, not the 3 s SQLite busy wait: that wait
+    /// blocks a thread, and no async deadline can interrupt it.
+    #[tokio::test]
+    async fn a_locked_keyword_index_falls_back_to_a_scan_quickly() {
+        let dir = scratch_root().join(format!(
+            "engram-hybrid-locked-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let store = dir.join("projects/-test/memory");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join("reference_unbound.md"),
+            "---\nname: unbound-resolver\ndescription: the gateway resolver\n---\n\
+             The gateway resolves through unbound.\n",
+        )
+        .unwrap();
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(
+            &config_path,
+            "graph: {backend: sqlite}\nvector_store: {enabled: false}\n",
+        )
+        .unwrap();
+        // The index exists but has not seen the file, so the sync must write.
+        let index = engram_paths::keyword_index_path(&config_path, "-test");
+        drop(KeywordIndex::open(&index).unwrap());
+        let writer = rusqlite::Connection::open(&index).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let started = std::time::Instant::now();
+        let output = recall_fast(
+            &config_path,
+            &legacy_tenant(),
+            "-test",
+            "gateway unbound resolver",
+            4,
+        )
+        .await
+        .expect("a locked index is not a failed recall");
+        let elapsed = started.elapsed();
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        assert!(
+            output.legs["keyword"].starts_with("ok (scanned the store"),
+            "{:?}",
+            output.legs
+        );
+        assert_eq!(
+            output.results.first().map(|hit| hit.file.as_str()),
+            Some("reference_unbound.md")
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "the hook waited out the full busy timeout: {elapsed:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The cosine of every memory the vector leg scored reaches the results, including
+    /// one that ranked too low to vote: the request asks Qdrant for the score window
+    /// (64), not just the `k * 2` voters, over one embedding.
+    #[tokio::test]
+    async fn results_carry_the_cosine_from_the_score_window() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::Arc;
+        let dir = scratch_root().join(format!(
+            "engram-hybrid-cosine-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let store = dir.join("projects/-test/memory");
+        std::fs::create_dir_all(&store).unwrap();
+        for (file, body) in [
+            ("a.md", "The gateway resolves through unbound."),
+            ("b.md", "Qdrant holds the vectors."),
+            ("c.md", "Neo4j holds the graph."),
+        ] {
+            std::fs::write(
+                store.join(file),
+                format!("---\nname: {file}\ndescription: d\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let limits: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let app = Router::new()
+            .route(
+                "/v1/embeddings",
+                post(|| async {
+                    Json(serde_json::json!({"data": [{"embedding": [0.1, 0.2, 0.3, 0.4]}]}))
+                }),
+            )
+            .route(
+                "/collections/{collection}/points/query",
+                post(
+                    |State(limits): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        limits.lock().unwrap().push(body["limit"].clone());
+                        Json(serde_json::json!({"result": {"points": [
+                            {"score": 0.7, "payload": {"file": "b.md"}},
+                            {"score": 0.5, "payload": {"file": "c.md"}},
+                            {"score": 0.31, "payload": {"file": "a.md"}}
+                        ]}}))
+                    },
+                ),
+            )
+            .with_state(limits.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let yaml = format!(
+            "graph: {{backend: sqlite}}\n\
+             vector_store: {{enabled: true, url: 'http://127.0.0.1:{port}'}}\n\
+             embed: {{provider: llama_cpp, url: 'http://127.0.0.1:{port}/v1', model: m, dim: 4}}\n"
+        );
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(&config_path, &yaml).unwrap();
+
+        // k = 1: two voters (b, c); a.md is the keyword leg's only hit and is scored
+        // only through the window. It wins the RRF tie on its name.
+        let output = recall(
+            &config_path,
+            &legacy_tenant(),
+            "-test",
+            "gateway unbound",
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.legs["vector"], "ok");
+        assert_eq!(output.results.len(), 1);
+        let a = &output.results[0];
+        assert_eq!(a.file, "a.md");
+        assert_eq!(
+            a.sources,
+            ["keyword"],
+            "a.md did not vote through the vector leg"
+        );
+        assert_eq!(a.cosine, Some(0.31));
+        assert_eq!(a.cosine_at_most, None);
+        assert_eq!(*limits.lock().unwrap(), [serde_json::json!(SCORE_WINDOW)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Every guard on the one path by which an agent's output reaches disk.
     ///
     /// Containment, subtree confinement, extension, and redaction BEFORE the
@@ -1197,7 +1746,7 @@ mod tests {
     /// credential written there has left the box whatever the index holds.
     #[test]
     fn agent_writes_are_guarded_four_ways() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-write-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1309,7 +1858,7 @@ mod tests {
     /// A temp tenant whose vault holds the given pages, plus its config path.
     /// Vector disabled, so a search is the pure keyword leg.
     fn wiki_fixture(tag: &str, pages: &[(&str, &str)]) -> (PathBuf, PathBuf, Tenant) {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1473,7 +2022,7 @@ mod tests {
     /// vault is refused after resolution.
     #[test]
     fn wiki_fetch_refuses_to_leave_the_vault() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-fetch-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1531,7 +2080,7 @@ mod tests {
     /// to catch and which no test should hinge on.
     #[tokio::test]
     async fn keyword_leg_cache_refreshes_on_edit_and_delete() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-wikicache-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1607,7 +2156,7 @@ mod tests {
     /// that the other tenant's text appears nowhere in the response.
     #[tokio::test]
     async fn one_tenants_recall_cannot_reach_another_tenants_store() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-isolation-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1831,7 +2380,7 @@ mod graphiti_mode_tests {
         env: &RecallEnv,
         mode: Mode,
     ) -> Result<Output, String> {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "engram-hybrid-gmode-{label}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1977,6 +2526,114 @@ mod graphiti_mode_tests {
         );
     }
 
+    const FUSED_YAML: &str = "addons: {graph: graphiti}\nrecall: {graphiti_fuse: true}\n";
+
+    /// Fused, Graphiti's ranking is one voter: the local legs run, and the memory
+    /// Graphiti has not ingested (c.md, the best keyword match) is found, while
+    /// Graphiti's records keep their facts and their `graph` source.
+    #[tokio::test]
+    async fn a_fused_graphiti_recall_finds_what_graphiti_has_not_ingested() {
+        let fake = graphiti::fake::FakeGraphiti::new(
+            "fused",
+            &graphiti::fake::replying(
+                "{'contract': 1, 'group': 'canonical', 'neighbours': [], 'records': [\
+                 {'file': 'b.md', 'facts': ['b uses y', __import__('sys').argv[3]]},\
+                 {'file': 'a.md', 'facts': ['a owns x']}]}",
+            ),
+        );
+        let env = graphiti_env(FUSED_YAML, None, fake.paths.clone());
+        let output = recall_over_store("fused", FUSED_YAML, &env, Mode::Full)
+            .await
+            .expect("a fused recall answers");
+        assert_eq!(output.legs["graph"], "graphiti");
+        assert_eq!(output.legs["keyword"], "ok");
+        assert_eq!(output.legs["vector"], "disabled");
+        let files: Vec<&str> = output.results.iter().map(|hit| hit.file.as_str()).collect();
+        assert!(
+            files.contains(&"c.md"),
+            "the un-ingested memory is fused in: {files:?}"
+        );
+        assert!(
+            files.contains(&"b.md") && files.contains(&"a.md"),
+            "{files:?}"
+        );
+        let b = output
+            .results
+            .iter()
+            .find(|hit| hit.file == "b.md")
+            .unwrap();
+        assert!(b.sources.contains(&"graph".to_string()), "{:?}", b.sources);
+        assert_eq!(b.facts, ["b uses y", "8"], "the child was asked for k * 2");
+        let c = output
+            .results
+            .iter()
+            .find(|hit| hit.file == "c.md")
+            .unwrap();
+        assert_eq!(c.sources, ["keyword"]);
+    }
+
+    /// Fused, a dead Graphiti leg degrades to the local legs and says why, instead of
+    /// failing the recall: the local legs are a real ranking of their own.
+    #[tokio::test]
+    async fn a_fused_recall_degrades_when_graphiti_fails() {
+        let failing = graphiti::fake::FakeGraphiti::new(
+            "fusedfail",
+            "import sys\nsys.stderr.write('neo4j unreachable\\n')\nsys.exit(1)\n",
+        );
+        let env = graphiti_env(FUSED_YAML, None, failing.paths.clone());
+        let output = recall_over_store("fusedfail", FUSED_YAML, &env, Mode::Full)
+            .await
+            .expect("fused, a failed Graphiti leg does not fail the recall");
+        assert!(
+            output.legs["graph"].contains("neo4j unreachable"),
+            "{:?}",
+            output.legs
+        );
+        assert_eq!(
+            output.results.first().map(|hit| hit.file.as_str()),
+            Some("c.md")
+        );
+    }
+
+    /// The hook's graph read has its own deadline: a Neo4j that accepts and never
+    /// answers costs the prompt its facts, not its keyword results.
+    #[tokio::test]
+    async fn a_stalled_fast_graph_read_does_not_starve_the_local_legs() {
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = dead.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = dead.accept().await {
+                held.push(socket);
+            }
+        });
+        let yaml = format!(
+            "addons: {{graph: graphiti}}\n\
+             graph: {{neo4j_http_url: 'http://127.0.0.1:{port}', neo4j_password: x}}\n\
+             recall: {{timeout_ms: 30000, inject: {{timeout_ms: 2000}}}}\n"
+        );
+        let env = graphiti_env(&yaml, Some("-test"), no_paths());
+        let started = std::time::Instant::now();
+        let output = recall_over_store("stallgraph", &yaml, &env, Mode::Fast)
+            .await
+            .expect("a stalled graph read does not fail the hook's recall");
+        let elapsed = started.elapsed();
+        assert!(
+            output.legs["graph"].contains("timed out after 800ms"),
+            "{:?}",
+            output.legs
+        );
+        assert_eq!(
+            output.results.first().map(|hit| hit.file.as_str()),
+            Some("c.md")
+        );
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "the graph read ate the prompt budget: {elapsed:?} {:?}",
+            output.legs
+        );
+    }
+
     /// The hook's fast recall has no Graphiti mode: it keeps the local legs, and an
     /// untenanted install serves tenant-scoped facts only to the pinned store. The paths
     /// do not exist, so the leg text proves nothing tried to connect or run a child.
@@ -1993,7 +2650,11 @@ mod graphiti_mode_tests {
                  only the pinned store",
                 "pinned {pinned:?}"
             );
-            assert_eq!(output.legs["keyword"], "ok");
+            assert!(
+                output.legs["keyword"].starts_with("ok"),
+                "{:?}",
+                output.legs
+            );
             assert_eq!(
                 output.results.first().map(|hit| hit.file.as_str()),
                 Some("c.md"),

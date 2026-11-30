@@ -385,8 +385,46 @@ recall:
     enabled: true
     k: 4                         # memories per injection
     max_facts: 6                 # 1-hop graph facts per injection
-    timeout_ms: 2500             # per-leg HTTP budget
+    timeout_ms: 2500             # wall-clock budget for the whole injection
+    min_cosine: 0                # relevance floor; 0 = off (0.45 measured on bge-m3)
+    floor_mode: shadow           # shadow = log only | enforce = drop under the floor
+  graphiti_fuse: false           # graphiti add-on: fuse Graphiti with keyword + vector
 ```
+
+The legs of a recall run concurrently, so a recall costs its slowest leg. In the hook, the
+vector leg and the graph fact read each get 2/5 of `inject.timeout_ms` and the keyword leg 3/5,
+so a slow embedder, a stalled Neo4j or a slow disk costs the prompt that leg's results, not the
+others'. The hook's keyword leg never makes a prompt wait for the index: a current index
+answers; a missing, stale or locked one (200 ms lock wait) is skipped, the store is scanned
+(the same BM25 ranking, `legs.keyword: ok (scanned the store: ...)`), and the index is synced
+after the answer. If the hook exits before that sync commits, it rolls back and the next recall
+(a full `memory_recall` builds it with no deadline) catches up; a first build on a slow disk
+measured 14.7 s for 78 memories, and the scan about 60 ms. With the `sqlite` graph the hook
+does not create a missing `graph.db` (`legs.graph: fast: the sqlite graph has not been built
+yet`); the daemon's graph task builds it.
+
+**Relevance floor.** RRF fuses by rank, so without a floor the hook injects `k` memories on
+nearly every prompt, related or not. `inject.min_cosine` sets a floor on the cosine similarity
+between the prompt and each memory. The vector leg keeps scores for its top 64 hits, so a memory
+found only by the keyword leg is usually scored too. With `floor_mode: shadow` (the default)
+nothing changes and each prompt appends a line to `logs/rust-recall-inject/floor.jsonl`:
+
+```json
+{"ts": 1764500000, "session": "...", "slug": "-root", "prompt": "<redacted, first 300 chars>",
+ "floor": 0.45, "mode": "shadow", "elapsed_ms": 212, "legs": {"keyword": "ok", "vector": "ok", "graph": "fast facts"},
+ "facts": 2, "items": [{"file": "a.md", "sources": ["keyword", "vector"], "cosine": 0.61,
+ "cosine_at_most": null, "decision": "keep"}]}
+```
+
+`decision` is `keep` (at or above the floor), `drop` (below it, or outside the scored window
+whose lowest score is below it), or `unknown` (no score: the vector leg failed or timed out, or
+the memory is not indexed yet). `enforce` drops the `drop` items before they are injected or
+marked seen; `unknown` is always kept. The file is owner-only, rotates to `floor.jsonl.1` at
+4 MiB, and is removed after 7 days without a prompt, like the hook's session state. A recall
+that errors or times out is logged with `error` instead of `items`. A `min_cosine` outside
+(0, 1) is off, and any `floor_mode` but `enforce` is `shadow`: a typo here must not make the
+config fail to load, because that turns the hook off. Calibrate per embedding model: the 0.45
+figure is bge-m3 on one store (on-topic memories 0.52-0.74, off-topic prompts at most 0.43).
 
 ### Graph views: Atlas, the API and the TUI
 
@@ -536,7 +574,7 @@ no dependency, and with it off nothing here runs.
 | Piece | What it is |
 |---|---|
 | Writer | `graph/graph_sync.py --insert` (extraction through `engram_llm`, then `memory_graph_insert.py`), run by the daemon's `graph` task in the add-on venv. Changed memories are refreshed with `graph/graph_maint.py --refresh-changed --apply`. `engram-native-graph-sync` refuses a graphiti selection (`graph add-on 'graphiti' is not written by this tool; its writer is graph/graph_sync.py`) and never runs under it. |
-| Full recall (`memory_recall` / `memory_recall_hybrid`) | the Python child `graph/memory_graph_recall.py --json --json-full`, in the add-on venv. In this mode the keyword and vector legs read `disabled: the graphiti add-on returns Graphiti's own ordering`, the result is Graphiti's order (no RRF), and the recall **fails closed**: if the graph leg does not answer, the call is an error (`Graphiti recall is unavailable: <why>`), not a partial answer. |
+| Full recall (`memory_recall` / `memory_recall_hybrid`) | the Python child `graph/memory_graph_recall.py --json --json-full`, in the add-on venv. In this mode the keyword and vector legs read `disabled: the graphiti add-on returns Graphiti's own ordering`, the result is Graphiti's order (no RRF), and the recall **fails closed**: if the graph leg does not answer, the call is an error (`Graphiti recall is unavailable: <why>`), not a partial answer. With `recall.graphiti_fuse: true`, Graphiti's ranking (asked for `k * 2` records) is instead one RRF voter with the keyword and vector legs, so a memory Graphiti has not extracted yet is still found, and a failed Graphiti leg degrades to the local legs with the reason in `legs.graph`. |
 | Prompt hook (fast mode) | one Cypher read, natively in Rust over Neo4j's HTTP endpoint: facts of the entities whose name equals a query token (up to 32 tokens of 4+ characters, stopwords removed), live facts only. |
 | MCP tools | `engram-graph` (`graph/mg_mcp_server.py`): `memory_search_facts`, `memory_neighbors`, `memory_stats`, registered by the installer. |
 | Neo4j | `graph/docker-compose.yml`: `neo4j:5.26-community`, container `memgraph-neo4j`, bound to `127.0.0.1:7474` (HTTP) and `127.0.0.1:7687` (Bolt). |
@@ -993,8 +1031,9 @@ approval mode it prompts in an interactive session and is refused under `codex e
 `memory_recall`'s own description follows the selected graph add-on, because the two differ in
 what a recall does. Under `graphiti` (selected and built in) it reads "Primary memory recall.
 Uses the configured graph backend; Graphiti compatibility preserves Graphiti ordering exactly."
-(the keyword and vector legs are suppressed there); with any other graph it reads "Primary
-memory recall: keyword index, vector search and the SQLite graph, fused."
+(the keyword and vector legs are suppressed there), or "Primary memory recall: keyword index,
+vector search and the Graphiti graph, fused." with `recall.graphiti_fuse: true`; with any other
+graph it reads "Primary memory recall: keyword index, vector search and the SQLite graph, fused."
 
 `wiki_fetch` is what makes the feature useful: search finds the section, fetch
 returns the surrounding document. A truncated fragment is what the memory path

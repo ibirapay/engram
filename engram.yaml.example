@@ -457,6 +457,14 @@ recall:
     k: 4                         # memories per injection (post-dedup)
     max_facts: 6                 # 1-hop graph facts per injection
     timeout_ms: 2500             # WALL-CLOCK budget for the whole injection
+    # Relevance floor on the prompt/memory cosine (0 = off). shadow logs what it
+    # would drop to logs/rust-recall-inject/floor.jsonl and injects as before;
+    # enforce drops it. Calibrate per embedding model (0.45 measured on bge-m3).
+    min_cosine: 0
+    floor_mode: shadow
+  # graphiti add-on only: fuse Graphiti's ranking with the keyword and vector legs,
+  # so memories Graphiti has not extracted yet are still recalled (CONFIG.md).
+  graphiti_fuse: false
 
 # Local MCP servers wired into interactive sessions. Recall lives on `engram-rust`
 # (the Rust engram-mcp binary); `engram-graph` (graph/mg_mcp_server.py) and the

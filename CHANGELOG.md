@@ -507,6 +507,47 @@ copy tool (`engram-graph-copy`). The entries below are grouped by series.
     when a vault is added or removed.
   - Not changed: the SilverBullet path still hard-codes `homelab|mjsv|bbhost|dseclab`, and Atlas
     still builds a link for a tenant that has no editor container.
+- **Recall: the legs run at once, a fused Graphiti mode, and a relevance floor for the hook.**
+  Measured on a copy of a real store (78 memories, 42 on-topic and 8 off-topic prompts, bge-m3):
+  the right memory was in the hook's top 4 for every on-topic prompt, but every off-topic
+  prompt injected 4 memories too, because RRF fuses by rank only and nothing set a floor.
+  - **Concurrent legs.** Keyword, vector and graph now run concurrently, so a recall costs its
+    slowest leg rather than the sum. The keyword leg runs on the blocking pool: its SQLite
+    calls could stall the runtime, and with it the hook's own deadline. In the hook (fast mode)
+    every leg has its own deadline (vector and graph 2/5 of `recall.inject.timeout_ms`, keyword
+    3/5), so a stalled Neo4j costs the prompt its facts (`legs.graph: fast: timed out after
+    ...`) and not its keyword results, and the hook shuts its runtime down without waiting for
+    a leg that outlived its deadline.
+  - **The hook never waits for the keyword index.** A current index answers. A missing, stale
+    or locked one (200 ms lock wait; it was 3 s, which no async deadline could interrupt) is
+    skipped: the store is scanned (same BM25 ranking) and the index is synced after the
+    answer. Measured on a busy disk: a first index build took 14.7 s for 78 memories, so the
+    old sync-first hook injected nothing on every prompt until the index existed; the scan
+    takes about 60 ms. `KeywordIndex::is_current` is the new read-only check. With the
+    `sqlite` graph the hook no longer creates a missing `graph.db` on the runtime thread.
+  - **`recall.graphiti_fuse`** (default `false`). Under `addons.graph: graphiti`, full recall
+    returns Graphiti's order alone, so a memory whose episode is not yet extracted (about 40 s
+    each, capped per daemon run) is invisible to `memory_recall` until then. With the switch,
+    Graphiti's ranking is one RRF voter among the keyword and vector legs (`hybrid.weights`),
+    Graphiti's records keep their facts, and a failed Graphiti leg degrades to the local legs
+    (reported in `legs.graph`) instead of failing the recall. `memory_recall`'s description then
+    reads "... keyword index, vector search and the Graphiti graph, fused."
+  - **Cosine scores on results.** The vector leg keeps scores for its top 64 (one request, no
+    second embedding; only the top `k * 2` vote). Each result carries `cosine`, or
+    `cosine_at_most` when the leg answered without scoring it (the window's lowest score, or
+    the Qdrant threshold). Both are omitted when nothing is known.
+  - **`recall.inject.min_cosine` / `floor_mode`** (default off). A floor on the cosine of
+    injected memories. `shadow` (the default mode) changes nothing and appends one line per
+    prompt to `logs/rust-recall-inject/floor.jsonl` (mode 600; the redacted first 300
+    characters of the prompt, each result's scores and keep/drop decision, the legs and the
+    elapsed time; rotated at 4 MiB). `enforce` also drops the memories under the floor. A
+    memory with no score (the vector leg failed or timed out, or it is not indexed yet) is
+    always kept, and the floor runs before the per-session dedup, so a dropped memory can still
+    be injected later in the session. On the measurement above, 0.45 removed every off-topic
+    injection and lost no on-topic hit. That evidence is one store, so start in `shadow` and
+    look at the log before enforcing. A `min_cosine` outside (0, 1) and any `floor_mode`
+    other than `enforce` are read as off and as `shadow`, rather than making the config fail
+    to load (which would turn the hook off).
 
 ## 1.9.2 — power-cut safe writes
 

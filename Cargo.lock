@@ -637,6 +637,7 @@ dependencies = [
  "engram-tenant",
  "engram-vector",
  "engram-wiki",
+ "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
