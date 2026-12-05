@@ -5,7 +5,8 @@
 //! needs no API token, binds nothing, and still answers when the config is missing or
 //! invalid (the failure is part of the report, not an error of the command).
 
-use engram_addons::{ADDONS, AddonDescriptor, AddonKind, GraphAddon, REGISTRY_VERSION};
+use crate::connected::{self, ClientPaths};
+use engram_addons::{ADDONS, AddonDescriptor, AddonKind, GraphAddon, REGISTRY_VERSION, embed};
 use engram_config::{Config, GraphSelection, GraphSource, WikiSource};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -24,10 +25,19 @@ pub struct AddonRow {
     #[serde(flatten)]
     pub descriptor: &'static AddonDescriptor,
     /// When a config loaded: `true`/`false` on graph rows, on the wiki row (the wiki
-    /// is on for at least one tenant), on llm rows (the top-level `backend:` names it)
-    /// and on the vector row (`vector_store.enabled`). `null` otherwise, and on the
-    /// kinds with no selection key (embed, agent).
+    /// is on for at least one tenant), on llm rows (the top-level `backend:` names it),
+    /// on the vector row (`vector_store.enabled`) and on the embed provider rows (the
+    /// effective `embed.provider`). `null` otherwise: the `onnx` row, which no key
+    /// selects, and the agent kind (see [`AddonRow::connected`]).
     pub selected: Option<bool>,
+    /// Agent rows only (`null` elsewhere): whether engram is wired into the client,
+    /// read from its config files (see [`crate::connected`]). `true` = every piece the
+    /// installer wires is there, `false` = the client is installed and one is missing,
+    /// `null` = no config for the client was found.
+    pub connected: Option<bool>,
+    /// Agent rows only: each piece (`mcp`, `hook`, `plugin`) and whether it is present.
+    /// `null` for the other kinds and when `connected` is `null`.
+    pub wiring: Option<BTreeMap<&'static str, bool>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,6 +110,15 @@ pub fn addons_report(config_path: &Path) -> AddonsReport {
 /// [`addons_report`] with the environment value passed in, so tests need no process
 /// environment.
 pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport {
+    addons_report_in(config_path, env, &ClientPaths::from_process(config_path))
+}
+
+/// [`addons_report_with`] with where the agent clients keep their config passed in too.
+pub fn addons_report_in(
+    config_path: &Path,
+    env: Option<&str>,
+    clients: &ClientPaths,
+) -> AddonsReport {
     let loaded = Config::load(config_path);
     let (graph, wiki, unknown_keys, error) = match &loaded {
         Ok(config) => {
@@ -125,17 +144,30 @@ pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport
         .as_ref()
         .ok()
         .map(|config| config.vector_store.enabled);
+    let embed_provider = loaded.as_ref().ok().map(|config| config.embed_provider());
     let addons = ADDONS
         .iter()
-        .map(|descriptor| AddonRow {
-            descriptor,
-            selected: match (descriptor.kind, &selected_graph) {
-                (AddonKind::Graph, Some(name)) => Some(descriptor.name == name),
-                (AddonKind::Wiki, _) => wiki_effective,
-                (AddonKind::Llm, _) => backend.as_deref().map(|name| descriptor.name == name),
-                (AddonKind::Vector, _) => vector_enabled,
-                _ => None,
-            },
+        .map(|descriptor| {
+            let connection = (descriptor.kind == AddonKind::Agent)
+                .then(|| connected::detect(descriptor.name, clients))
+                .flatten();
+            AddonRow {
+                descriptor,
+                selected: match (descriptor.kind, &selected_graph) {
+                    (AddonKind::Graph, Some(name)) => Some(descriptor.name == name),
+                    (AddonKind::Wiki, _) => wiki_effective,
+                    (AddonKind::Llm, _) => backend.as_deref().map(|name| descriptor.name == name),
+                    (AddonKind::Vector, _) => vector_enabled,
+                    (AddonKind::Embed, _) if embed::is_provider(descriptor) => {
+                        embed_provider.map(|name| descriptor.name == name)
+                    }
+                    _ => None,
+                },
+                connected: connection.as_ref().and_then(|c| c.connected),
+                wiring: connection
+                    .filter(|c| c.connected.is_some())
+                    .map(|c| c.wiring),
+            }
         })
         .collect();
     AddonsReport {
@@ -299,6 +331,25 @@ pub fn render_human(report: &AddonsReport) -> String {
             out.push_str(&format!("{problem}\n"));
         }
     }
+    for row in &report.addons {
+        let (Some(connected), Some(wiring)) = (row.connected, &row.wiring) else {
+            continue;
+        };
+        let missing: Vec<&str> = wiring
+            .iter()
+            .filter(|(_, present)| !**present)
+            .map(|(piece, _)| *piece)
+            .collect();
+        out.push_str(&if connected {
+            format!("agent {}: connected\n", row.descriptor.name)
+        } else {
+            format!(
+                "agent {}: not connected (missing: {})\n",
+                row.descriptor.name,
+                missing.join(", ")
+            )
+        });
+    }
     for key in &config.unknown_keys {
         out.push_str(&format!(
             "unknown key under addons: '{key}' (this build does not use it)\n"
@@ -335,6 +386,15 @@ mod tests {
             .iter()
             .find(|row| row["kind"] == kind && row["name"] == name)
             .unwrap_or_else(|| panic!("no {kind}/{name} row in {json}"))
+    }
+
+    /// Client config paths that hold nothing: a test must not read the HOME or the
+    /// `CLAUDE_CONFIG_DIR` of whoever runs it.
+    fn no_clients() -> ClientPaths {
+        ClientPaths {
+            home: std::env::temp_dir().join("engram-addons-cmd-no-clients"),
+            ..ClientPaths::default()
+        }
     }
 
     fn json_of(report: &AddonsReport) -> serde_json::Value {
@@ -746,7 +806,7 @@ mod tests {
     #[test]
     fn the_table_lists_every_row_with_its_columns() {
         let path = config("table", "backend: ollama\n");
-        let human = render_human(&addons_report_with(&path, None));
+        let human = render_human(&addons_report_in(&path, None, &no_clients()));
         fs::remove_dir_all(path.parent().unwrap()).ok();
         let lines: Vec<&str> = human.lines().collect();
         assert!(lines[0].starts_with("KIND"), "{human}");
@@ -766,5 +826,103 @@ mod tests {
                 && line.contains("yes")),
             "{human}"
         );
+    }
+
+    /// The embed provider rows: `selected` follows the effective `embed.provider` (the
+    /// registry's one answer, `Config::embed_provider`), and `onnx` is selected by nothing.
+    #[test]
+    fn the_embed_rows_follow_embed_provider() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/embed_providers.json"))
+                .unwrap();
+        let clients = no_clients();
+        for case in fixture["embed_cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let path = config("embed-case", case["yaml"].as_str().unwrap());
+            let json = json_of(&addons_report_in(&path, None, &clients));
+            fs::remove_dir_all(path.parent().unwrap()).ok();
+            let expected = case["expected_provider"].as_str().unwrap();
+            let selected: Vec<&str> = json["addons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["kind"] == "embed" && row["selected"] == true)
+                .map(|row| row["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(selected, [expected], "{name}");
+            assert!(row(&json, "embed", "onnx")["selected"].is_null(), "{name}");
+        }
+        // no config: nothing is selected, not even by default
+        let missing = std::env::temp_dir().join("engram-addons-cmd-absent/engram.yaml");
+        let json = json_of(&addons_report_in(&missing, None, &clients));
+        for provider in ["llama_cpp", "ollama", "fastembed", "onnx"] {
+            assert!(row(&json, "embed", provider)["selected"].is_null());
+        }
+        assert_eq!(
+            row(&json, "embed", "llama_cpp")["aliases"],
+            serde_json::json!(["openai"])
+        );
+        assert_eq!(
+            row(&json, "embed", "ollama")["services"],
+            serde_json::json!([{"name": "ollama", "config_key": "ollama.host"}])
+        );
+    }
+
+    /// `connected` and `wiring` are on the agent rows only, read from the client paths
+    /// given, and reach both outputs.
+    #[test]
+    fn agent_rows_report_whether_engram_is_wired_in() {
+        let path = config("connected", "backend: ollama\n");
+        let home = path.parent().unwrap().join("home");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"command": "/c/engram-recall-hook"}]}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers": {"engram-rust": {}}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let clients = ClientPaths {
+            home,
+            ..ClientPaths::default()
+        };
+        let report = addons_report_in(&path, None, &clients);
+        let json = json_of(&report);
+        let claude = row(&json, "agent", "claude_code");
+        assert_eq!(claude["connected"], true);
+        assert_eq!(
+            claude["wiring"],
+            serde_json::json!({"hook": true, "mcp": true})
+        );
+        assert!(claude["selected"].is_null());
+        let codex = row(&json, "agent", "codex");
+        assert_eq!(codex["connected"], false);
+        assert_eq!(
+            codex["wiring"],
+            serde_json::json!({"hook": false, "mcp": false})
+        );
+        let hermes = row(&json, "agent", "hermes");
+        assert!(hermes["connected"].is_null() && hermes["wiring"].is_null());
+        // every other kind carries the fields as null
+        for row in json["addons"].as_array().unwrap() {
+            if row["kind"] != "agent" {
+                assert!(
+                    row["connected"].is_null() && row["wiring"].is_null(),
+                    "{row}"
+                );
+            }
+        }
+        let human = render_human(&report);
+        assert!(human.contains("agent claude_code: connected"), "{human}");
+        assert!(
+            human.contains("agent codex: not connected (missing: hook, mcp)"),
+            "{human}"
+        );
+        assert!(!human.contains("agent hermes"), "{human}");
+        fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

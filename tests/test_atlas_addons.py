@@ -25,7 +25,8 @@ FAILURES = []
 
 # The fields AddonsPage / AddonCard read, per row and in the config block.
 ROW_FIELDS = {"kind", "name", "summary", "contract_version", "capabilities", "services",
-              "install_deps", "feature", "compiled", "aliases", "selected"}
+              "install_deps", "feature", "compiled", "aliases", "selected", "connected",
+              "wiring"}
 CONFIG_FIELDS = {"path", "loaded", "error", "graph", "wiki", "unknown_keys"}
 
 REPORT = {
@@ -38,6 +39,10 @@ REPORT = {
          "capabilities": [], "services": [{"name": "neo4j", "config_key": "graph.neo4j_uri"}],
          "install_deps": [], "feature": "neo4j", "compiled": False, "aliases": ["native"],
          "selected": False},
+        {"kind": "agent", "name": "codex", "summary": "c", "contract_version": 0,
+         "capabilities": [], "services": [], "install_deps": [], "feature": None,
+         "compiled": True, "aliases": [], "selected": None, "connected": False,
+         "wiring": {"hook": True, "mcp": False}},
     ],
     "config": {"path": "x", "loaded": True, "error": None,
                "graph": {"addon": "sqlite", "raw": "sqlite", "source": "default",

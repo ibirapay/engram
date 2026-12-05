@@ -316,6 +316,12 @@ pub struct VectorRecall {
     /// nothing reads it in any leg.
     #[serde(default)]
     pub threshold: f64,
+    /// Minimum cosine for a wiki chunk, sent to Qdrant as `score_threshold`. Unset
+    /// (the default) sends none, which is the historical behaviour: `threshold`
+    /// above never applied to the wiki. A set value is honoured as written, `0`
+    /// included; a value that is not finite (`.nan`, `.inf`) counts as unset.
+    #[serde(default)]
+    pub wiki_threshold: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -377,6 +383,38 @@ pub struct Recall {
     /// recall. Off by default: the add-on's documented contract is Graphiti's order.
     #[serde(default)]
     pub graphiti_fuse: bool,
+    /// With the Graphiti add-on, how the files of a recall are ordered: `count` (the
+    /// default, the pre-2.1 order) ranks a file by how many facts name it; `best` by
+    /// its best (lowest) edge rank, ties by fact count. A string, read through
+    /// [`Recall::graphiti_file_rank_best`]: an unknown word means `count` instead of
+    /// a failed load (an unloadable config turns the hook off).
+    #[serde(default)]
+    pub graphiti_file_rank: String,
+    /// `recall.vector`: how the vector leg phrases its query.
+    #[serde(default)]
+    pub vector: RecallVector,
+    /// At most this many chunks of one wiki page in a `wiki_search` answer; the
+    /// answer is backfilled from deeper candidates so it still has `k` hits when the
+    /// vault allows. `0` (the default) = no cap.
+    #[serde(default)]
+    pub wiki_max_chunks_per_page: usize,
+}
+
+/// `recall.vector`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct RecallVector {
+    /// The longest query (in characters) the vector leg sends to the embedder; the
+    /// keyword leg always sees the whole prompt. `0` (the default) = no cap. A longer
+    /// query is cut at a word boundary (see [`Config::embed_query_text`]).
+    #[serde(default)]
+    pub max_query_chars: usize,
+}
+
+impl Recall {
+    /// Whether `recall.graphiti_file_rank` asks for the best-edge-rank order.
+    pub fn graphiti_file_rank_best(&self) -> bool {
+        self.graphiti_file_rank.trim() == "best"
+    }
 }
 
 impl Default for Recall {
@@ -387,6 +425,9 @@ impl Default for Recall {
             hybrid: Hybrid::default(),
             inject: Inject::default(),
             graphiti_fuse: false,
+            graphiti_file_rank: String::new(),
+            vector: RecallVector::default(),
+            wiki_max_chunks_per_page: 0,
         }
     }
 }
@@ -1199,6 +1240,14 @@ impl Config {
         format!("{}{}", self.embed.query_prefix, text)
     }
 
+    /// The text the vector leg sends to the embedder for `query`: the query prefix,
+    /// then the query cut to `recall.vector.max_query_chars` ([`truncate_query`]).
+    /// The prefix is not counted against the cap. Use this for recall's embedding
+    /// only; the keyword leg and the logs keep the whole prompt.
+    pub fn embed_query_text(&self, query: &str) -> String {
+        self.query_text(truncate_query(query, self.recall.vector.max_query_chars))
+    }
+
     pub fn profiles(&self) -> Vec<ModelProfile> {
         let generation = ModelProfile {
             role: "reasoning",
@@ -1215,6 +1264,35 @@ impl Config {
             expected_dimension: Some(self.embed.dim),
         };
         vec![generation, embedding]
+    }
+}
+
+/// `text` cut to at most `max_chars` characters, on a word boundary when the cut would
+/// split a word, and never inside a UTF-8 sequence (the cut is counted in `char`s).
+/// The head is kept: a prompt states its request first. `0`, or a text that already
+/// fits, comes back whole. Trailing whitespace is trimmed from a cut text. When the
+/// first `max_chars` characters hold no whitespace at all (one long token), the cut
+/// is made at `max_chars` exactly.
+pub fn truncate_query(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return text;
+    }
+    let Some((cut, _)) = text.char_indices().nth(max_chars) else {
+        return text; // at most `max_chars` characters
+    };
+    let head = &text[..cut];
+    // Cutting exactly before whitespace already ends on a word.
+    let on_boundary = text[cut..].chars().next().is_some_and(char::is_whitespace);
+    let kept = if on_boundary {
+        head
+    } else {
+        head.rfind(char::is_whitespace)
+            .map_or(head, |space| &head[..space])
+    };
+    // A text that starts with a long token after blanks must not become empty.
+    match kept.trim_end() {
+        "" => head,
+        kept => kept,
     }
 }
 
@@ -1999,6 +2077,97 @@ mod tests {
         )
         .unwrap();
         assert!(config.rust_reasoning_supported());
+    }
+
+    #[test]
+    fn truncate_query_cuts_on_a_word_or_char_boundary() {
+        // 0 and a fitting text are untouched
+        assert_eq!(truncate_query("one two three", 0), "one two three");
+        assert_eq!(truncate_query("one two three", 13), "one two three");
+        assert_eq!(truncate_query("one two three", 99), "one two three");
+        assert_eq!(truncate_query("", 5), "");
+        // a cut inside a word backs up to the previous word
+        assert_eq!(truncate_query("one two three", 10), "one two");
+        // a cut exactly before a space keeps the whole word
+        assert_eq!(truncate_query("one two three", 7), "one two");
+        assert_eq!(truncate_query("one two  three", 8), "one two");
+        // one long token, and blanks then a long token: cut at the char limit
+        assert_eq!(truncate_query("abcdefghij", 4), "abcd");
+        assert_eq!(truncate_query("  abcdefghij", 4), "  ab");
+        // never inside a UTF-8 sequence: the limit counts chars, not bytes
+        assert_eq!(truncate_query("ééééé", 3), "ééé");
+        assert_eq!(truncate_query("日本語のテキスト", 4), "日本語の");
+        assert_eq!(truncate_query("héllo wörld ünï", 9), "héllo");
+        assert_eq!(truncate_query("a😀b😀c", 3), "a😀b");
+    }
+
+    #[test]
+    fn embed_query_text_prefixes_and_caps_the_query() {
+        let mut config: Config =
+            serde_yaml::from_str("embed: {query_prefix: 'query: ', dim: 4}\n").unwrap();
+        // the default is no cap, and `query_text` is untouched either way
+        assert_eq!(config.recall.vector.max_query_chars, 0);
+        assert_eq!(
+            config.embed_query_text("one two three"),
+            "query: one two three"
+        );
+        config.recall.vector.max_query_chars = 7;
+        assert_eq!(config.embed_query_text("one two three"), "query: one two");
+        assert_eq!(config.query_text("one two three"), "query: one two three");
+        let parsed: Config =
+            serde_yaml::from_str("recall:\n  vector:\n    max_query_chars: 300\n").unwrap();
+        assert_eq!(parsed.recall.vector.max_query_chars, 300);
+    }
+
+    #[test]
+    fn recall_2_1_keys_default_to_todays_behaviour() {
+        let config: Config = serde_yaml::from_str("{}\n").unwrap();
+        assert_eq!(config.recall.wiki_max_chunks_per_page, 0);
+        assert!(!config.recall.graphiti_file_rank_best());
+        assert_eq!(config.vector_store.recall.wiki_threshold, None);
+        let config: Config = serde_yaml::from_str(
+            "recall: {graphiti_file_rank: best, wiki_max_chunks_per_page: 2}\n\
+             vector_store: {recall: {wiki_threshold: 0.4}}\n",
+        )
+        .unwrap();
+        assert!(config.recall.graphiti_file_rank_best());
+        assert_eq!(config.recall.wiki_max_chunks_per_page, 2);
+        assert_eq!(config.vector_store.recall.wiki_threshold, Some(0.4));
+        // an unknown word is `count`, not a load error
+        for word in ["count", "", "Best", "worst", "best-ish"] {
+            let config: Config =
+                serde_yaml::from_str(&format!("recall: {{graphiti_file_rank: '{word}'}}\n"))
+                    .unwrap();
+            assert!(!config.recall.graphiti_file_rank_best(), "{word:?}");
+        }
+    }
+
+    /// `embed_provider()` is the resolution `tests/fixtures/embed_providers.json` pins
+    /// for the registry's `selected` column and for `bin/engram_addons.py`.
+    #[test]
+    fn embed_provider_resolution_matches_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/embed_providers.json"))
+                .unwrap();
+        let providers: Vec<&str> = fixture["embed_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        for case in fixture["embed_cases"].as_array().unwrap() {
+            let config: Config = serde_yaml::from_str(case["yaml"].as_str().unwrap()).unwrap();
+            let expected = case["expected_provider"].as_str().unwrap();
+            assert_eq!(config.embed_provider(), expected, "{}", case["name"]);
+            assert!(providers.contains(&expected), "{}", case["name"]);
+        }
+        // every registry provider row is something embed_provider() can return
+        for row in engram_addons::ADDONS
+            .iter()
+            .filter(|row| engram_addons::embed::is_provider(row))
+        {
+            assert!(providers.contains(&row.name), "{}", row.name);
+        }
     }
 
     #[test]

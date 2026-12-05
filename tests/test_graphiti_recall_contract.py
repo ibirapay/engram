@@ -14,7 +14,9 @@ search and the two Cypher statements.
   * `--json-full` prints the whole reply, `--json` still prints the bare array
     (the older callers), and the markdown view is unchanged;
   * `--group` is scoped into the search and both statements, and never leaks
-    into the query text.
+    into the query text;
+  * `recall.graphiti_file_rank`: `count` (default) orders files by fact count, `best`
+    by their best edge rank (ties by count), read from engram.yaml, unknown = count.
 """
 import asyncio
 import contextlib
@@ -199,6 +201,65 @@ def main():
         check("the markdown view is unchanged", markdown.startswith("## Recalled memories (top 1 for: q)"), True)
         check("the markdown view has no contract field", "contract" in markdown, False)
         check("no arguments prints usage", "usage:" in cli([]), True)
+
+        # 6. recall.graphiti_file_rank. Edges arrive best first: the single best edge
+        # names only z.md, the next three each name a.md (so a.md has the most facts),
+        # and m.md is named by edges 2 and 3.
+        edges = [Edge("best fact about z", ["epz"]),
+                 Edge("a1", ["epa", "epm"]),
+                 Edge("a2", ["epa", "epm"]),
+                 Edge("a3", ["epa"])]
+        rows = [{"uuid": u, "file": f, "name": f, "desc": "", "type": ""}
+                for u, f in (("epz", "z.md"), ("epa", "a.md"), ("epm", "m.md"))]
+
+        def files_for(mode, k=8):
+            holder["g"] = FakeGraphiti(edges=edges, episode_rows=rows)
+            return [r["file"] for r in run(mod.recall_records("q", k, None, file_rank=mode))["records"]]
+
+        check("count: the file with the most facts leads, ties keep first-seen order",
+              files_for("count"), ["a.md", "m.md", "z.md"])
+        check("best: the file of the best edge leads", files_for("best"),
+              ["z.md", "a.md", "m.md"])
+        check("best: k still cuts the ordered list", files_for("best", 2), ["z.md", "a.md"])
+        check("an unknown mode is count", files_for("worst"), files_for("count"))
+        # a tie on best rank (one edge names both) falls back to the fact count
+        tie_edges = [Edge("t1", ["epm", "epa"]), Edge("t2", ["epa"])]
+        check("best: equal best ranks order by fact count",
+              [u for u in mod.rank_episodes(
+                  tie_edges, {"epm": ["t1"], "epa": ["t1", "t2"]}, "best")], ["epa", "epm"])
+        check("count and best differ only in the order", sorted(files_for("best")),
+              sorted(files_for("count")))
+        # facts per record are the same under both modes
+        holder["g"] = FakeGraphiti(edges=edges, episode_rows=rows)
+        by_best = {r["file"]: r["facts"]
+                   for r in run(mod.recall_records("q", 8, None, file_rank="best"))["records"]}
+        check("best: facts keep their order", by_best["a.md"], ["a1", "a2", "a3"])
+
+        # the mode comes from engram.yaml; anything but `best` is count
+        import memory_ai
+        cfg_path = Path(home) / "engram.yaml"
+        old_path = memory_ai.CONFIG_PATH
+        memory_ai.CONFIG_PATH = cfg_path
+        try:
+            for text, want in (("recall:\n  graphiti_file_rank: best\n", "best"),
+                               ("recall:\n  graphiti_file_rank: ' best '\n", "best"),
+                               ("recall:\n  graphiti_file_rank: count\n", "count"),
+                               ("recall:\n  graphiti_file_rank: Best\n", "count"),
+                               ("recall:\n  graphiti_file_rank: 3\n", "count"),
+                               ("recall: {}\n", "count"),
+                               ("graph: {}\n", "count")):
+                cfg_path.write_text(text)
+                check("file_rank_mode for %r" % text, mod.file_rank_mode(), want)
+            cfg_path.unlink()
+            check("no config is count", mod.file_rank_mode(), "count")
+            # end to end: no explicit mode, so recall_records reads the config
+            cfg_path.write_text("recall:\n  graphiti_file_rank: best\n")
+            holder["g"] = FakeGraphiti(edges=edges, episode_rows=rows)
+            check("recall_records follows the config",
+                  [r["file"] for r in run(mod.recall_records("q", 8))["records"]],
+                  ["z.md", "a.md", "m.md"])
+        finally:
+            memory_ai.CONFIG_PATH = old_path
 
     if FAILURES:
         print("\n".join(FAILURES))

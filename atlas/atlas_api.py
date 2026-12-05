@@ -834,6 +834,54 @@ def atlas_tenants():
             "wiki": _wiki_report(cfg, any(row["wiki"] for row in out))}
 
 
+UNASSIGNED_HINT = (
+    "To give one of these stores to a tenant, add its slug to that tenant's `slugs:` list in "
+    "engram.yaml (CONFIG.md, \"Tenants: agent identities\"), then reindex it into the tenant's "
+    "collection (`engram-index --slug <slug>`) and re-sync its graph "
+    "(`engram-native-graph-sync`); see \"Migrating existing stores\". A slug that two tenants "
+    "claim fails config validation. Until then nothing recalls, indexes or graphs this store "
+    "under a tenant, and it is never adopted by one."
+)
+
+
+def _store_modified(project_dir: Path):
+    """Newest mtime (epoch seconds) among a store's memories, or None when it has none."""
+    newest = None
+    for path in _memory_files(project_dir):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue        # vanished between the listing and the stat
+        if newest is None or mtime > newest:
+            newest = mtime
+    return int(newest) if newest is not None else None
+
+
+@app.get("/api/atlas/unassigned-stores")
+def atlas_unassigned_stores():
+    """Memory stores under the projects dir that no tenant in engram.yaml owns: `slug`,
+    `label`, memory `count` and `modified` (newest memory, epoch seconds; null for an
+    empty store), newest first. A tenanted install refuses to recall, index or graph such
+    a store, so it is otherwise invisible. Read-only: nothing here assigns one; `hint`
+    says how to. `enabled` is false on an untenanted install, where the legacy tenant owns
+    every store and none is unassigned."""
+    tenanted, owner = _ownership()
+    if not tenanted:
+        return {"enabled": False, "stores": [], "count": 0, "memories": 0,
+                "hint": "No tenants are configured, so the legacy install owns every store "
+                        "and none is unassigned."}
+    stores = []
+    for project_dir in _project_dirs():
+        if owner(project_dir.name):
+            continue
+        stores.append({"slug": project_dir.name, "label": _project_label(project_dir.name),
+                       "count": len(_memory_files(project_dir)),
+                       "modified": _store_modified(project_dir)})
+    stores.sort(key=lambda row: (row["modified"] is None, -(row["modified"] or 0), row["slug"]))
+    return {"enabled": True, "stores": stores, "count": len(stores),
+            "memories": sum(row["count"] for row in stores), "hint": UNASSIGNED_HINT}
+
+
 def _synced_files_cached(slugs: list[str]) -> tuple[dict, str]:
     """({slug: row}, why) from `synced-files`, asked at most once per _PENDING_TTL for the
     same set of stores (the Pending page polls every 5 s). A failed ask is cached too: a

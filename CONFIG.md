@@ -205,7 +205,38 @@ under `addons:`.
 |---|---|---|
 | `vector` | `qdrant` (service `vector_store.url`, compose `vector/docker-compose.yml`) | `vector_store.enabled` |
 | `llm` | `ollama` (`ollama.host`), `llama_cpp` (`llama_cpp.url`), `claude`, `ccg` | the top-level `backend:` names it |
-| `agent` | `claude_code`, `codex`, `hermes`, `opencode` | `-` (the installer wires each client it finds) |
+| `agent` | `claude_code`, `codex`, `hermes`, `opencode` | `-` (the installer wires each client it finds); see `connected` below |
+
+The `embed` kind has one more family of descriptor rows besides `onnx`: one per `embed.provider`
+value, `llama_cpp` (alias `openai`; any OpenAI-compatible `/v1/embeddings` endpoint, service
+`embed.url`, the provider the Rust indexer serves), `ollama` (service `ollama.host`) and
+`fastembed` (in-process CPU embedding from Python, no service). Their `selected` is the
+effective provider: an explicit `embed.provider` (case and surrounding blanks ignored), else
+`ollama` while the generation `backend:` is `ollama` (the default), else `fastembed`, the same
+rule as `engram_llm._embed_provider`, so exactly one of the three is `true` whenever the config
+loads. `onnx` stays `null`: nothing in `engram.yaml` selects it. `tests/fixtures/embed_providers.json`
+pins the names, the alias and the resolution for the Rust registry and `bin/engram_addons.py`
+(`EMBED_PROVIDERS`, `embed_provider()`).
+
+**Agent `connected`.** Each `agent` row carries `connected` and `wiring` next to `selected`
+(both `null` on every other kind). `connected` answers "is engram wired into this client?"
+from the client's own config files, read-only, with nothing run: `true` when every piece the
+installer wires is present, `false` when the client is there and a piece is missing, `null` when
+none of its config exists (not installed, or this process runs under another `HOME`). `wiring` says
+which piece, as booleans only; no value from those files is ever read out.
+
+| client | looked at | pieces |
+|---|---|---|
+| `claude_code` | `settings.json` in `$CLAUDE_CONFIG_DIR`, in the directory of `engram.yaml` and in `~/.claude`; `.claude.json` in `$CLAUDE_CONFIG_DIR` and in `$HOME` | `mcp`: `mcpServers.engram-rust`; `hook`: a `UserPromptSubmit` command running `engram-recall-hook` |
+| `codex` | `$CODEX_HOME` (default `~/.codex`): `config.toml`, `hooks.json` | `mcp`: a `[mcp_servers.engram-rust]` table; `hook`: the same `UserPromptSubmit` command |
+| `hermes` | `$HERMES_HOME` (default `~/.hermes`): `config.yaml` | `mcp`: `mcp_servers.engram` (or `engram-rust`); `hook`: a `hooks.pre_llm_call` command running `hermes-recall-hook` |
+| `opencode` | `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`): `opencode.json*`, `plugins/` | `mcp`: an `"engram…"` server key (the installer's own test); `plugin`: `plugins/engram-recall.ts`, or any plugin running `engram-recall-hook` |
+
+It describes the process that asks: Atlas runs `addons list` as itself, so an Atlas started under
+a different `HOME` or without `CLAUDE_CONFIG_DIR` reports `null` or `false` for a client wired
+somewhere else. The Atlas Add-ons page shows it as Connected / Not connected / Not detected on
+each agent card, with the pieces. It does not check that the client trusts the hook (Codex
+asks for that separately; `engram_codex.py status` does) or that the binary still runs.
 
 `engram-app addons list` prints the table (`--json` for scripts: `registry_version`, one row per add-on
 with its `compiled` flag, capabilities and `selected`, and a `config` block, excerpted below). It reads
@@ -389,7 +420,36 @@ recall:
     min_cosine: 0                # relevance floor; 0 = off (0.45 measured on bge-m3)
     floor_mode: shadow           # shadow = log only | enforce = drop under the floor
   graphiti_fuse: false           # graphiti add-on: fuse Graphiti with keyword + vector
+  graphiti_file_rank: count      # graphiti add-on: order files by fact count | best edge rank
+  vector:
+    max_query_chars: 0           # cap on the query text sent to the embedder; 0 = no cap
 ```
+
+**File order in Graphiti mode.** `recall.graphiti_file_rank` decides how the add-on orders the
+files of a recall. `count` (the default, and the order before 2.1) ranks a file by how many of
+the returned facts name it, so a file named by three weak facts outranks a file named by the one
+fact Graphiti ranked first. `best` ranks a file by its best (lowest) edge rank, the position of
+its best fact in Graphiti's own result list, and breaks a tie by fact count. The facts listed
+under each file, the `k` cut and the fused mode (`graphiti_fuse`, where this order is one RRF
+voter) work the same either way. The ordering runs in `graph/memory_graph_recall.py`, which reads
+the key from the `engram.yaml` the recall passes it (`ENGRAM_CONFIG`); an unknown word is
+`count`, never a load error. Re-run `install.sh` (or `update.sh`) so the installed script is the
+one that knows the key; an older script ignores it and keeps ordering by count.
+
+**Capping the embedded query.** The hook's vector leg has 2/5 of `inject.timeout_ms` to embed the
+prompt and search Qdrant. On a CPU embedder (bge-m3 on a CPU llama-server runs at about 110
+tokens/s) a prompt over roughly 350 characters misses that deadline, the leg reads
+`timed out after ...ms`, and the relevance floor logs those memories as `unknown`.
+`recall.vector.max_query_chars` truncates **only the text sent to the embedder**: the head of the
+prompt, cut on a word boundary (or at the limit when the first `max_query_chars` characters hold
+no whitespace), never inside a multi-byte character; the limit counts characters, and
+`embed.query_prefix` is added on top of it. The keyword leg, the graph fact read and the
+`query` echoed in the answer keep the whole prompt. It applies to the vector leg of the hook
+(fast) and of a full `memory_recall`, and to the full recall's native-graph semantic leg, because
+all of them embed the query the same way; `wiki_search` embeds its query untruncated (an explicit
+tool call has no 1 s deadline). `0` (the default) sends the whole prompt, as before; a value of
+about 300 keeps a CPU embedder inside its deadline. A shorter query embeds a little less of the
+prompt, so measure the floor (`inject.min_cosine`) again after turning it on.
 
 The legs of a recall run concurrently, so a recall costs its slowest leg. In the hook, the
 vector leg and the graph fact read each get 2/5 of `inject.timeout_ms` and the keyword leg 3/5,
@@ -892,6 +952,15 @@ reindexed into the per-tenant collection (`engram-index`), and the graph re-sync
 new tenant (`engram-native-graph-sync`). A slug claimed by two tenants fails config
 validation, because that is exactly the leak the model exists to prevent.
 
+**Finding stores no tenant owns.** A store under `~/.claude/projects/*/memory` whose slug is in
+no tenant's `slugs:` is refused by recall, the indexer and the graph, so on a tenanted install it
+is easy to forget. The Atlas **Tenants** page lists them under "Unassigned stores" (slug, memory
+count, last modified, newest first), from the read-only `GET /api/atlas/unassigned-stores`
+(`stores`, `count`, `memories`, `hint`; `enabled: false` and no stores on an untenanted install,
+where the legacy tenant owns every store). Nothing there changes anything: to assign a store, add
+its slug to a tenant's `slugs:` and migrate it as above. A symlinked `memory` directory that
+points at another store is listed once, under the real directory.
+
 ## The wiki corpus (Obsidian vaults)
 
 A tenant's `vault:` points at an Obsidian vault, indexed **read-only** apart from
@@ -1047,6 +1116,31 @@ also matches the `heading` argument against each heading part as written **or** 
 a heading copied from `wiki_search` or `wiki_fetch` output still resolves, and its "no section
 matching" error lists redacted breadcrumbs. This is a behaviour change from 1.x, where the
 search result carried the raw text.
+
+**Search quality (2.1).** Two keys shape what `wiki_search` returns; both default to the 2.0
+behaviour.
+
+```yaml
+recall:
+  wiki_max_chunks_per_page: 0    # at most N chunks of one page per answer; 0 = no cap
+vector_store:
+  recall:
+    wiki_threshold:              # min cosine for a wiki chunk; unset = no threshold
+```
+
+- `recall.wiki_max_chunks_per_page` stops one long page from filling the whole answer with its
+  own sections. The fused ranking (keyword and vector, RRF) is walked in order; a chunk whose
+  page already has N chunks in the answer is skipped and the next candidate takes its place, so
+  the answer still has `k` hits when the vault holds that many. To make that possible both legs
+  look twice as deep (6 x `k` candidates instead of 3 x `k`) while the cap is on. `0` is no
+  cap. With the cap, fewer than `k` hits come back only when fewer than `k` chunks survive the
+  cap among the candidates.
+- `vector_store.recall.wiki_threshold` is sent to Qdrant as `score_threshold` on the wiki chunk
+  search, so a chunk scoring under it never reaches the answer. Unset (the default) sends no
+  threshold. It is separate from `vector_store.recall.threshold`, which has only ever applied to
+  the memory corpus, because wiki chunks and memories score on different scales. A set value
+  is honoured as written (`0` included); it applies to the vector leg only, so the keyword leg
+  still answers when nothing clears it. Measure before setting one, as for `threshold`.
 
 ### Agent writes
 

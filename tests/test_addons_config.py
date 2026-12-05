@@ -189,6 +189,21 @@ def test_wiki_cases_match_the_fixture():
         check(f"{name}: an unknown tenant is off", addons.wiki_on(cfg, "no-such-tenant"), False)
 
 
+def test_embed_providers_match_the_fixture():
+    fixture = json.loads((ROOT / "tests" / "fixtures" / "embed_providers.json").read_text())
+    check("embed providers", list(addons.EMBED_PROVIDERS), fixture["embed_providers"])
+    check("embed aliases", addons.EMBED_ALIASES, fixture["embed_aliases"])
+    for case in fixture["embed_cases"]:
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        check(f"embed case {case['name']}", addons.embed_provider(cfg), case["expected_provider"])
+    # degenerate configs never raise and fall back to the default
+    for cfg in (None, {}, {"embed": None}, {"embed": "x"}, {"embed": {"provider": 3}},
+                {"backend": None}, {"backend": ""}):
+        check(f"embed degenerate {cfg!r}", addons.embed_provider(cfg), "ollama")
+    check("embed degenerate with another backend",
+          addons.embed_provider({"backend": "claude", "embed": {"provider": None}}), "fastembed")
+
+
 def test_wiki_degenerate_configs():
     # Nothing here raises, and nothing is on.
     for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"wiki": None}},
@@ -599,6 +614,7 @@ def main():
     test_wiki_word_table_matches_the_fixture()
     test_wiki_cases_match_the_fixture()
     test_wiki_degenerate_configs()
+    test_embed_providers_match_the_fixture()
     test_degenerate_configs_resolve_to_the_default()
     test_shipped_example_selects_sqlite()
     test_refusal_wording_is_source_aware()

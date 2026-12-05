@@ -34,10 +34,52 @@ import engram_tenant
 from mg_config import build_graphiti
 
 
-async def recall_records(query: str, k: int = 8, group: str = None) -> dict:
+FILE_RANK_MODES = ("count", "best")
+
+
+def file_rank_mode() -> str:
+    """`recall.graphiti_file_rank` from engram.yaml: "count" (default) or "best".
+
+    Anything else, an unreadable config included, is "count": a typo here must not
+    turn a recall into an error. Rust trims the word and matches it exactly
+    (`Recall::graphiti_file_rank_best`); so does this.
+    """
+    try:
+        import memory_ai  # the config loader (honours $ENGRAM_CONFIG)
+
+        value = memory_ai.recall_cfg().get("graphiti_file_rank")
+    except Exception:
+        return "count"
+    return "best" if isinstance(value, str) and value.strip() == "best" else "count"
+
+
+def rank_episodes(edges, fact_by_ep, mode: str = "count") -> list:
+    """The episode uuids best-first. `edges` is Graphiti's result list, best edge first.
+
+    count: by how many facts name the episode (stable, so a tie keeps the order in
+           which the episode first appeared). This is the pre-2.1 order; it ignores
+           where an episode's edges ranked, so a file named by three weak edges beat a
+           file named by the single best edge.
+    best:  by the rank (position in `edges`) of the episode's best edge, lowest first;
+           a tie, which needs two episodes on one edge, by fact count.
+    """
+    if mode != "best":
+        return sorted(fact_by_ep, key=lambda u: -len(fact_by_ep[u]))
+    best_edge = {}
+    for position, edge in enumerate(edges):
+        for u in (getattr(edge, "episodes", None) or []):
+            best_edge.setdefault(u, position)
+    return sorted(fact_by_ep, key=lambda u: (best_edge.get(u, len(edges)), -len(fact_by_ep[u])))
+
+
+async def recall_records(query: str, k: int = 8, group: str = None,
+                         file_rank: str = None) -> dict:
     """Structured recall: returns {records:[{file,name,desc,facts}], neighbours:[...],
-    group} ranked best-first (by fact count, duplicate files collapsed). The shared
+    group} ranked best-first (by fact count, or by best edge rank with
+    `recall.graphiti_file_rank: best`; duplicate files collapsed). The shared
     core for both the markdown view (recall) and the GUI's graph leg (--json).
+
+    `file_rank` overrides `recall.graphiti_file_rank` (tests); None reads the config.
 
     `group` is the Graphiti group_id to search — one agent identity. It is not
     optional in effect: engram wrote the single literal "canonical" for every
@@ -79,7 +121,7 @@ async def recall_records(query: str, k: int = 8, group: str = None) -> dict:
             u=list(fact_by_ep.keys()), g=group,
         )
         meta = {r["uuid"]: r for r in recs}
-        ranked = sorted(fact_by_ep, key=lambda u: -len(fact_by_ep[u]))
+        ranked = rank_episodes(edges, fact_by_ep, file_rank or file_rank_mode())
 
         records, seen = [], set()
         for u in ranked:
