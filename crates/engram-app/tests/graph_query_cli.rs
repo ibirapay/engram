@@ -115,7 +115,7 @@ impl Sandbox {
         std::fs::create_dir_all(sandbox.home()).unwrap();
         std::fs::create_dir_all(sandbox.config_dir()).unwrap();
         if config != "missing" {
-            std::fs::write(sandbox.config_path(), config).unwrap();
+            std::fs::write(sandbox.config_path(), sandbox.real_vaults(config)).unwrap();
         }
         if world == "populated" {
             populate(&sandbox.config_dir().join("index").join("graph.db"));
@@ -125,6 +125,24 @@ impl Sandbox {
 
     fn home(&self) -> PathBuf {
         self.dir.0.join("home")
+    }
+
+    /// `config` with every `vault: /v...` path moved under the sandbox (beside, not in,
+    /// the config directory) and created: a tenant's vault must be an existing directory,
+    /// and the fixtures' `/vaults/*` exist only on hosts that happen to have them.
+    fn real_vaults(&self, config: &str) -> String {
+        let mut out = String::new();
+        for line in config.lines() {
+            match line.split_once("vault: ") {
+                Some((head, path)) if path.starts_with("/v") => {
+                    let real = self.dir.0.join(path.trim_start_matches('/'));
+                    std::fs::create_dir_all(&real).unwrap();
+                    out += &format!("{head}vault: {}\n", real.display());
+                }
+                _ => out += &format!("{line}\n"),
+            }
+        }
+        out
     }
 
     fn config_dir(&self) -> PathBuf {

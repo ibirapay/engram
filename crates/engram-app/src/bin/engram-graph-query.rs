@@ -842,8 +842,27 @@ mod tests {
     fn config(yaml: &str) -> Config {
         let dir = TempDir::new("config");
         let path = dir.0.join("engram.yaml");
-        std::fs::write(&path, yaml).unwrap();
+        std::fs::write(&path, real_vaults(yaml)).unwrap();
         Config::load(&path).unwrap()
+    }
+
+    /// `yaml` with every `vault: /v...` path moved under a per-process temp dir that
+    /// exists: a tenant's vault must be an existing directory, and the fixtures' `/vaults/*`
+    /// exist only on hosts that happen to have them.
+    fn real_vaults(yaml: &str) -> String {
+        let root = std::env::temp_dir().join(format!("engram-gq-vaults-{}", std::process::id()));
+        let mut out = String::new();
+        for line in yaml.lines() {
+            match line.split_once("vault: ") {
+                Some((head, path)) if path.starts_with("/v") => {
+                    let real = root.join(path.trim_start_matches('/'));
+                    std::fs::create_dir_all(&real).unwrap();
+                    out += &format!("{head}vault: {}\n", real.display());
+                }
+                _ => out += &format!("{line}\n"),
+            }
+        }
+        out
     }
 
     fn slugs(values: &[&str]) -> Vec<String> {
