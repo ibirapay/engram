@@ -24,8 +24,10 @@ pub(crate) const QUERY_CHARS: usize = 1000;
 const BODY_BYTES: usize = 1500;
 
 /// Kept back from the prompt budget for what runs after the rerank call (building the
-/// output, the hook's floor and dedup, printing).
-const RESERVE: Duration = Duration::from_millis(60);
+/// output, the hook's floor and dedup, printing). Generous on purpose: with 60 ms a
+/// stalled reranker on a loaded box left the rest of the hook too little time, the
+/// hook's own deadline fired, and the prompt got nothing instead of the fused order.
+const RESERVE: Duration = Duration::from_millis(300);
 
 /// The shortest deadline worth starting a call for.
 const MIN_CALL: Duration = Duration::from_millis(100);
@@ -245,7 +247,7 @@ mod tests {
     #[tokio::test]
     async fn too_little_budget_skips_the_call() {
         let config = config("addons: {rerank: llama_cpp}\nrerank: {url: 'http://127.0.0.1:1'}\n");
-        for remaining in [0, 59, 60, 100, 159] {
+        for remaining in [0, 59, 300, 340, 399] {
             let mut results = vec![item("a.md"), item("b.md")];
             let mut legs = HashMap::new();
             let outcome = apply(
@@ -266,7 +268,7 @@ mod tests {
             assert_eq!(results.len(), 2);
             assert!(results.iter().all(|item| item.rerank_score.is_none()));
         }
-        // 160ms leaves a 100ms call: it is attempted (and fails against the dead port)
+        // 400ms leaves a 100ms call: it is attempted (and fails against the dead port)
         let mut results = vec![item("a.md")];
         let mut legs = HashMap::new();
         apply(
@@ -274,7 +276,7 @@ mod tests {
             "q",
             &mut results,
             &HashMap::new(),
-            Some(Duration::from_millis(160)),
+            Some(Duration::from_millis(400)),
             &mut legs,
         )
         .await;

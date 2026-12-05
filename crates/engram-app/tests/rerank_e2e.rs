@@ -21,7 +21,15 @@ impl Root {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        // tmpfs when the box has one: the hook's keyword index is SQLite, and an fsync
+        // stall on a busy disk-backed /tmp outlasts the keyword leg's deadline.
+        let shm = std::path::Path::new("/dev/shm");
+        let base = if shm.is_dir() {
+            shm.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!(
             "engram-rerank-e2e-{tag}-{}-{nanos}",
             std::process::id()
         ));
@@ -294,7 +302,7 @@ fn a_stalled_reranker_costs_the_hook_its_deadline_not_its_injection() {
     let out = hook(&root, &home, &config);
     // the fused order, within the budget
     assert_eq!(injected(&out.stdout), ["a", "b"], "{}", out.stdout);
-    // The recall budget is 1500ms and the rerank deadline stops 60ms short of it. The
+    // The recall budget is 1500ms and the rerank deadline stops 300ms short of it. The
     // process start and exit are outside that budget, and a loaded box adds to them:
     // what is pinned is that the 20s `rerank.timeout_ms` and the 30s stall do not apply.
     assert!(

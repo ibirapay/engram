@@ -365,12 +365,12 @@ order exactly as it would have been without a reranker and records why in `legs.
 | `fallback: rerank server returned HTTP 503; ...` | any non-2xx status |
 | `fallback: rerank request failed: ...; ...` | connection refused, reset, DNS (the address is not repeated) |
 | `fallback: malformed rerank reply: ...; ...` | not JSON, no list, a missing/duplicate/out-of-range `index`, a missing or non-numeric score, or not every candidate scored (a partial reply is never used) |
-| `skipped: Nms of the prompt budget left; ...` | the hook's budget had under 160 ms left after the legs (60 ms is reserved for what follows the call) |
+| `skipped: Nms of the prompt budget left; ...` | the hook's budget had under 400 ms left after the legs (300 ms is reserved for what follows the call) |
 | `skipped: no candidates` | the recall found nothing to score |
 | `off: addons.rerank: unknown rerank add-on 'x' (known: none, llama_cpp); ...` | an unknown value, reported the way an unknown graph add-on is; reranking is off |
 | `off: addons.rerank is llama_cpp but rerank.url is not set; ...` | selected with no URL |
 
-In the hook the call's deadline is `min(rerank.timeout_ms, inject.timeout_ms - elapsed - 60ms)`:
+In the hook the call's deadline is `min(rerank.timeout_ms, inject.timeout_ms - elapsed - 300ms)`:
 the legs run first (at most 3/5 of the budget), the rerank gets what is left, so the hook never
 outlasts `inject.timeout_ms` because of it. `engram-app addons list` shows the add-on
 (`rerank/llama_cpp`, selected or not), the state, and the same problem text. Nothing is printed
