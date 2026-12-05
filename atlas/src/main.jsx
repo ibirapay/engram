@@ -34,6 +34,7 @@ const HINTS = {
   digest: "Short identifier for detecting identical prompts; prompt text is not shown.",
   genWindow: "Counted from the latest 300 audit events; a busy 5-minute window may be truncated.",
   addonBuilt: "Built: these binaries were compiled with this add-on. A Cargo-feature add-on that is not built needs a rebuild (install.sh) before it can be selected.",
+  unassigned: "A memory store (a directory under ~/.claude/projects) whose slug is in no tenant's slugs: list. On a tenanted install it is refused, never adopted, so nothing recalls, indexes or graphs it.",
   addonConnected: "Read-only check of the client's own config files for the entries install.sh writes: the MCP server and the recall hook (or plugin). Connected means every piece is present; Not detected means the client has no config here (not installed, or Atlas runs under another HOME).",
   addonContract: "The version of the interface the add-on implements. 0 means a registry entry only, with no versioned interface yet.",
   scope: "Scope filters Atlas and Memories. Pending jobs covers all stores; Recall searches the -root store.",
@@ -696,6 +697,32 @@ function ConfigPage() {
   return <div className="page-content config-page"><span className="eyebrow">Configuration</span><h2>Models and retrieval</h2>{data.error && <Notice tone="danger">engram.yaml does not load: {data.error}. The form below shows defaults, not your file; fix the file by hand. Validate and Save are disabled until it loads.</Notice>}<Notice tone="info">Saved changes keep a local backup, use revision protection, and never expose secrets. Model-process restarts are required after saving.</Notice><section className="panel config-form"><div className="section-heading"><h3>{data.path}</h3><Badge>Revision {data.revision}</Badge></div><label>Generation backend<select value={draft.backend} onChange={event => update(null, "backend", event.target.value)}><option value="llama_cpp">llama.cpp</option><option value="ollama">Ollama</option><option value="claude">Claude CLI</option><option value="ccg">cc-gateway</option></select></label><h3>Reasoning model</h3><label>OpenAI-compatible endpoint<input value={draft.llama_cpp.url} onChange={event => update("llama_cpp", "url", event.target.value)} placeholder="http://host:port/v1"/></label><label>Model alias<input value={draft.llama_cpp.model} onChange={event => update("llama_cpp", "model", event.target.value)}/></label><label>Timeout seconds<input type="number" min="1" value={draft.llama_cpp.timeout_seconds} onChange={event => updateNumber("llama_cpp", "timeout_seconds", event.target.value)}/></label><h3>Embedding model</h3><label>Provider<select value={draft.embed.provider} onChange={event => update("embed", "provider", event.target.value)}><option value="llama_cpp">llama.cpp / OpenAI-compatible</option><option value="ollama">Ollama</option><option value="fastembed">FastEmbed</option></select></label><label>Embedding endpoint<input value={draft.embed.url} onChange={event => update("embed", "url", event.target.value)} placeholder="http://host:port/v1"/></label><label>Model alias<input value={draft.embed.model} onChange={event => update("embed", "model", event.target.value)}/></label><label>Vector dimension<input type="number" min="1" value={draft.embed.dim} onChange={event => updateNumber("embed", "dim", event.target.value)}/></label><h3>Graph recall</h3><label>Graph add-on<select value={draft.graph.backend} disabled={!graphAddons || blocked} onChange={event => {update("graph", "backend", event.target.value); setConfirmSwitch(false);}}>{graphRows.map(row => <option key={row.name} value={row.name} title={row.summary}>{graphLabel(row)}</option>)}{(!graphAddons || !graphKnown.has(graphFrom)) && <option value={graphFrom}>{graphFrom}</option>}</select></label>{!graphAddons && <Notice tone="info">Restart engram-api to change the graph add-on: the running API does not offer the choice.</Notice>}{switching && <Notice tone="danger">Switching the graph add-on from <b>{graphFrom}</b> to <b>{draft.graph.backend}</b>. Nothing is copied between graphs: the old graph is left untouched, and the new one is whatever it already holds (the built-in SQLite graph starts empty until the daemon syncs). Restart engram-api and the daemon after saving.{graphTarget && !graphTarget.compiled && ` ${draft.graph.backend} is not built into this engram: the switch takes effect after install.sh rebuilds with feature ${graphTarget.feature}; until then the graph leg is off.`}<label className="confirm-switch"><input type="checkbox" checked={confirmSwitch} onChange={event => setConfirmSwitch(event.target.checked)}/> I understand, switch to {draft.graph.backend}</label></Notice>}<div className="form-actions"><button className="action-button" onClick={validate} disabled={blocked}>Validate change</button><button className="action-button primary" onClick={save} disabled={saving || blocked || (switching && !confirmSwitch)}>{saving ? "Saving…" : "Save configuration"}</button></div></section>{preview && <Notice tone={preview.requiresReindex ? "warning" : "info"}>{[preview.saved ? `Saved. Backup: ${preview.backup}` : "Configuration is valid.", preview.requiresReindex ? "Embedding space changed: rebuild Qdrant and Neo4j before relying on recall." : "No index migration is required.", ...(preview.warnings || [])].join(" ")}</Notice>}<section className="panel"><div className="section-heading"><h3>Full configuration</h3><Badge>Secrets redacted</Badge></div><pre className="config-json">{JSON.stringify(data.config, null, 2)}</pre></section></div>;
 }
 
+// Stores under the projects dir that no tenant claims: refused by recall, the indexer and the graph,
+// so they appear nowhere else. Read-only; the hint says how to assign one (CONFIG.md, Tenants).
+function UnassignedStores() {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {api("/api/atlas/unassigned-stores").then(setData).catch(error => setError(error.message));}, []);
+  if (error) return <Notice>Could not list unassigned stores: {error}</Notice>;
+  if (!data || !data.enabled) return null;
+  return <section className="panel unassigned-stores">
+    <div className="section-heading"><h3>Unassigned stores<Hint text={HINTS.unassigned} label="Unassigned stores"/></h3><Badge tone={data.count ? "stale" : "indexed"}>{data.count}</Badge></div>
+    {data.count === 0
+      ? <p className="panel-hint">Every memory store under the projects directory belongs to a tenant.</p>
+      : <>
+        <p className="panel-hint">{data.count} {data.count === 1 ? "store has" : "stores have"} no tenant ({data.memories} {data.memories === 1 ? "memory" : "memories"} in total). Recall, indexing and the graph skip {data.count === 1 ? "it" : "them"} on a tenanted install. {data.hint}</p>
+        <div className="llm-table-wrap"><table className="llm-table">
+          <thead><tr><th>Store</th><th className="num">Memories</th><th>Last modified</th></tr></thead>
+          <tbody>{data.stores.map(store => <tr key={store.slug}>
+            <td><span className="llm-mono">{store.slug}</span></td>
+            <td className="num">{store.count}</td>
+            <td>{store.modified ? <span className="tip" tabIndex={0} data-tip={new Date(store.modified * 1000).toLocaleString()} title={new Date(store.modified * 1000).toLocaleString()}>{fmtAgo(store.modified)}</span> : "—"}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </>}
+  </section>;
+}
+
 function TenantsPage() {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -722,6 +749,7 @@ function TenantsPage() {
       <div className="tenant-slugs"><span>Stores<Hint text={HINTS.slug} label="Store"/></span>{tenant.slugs.length ? tenant.slugs.map(slug => <Badge key={slug} tone="neutral">{slug}</Badge>) : <em>none</em>}</div>
       {tenant.wiki_url && <a className="action-button" href={tenant.wiki_url} target="_blank" rel="noopener noreferrer"><ExternalLink size={15}/>Open wiki</a>}
     </article>)}</div>
+    <UnassignedStores/>
   </div>;
 }
 

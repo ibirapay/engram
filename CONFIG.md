@@ -952,6 +952,15 @@ reindexed into the per-tenant collection (`engram-index`), and the graph re-sync
 new tenant (`engram-native-graph-sync`). A slug claimed by two tenants fails config
 validation, because that is exactly the leak the model exists to prevent.
 
+**Finding stores no tenant owns.** A store under `~/.claude/projects/*/memory` whose slug is in
+no tenant's `slugs:` is refused by recall, the indexer and the graph, so on a tenanted install it
+is easy to forget. The Atlas **Tenants** page lists them under "Unassigned stores" (slug, memory
+count, last modified, newest first), from the read-only `GET /api/atlas/unassigned-stores`
+(`stores`, `count`, `memories`, `hint`; `enabled: false` and no stores on an untenanted install,
+where the legacy tenant owns every store). Nothing there changes anything: to assign a store, add
+its slug to a tenant's `slugs:` and migrate it as above. A symlinked `memory` directory that
+points at another store is listed once, under the real directory.
+
 ## The wiki corpus (Obsidian vaults)
 
 A tenant's `vault:` points at an Obsidian vault, indexed **read-only** apart from
