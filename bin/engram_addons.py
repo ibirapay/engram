@@ -293,3 +293,27 @@ def wiki_problem(cfg):
     if mode == "true" and not any(_has_vault(t) for t in _tenants(cfg).values()):
         return "addons.wiki is true but no tenant declares a vault, so the wiki has nothing to serve"
     return None
+
+
+# ---- the embed providers ----------------------------------------------------
+# The embed rows of the registry besides `onnx` (the engram-embed server, which no
+# config key selects): one per `embed.provider` value. Mirrors crates/engram-addons
+# `embed` and `Config::embed_provider`; tests/fixtures/embed_providers.json pins both.
+EMBED_PROVIDERS = ("llama_cpp", "ollama", "fastembed")
+EMBED_ALIASES = {"openai": "llama_cpp"}
+
+
+def embed_provider(cfg) -> str:
+    """The effective embedding provider: an explicit `embed.provider` (trimmed, case
+    folded, `openai` an alias of `llama_cpp`), else `ollama` while the generation
+    `backend` is ollama (the default), else `fastembed`. A value that names no
+    provider counts as none. Same rule as `engram_llm._embed_provider`."""
+    embed = _section(cfg, "embed")
+    value = embed.get("provider")
+    name = value.strip().lower() if isinstance(value, str) else ""
+    name = EMBED_ALIASES.get(name, name)
+    if name in EMBED_PROVIDERS:
+        return name
+    backend = cfg.get("backend") if isinstance(cfg, dict) else None
+    backend = (str(backend).strip().lower() if backend else "") or "ollama"
+    return "ollama" if backend == "ollama" else "fastembed"

@@ -205,7 +205,38 @@ under `addons:`.
 |---|---|---|
 | `vector` | `qdrant` (service `vector_store.url`, compose `vector/docker-compose.yml`) | `vector_store.enabled` |
 | `llm` | `ollama` (`ollama.host`), `llama_cpp` (`llama_cpp.url`), `claude`, `ccg` | the top-level `backend:` names it |
-| `agent` | `claude_code`, `codex`, `hermes`, `opencode` | `-` (the installer wires each client it finds) |
+| `agent` | `claude_code`, `codex`, `hermes`, `opencode` | `-` (the installer wires each client it finds); see `connected` below |
+
+The `embed` kind has one more family of descriptor rows besides `onnx`: one per `embed.provider`
+value, `llama_cpp` (alias `openai`; any OpenAI-compatible `/v1/embeddings` endpoint, service
+`embed.url`, the provider the Rust indexer serves), `ollama` (service `ollama.host`) and
+`fastembed` (in-process CPU embedding from Python, no service). Their `selected` is the
+effective provider: an explicit `embed.provider` (case and surrounding blanks ignored), else
+`ollama` while the generation `backend:` is `ollama` (the default), else `fastembed`, the same
+rule as `engram_llm._embed_provider`, so exactly one of the three is `true` whenever the config
+loads. `onnx` stays `null`: nothing in `engram.yaml` selects it. `tests/fixtures/embed_providers.json`
+pins the names, the alias and the resolution for the Rust registry and `bin/engram_addons.py`
+(`EMBED_PROVIDERS`, `embed_provider()`).
+
+**Agent `connected`.** Each `agent` row carries `connected` and `wiring` next to `selected`
+(both `null` on every other kind). `connected` answers "is engram wired into this client?"
+from the client's own config files, read-only, with nothing run: `true` when every piece the
+installer wires is present, `false` when the client is there and a piece is missing, `null` when
+none of its config exists (not installed, or this process runs under another `HOME`). `wiring` says
+which piece, as booleans only; no value from those files is ever read out.
+
+| client | looked at | pieces |
+|---|---|---|
+| `claude_code` | `settings.json` in `$CLAUDE_CONFIG_DIR`, in the directory of `engram.yaml` and in `~/.claude`; `.claude.json` in `$CLAUDE_CONFIG_DIR` and in `$HOME` | `mcp`: `mcpServers.engram-rust`; `hook`: a `UserPromptSubmit` command running `engram-recall-hook` |
+| `codex` | `$CODEX_HOME` (default `~/.codex`): `config.toml`, `hooks.json` | `mcp`: a `[mcp_servers.engram-rust]` table; `hook`: the same `UserPromptSubmit` command |
+| `hermes` | `$HERMES_HOME` (default `~/.hermes`): `config.yaml` | `mcp`: `mcp_servers.engram` (or `engram-rust`); `hook`: a `hooks.pre_llm_call` command running `hermes-recall-hook` |
+| `opencode` | `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`): `opencode.json*`, `plugins/` | `mcp`: an `"engram…"` server key (the installer's own test); `plugin`: `plugins/engram-recall.ts`, or any plugin running `engram-recall-hook` |
+
+It describes the process that asks: Atlas runs `addons list` as itself, so an Atlas started under
+a different `HOME` or without `CLAUDE_CONFIG_DIR` reports `null` or `false` for a client wired
+somewhere else. The Atlas Add-ons page shows it as Connected / Not connected / Not detected on
+each agent card, with the pieces. It does not check that the client trusts the hook (Codex
+asks for that separately; `engram_codex.py status` does) or that the binary still runs.
 
 `engram-app addons list` prints the table (`--json` for scripts: `registry_version`, one row per add-on
 with its `compiled` flag, capabilities and `selected`, and a `config` block, excerpted below). It reads

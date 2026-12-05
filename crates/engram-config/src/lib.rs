@@ -2142,6 +2142,34 @@ mod tests {
         }
     }
 
+    /// `embed_provider()` is the resolution `tests/fixtures/embed_providers.json` pins
+    /// for the registry's `selected` column and for `bin/engram_addons.py`.
+    #[test]
+    fn embed_provider_resolution_matches_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/embed_providers.json"))
+                .unwrap();
+        let providers: Vec<&str> = fixture["embed_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        for case in fixture["embed_cases"].as_array().unwrap() {
+            let config: Config = serde_yaml::from_str(case["yaml"].as_str().unwrap()).unwrap();
+            let expected = case["expected_provider"].as_str().unwrap();
+            assert_eq!(config.embed_provider(), expected, "{}", case["name"]);
+            assert!(providers.contains(&expected), "{}", case["name"]);
+        }
+        // every registry provider row is something embed_provider() can return
+        for row in engram_addons::ADDONS
+            .iter()
+            .filter(|row| engram_addons::embed::is_provider(row))
+        {
+            assert!(providers.contains(&row.name), "{}", row.name);
+        }
+    }
+
     #[test]
     fn embedding_space_id_matches_the_python_implementation() {
         let config: Config = serde_yaml::from_str(

@@ -102,6 +102,7 @@ add-on is a new row plus its code in the same PR, and the registry is closed at 
 | graph | `neo4j` | `native` | with the `neo4j` feature (off by default) |
 | graph | `graphiti` | `graphiti_compat` | with the `graphiti` feature (off by default) |
 | embed | `onnx` | | with the `embed-onnx` feature (on by default in `engram-app`) |
+| embed | `llama_cpp`, `ollama`, `fastembed` | `openai` (of `llama_cpp`) | always (descriptors only; one per `embed.provider`) |
 | wiki | `vault` | | always (`addons.wiki` switches it) |
 | vector | `qdrant` | | always (descriptor only) |
 | llm | `ollama`, `llama_cpp`, `claude`, `ccg` | | always (descriptors only) |
@@ -110,12 +111,14 @@ add-on is a new row plus its code in the same PR, and the registry is closed at 
 `vector`, `llm` and `agent` are descriptors only: no trait, no Cargo feature, no
 capabilities, until a kind has a second implementation to dispatch between. `addons list`
 marks an llm row selected when `backend:` names it and the vector row when
-`vector_store.enabled` is true; agent rows have no selection (`null`).
+`vector_store.enabled` is true, and an embed provider row when `Config::embed_provider()` names it
+(`onnx` has no key); agent rows have no selection (`null`) but carry `connected` / `wiring`, a
+read-only look at each client's config files (`crates/engram-app/src/connected.rs`, CONFIG.md).
 
 - **Selection** is `ENGRAM_GRAPH_BACKEND` > `addons.graph` > `graph.backend` > `sqlite`,
   resolved by `Config::graph_selection` (never fails: an unknown name comes back as data).
   Python reads the same rule through `bin/engram_addons.py`; a shared fixture
-  (`tests/fixtures/addon_aliases.json`) keeps the two copies equal. See CONFIG.md.
+  (`tests/fixtures/addon_aliases.json`; `embed_providers.json` for the embed rows) keeps the two copies equal. See CONFIG.md.
 - **The graph seam** is three traits in `engram-graph` (`GraphRead`, `GraphWrite`,
   `WriterStatus`) that `SqliteGraph` and `Neo4jGraph` implement. Callers hold a `GraphClient`, a facade over
   a private enum, and get one with `GraphClient::connect(&config, config_path)`, the single

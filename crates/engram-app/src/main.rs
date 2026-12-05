@@ -31,6 +31,7 @@ use std::{
 const _: () = assert!(engram_addons::embed::ONNX.compiled == cfg!(feature = "embed-onnx"));
 
 mod addons_cmd;
+mod connected;
 
 #[derive(Parser)]
 struct Args {

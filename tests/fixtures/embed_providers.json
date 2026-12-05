@@ -1,0 +1,19 @@
+{
+  "doc": "The embed providers: the registry's descriptor-only embed rows (beside the `onnx` server row), their alias, and how embed.provider resolves. Read by crates/engram-addons (rows), crates/engram-config (resolution) and tests/test_addons_config.py via bin/engram_addons.py. `onnx` is not a provider: no config key selects it.",
+  "embed_providers": ["llama_cpp", "ollama", "fastembed"],
+  "embed_aliases": {"openai": "llama_cpp"},
+  "embed_cases": [
+    {"name": "llama_cpp", "yaml": "embed: {provider: llama_cpp, url: 'http://e/v1', dim: 1024}\n", "expected_provider": "llama_cpp"},
+    {"name": "openai is llama_cpp", "yaml": "embed: {provider: openai, url: 'http://e/v1', dim: 1024}\n", "expected_provider": "llama_cpp"},
+    {"name": "ollama", "yaml": "embed: {provider: ollama}\nbackend: claude\n", "expected_provider": "ollama"},
+    {"name": "fastembed", "yaml": "embed: {provider: fastembed}\nbackend: ollama\n", "expected_provider": "fastembed"},
+    {"name": "matching is case-insensitive and trims", "yaml": "embed: {provider: '  OpenAI ', url: 'http://e/v1', dim: 1024}\n", "expected_provider": "llama_cpp"},
+    {"name": "no provider and the ollama backend is ollama", "yaml": "backend: ollama\n", "expected_provider": "ollama"},
+    {"name": "no config at all is ollama (the default backend)", "yaml": "{}\n", "expected_provider": "ollama"},
+    {"name": "no provider and another backend is fastembed", "yaml": "backend: llama_cpp\n", "expected_provider": "fastembed"},
+    {"name": "no provider and the claude backend is fastembed", "yaml": "backend: claude\n", "expected_provider": "fastembed"},
+    {"name": "an unknown provider falls back like no provider (ollama backend)", "yaml": "backend: ollama\nembed: {provider: onnx}\n", "expected_provider": "ollama"},
+    {"name": "an unknown provider falls back like no provider (other backend)", "yaml": "backend: claude\nembed: {provider: onnx}\n", "expected_provider": "fastembed"},
+    {"name": "an explicit provider beats the backend", "yaml": "backend: ollama\nembed: {provider: llama_cpp, url: 'http://e/v1', dim: 1024}\n", "expected_provider": "llama_cpp"}
+  ]
+}

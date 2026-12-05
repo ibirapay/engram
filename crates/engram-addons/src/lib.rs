@@ -194,6 +194,9 @@ pub static ADDONS: &[AddonDescriptor] = &[
     agent::CODEX,
     agent::HERMES,
     agent::OPENCODE,
+    embed::LLAMA_CPP,
+    embed::OLLAMA,
+    embed::FASTEMBED,
 ];
 
 #[cfg(test)]
@@ -717,6 +720,54 @@ mod tests {
         );
         assert_eq!(AddonKind::Vector.name(), "vector");
         assert_eq!(AddonKind::Agent.name(), "agent");
+    }
+
+    /// The embed rows are the shared fixture's provider list, then `onnx` stays the
+    /// server row no config key selects.
+    #[test]
+    fn the_embed_provider_rows_match_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/embed_providers.json"))
+                .unwrap();
+        let providers: Vec<&str> = ADDONS
+            .iter()
+            .filter(|row| embed::is_provider(row))
+            .map(|row| row.name)
+            .collect();
+        let names: Vec<&str> = fixture["embed_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        assert_eq!(providers, names);
+        // onnx is an embed row too, but not a provider
+        assert!(!embed::is_provider(&embed::ONNX));
+        assert_eq!(
+            ADDONS
+                .iter()
+                .filter(|row| row.kind == AddonKind::Embed)
+                .count(),
+            names.len() + 1
+        );
+        let aliases = fixture["embed_aliases"].as_object().unwrap();
+        for row in ADDONS.iter().filter(|row| embed::is_provider(row)) {
+            let ours: Vec<&str> = row.aliases.to_vec();
+            let theirs: Vec<&str> = aliases
+                .iter()
+                .filter(|(_, target)| target.as_str() == Some(row.name))
+                .map(|(alias, _)| alias.as_str())
+                .collect();
+            assert_eq!(ours, theirs, "{}", row.name);
+            // descriptor-only: always built, no feature, no contract, nothing served
+            assert!(row.compiled, "{}", row.name);
+            assert_eq!(row.feature, None, "{}", row.name);
+            assert_eq!(row.contract_version, 0, "{}", row.name);
+            assert!(row.capabilities.is_empty(), "{}", row.name);
+        }
+        assert_eq!(embed::LLAMA_CPP.services[0].config_key, "embed.url");
+        assert_eq!(embed::OLLAMA.services[0].config_key, "ollama.host");
+        assert!(embed::FASTEMBED.services.is_empty());
     }
 
     #[test]

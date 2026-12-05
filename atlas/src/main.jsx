@@ -34,6 +34,7 @@ const HINTS = {
   digest: "Short identifier for detecting identical prompts; prompt text is not shown.",
   genWindow: "Counted from the latest 300 audit events; a busy 5-minute window may be truncated.",
   addonBuilt: "Built: these binaries were compiled with this add-on. A Cargo-feature add-on that is not built needs a rebuild (install.sh) before it can be selected.",
+  addonConnected: "Read-only check of the client's own config files for the entries install.sh writes: the MCP server and the recall hook (or plugin). Connected means every piece is present; Not detected means the client has no config here (not installed, or Atlas runs under another HOME).",
   addonContract: "The version of the interface the add-on implements. 0 means a registry entry only, with no versioned interface yet.",
   scope: "Scope filters Atlas and Memories. Pending jobs covers all stores; Recall searches the -root store.",
 };
@@ -729,13 +730,18 @@ const ADDON_KINDS = [
   ["graph", "Graph", "Exactly one is selected, by addons.graph (graph.backend is still read as an alias)."],
   ["wiki", "Wiki", "On where addons.wiki allows it and the tenant declares a vault."],
   ["vector", "Vector index", "Selected by vector_store.enabled."],
-  ["embed", "Embeddings", "A Cargo feature; the embedding provider itself is chosen by embed.provider."],
+  ["embed", "Embeddings", "The provider is selected by embed.provider; onnx is the engram-embed server (a Cargo feature), which no key selects."],
   ["llm", "Model backend", "Selected by the top-level backend: key."],
-  ["agent", "Agent clients", "The agents engram wires its hooks and MCP into; there is no selection key."],
+  ["agent", "Agent clients", "The agents engram wires its hooks and MCP into; there is no selection key. Connected is read from each client's own config files."],
 ];
 
 function addonState(addon) {
   if (!addon.compiled) return ["Not built", "stale"];
+  if (addon.kind === "agent") {
+    if (addon.connected === true) return ["Connected", "ok"];
+    if (addon.connected === false) return ["Not connected", "stale"];
+    return ["Not detected", "neutral"];
+  }
   if (addon.selected === true) return ["In use", "ok"];
   if (addon.selected === false) return ["Available", "neutral"];
   return ["Built", "neutral"];
@@ -743,12 +749,13 @@ function addonState(addon) {
 
 function AddonCard({addon}) {
   const [label, tone] = addonState(addon);
-  return <article className={`tenant-card addon-card ${addon.selected ? "addon-selected" : ""}`}>
+  return <article className={`tenant-card addon-card ${addon.selected || addon.connected ? "addon-selected" : ""}`}>
     <div className="section-heading"><div><span className="eyebrow">{addon.kind}</span><h3 className="llm-mono">{addon.name}</h3></div><Badge tone={tone}>{label}</Badge></div>
     <p className="addon-summary">{addon.summary}</p>
     <dl className="metadata">
       <div><dt>Contract<Hint text={HINTS.addonContract} label="Contract"/></dt><dd>v{addon.contract_version}</dd></div>
       <div><dt>Cargo feature<Hint text={HINTS.addonBuilt} label="Built"/></dt><dd>{addon.feature || "— (always built)"}</dd></div>
+      {addon.wiring && <div><dt>Wired<Hint text={HINTS.addonConnected} label="Wired"/></dt><dd>{Object.entries(addon.wiring).map(([piece, present]) => `${piece} ${present ? "✓" : "✗"}`).join(" · ")}</dd></div>}
       {addon.aliases.length > 0 && <div><dt>Aliases</dt><dd>{addon.aliases.join(", ")}</dd></div>}
       <div><dt>Services</dt><dd>{addon.services.length ? addon.services.map(s => `${s.name} (${s.config_key})`).join(", ") : "none"}</dd></div>
       {addon.install_deps.length > 0 && <div><dt>Installs</dt><dd>{addon.install_deps.map(d => d.type === "uv_venv" ? `uv venv ${d.dir}` : `${d.type} ${d.file || d.dir || ""}`.trim()).join(", ")}</dd></div>}
