@@ -12,7 +12,7 @@ mod secret;
 pub use secret::Secret;
 
 pub use engram_addons::ObserveAddon;
-use engram_addons::{GraphAddon, RerankAddon, VectorAddon, WikiMode};
+use engram_addons::{GraphAddon, RerankAddon, SyncMode, VectorAddon, WikiMode};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -133,6 +133,10 @@ pub struct Addons {
     /// absent or null. Any YAML value loads; [`Config::observe_selection`] reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observe: Option<serde_yaml::Value>,
+    /// `addons.sync` as written, kept verbatim so a save round-trips it. `None` is
+    /// absent or null. Any YAML value loads; [`Config::sync_selection`] reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<serde_yaml::Value>,
     /// Keys under `addons:` this binary does not know, sorted. Reported, never fatal.
     #[serde(skip)]
     pub unknown: Vec<String>,
@@ -147,6 +151,7 @@ impl Addons {
             && self.observe.is_none()
             && self.vector.is_none()
             && self.wiki.is_none()
+            && self.sync.is_none()
             && self.unknown.is_empty()
     }
 }
@@ -189,12 +194,18 @@ impl<'de> Deserialize<'de> for Addons {
             None | Some(serde_yaml::Value::Null) => None,
             Some(value) => Some(value),
         };
+        // `sync` likewise: any value loads, an unrecognised one is reported.
+        let sync = match map.remove("sync") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(value),
+        };
         Ok(Self {
             graph,
             vector,
             wiki,
             rerank,
             observe,
+            sync,
             unknown: map.into_keys().collect(),
         })
     }
@@ -338,6 +349,27 @@ pub enum ObserveSource {
     /// Absent, null or a blank string: nothing was said, and nothing is on.
     #[default]
     Default,
+}
+
+/// Where [`Config::sync_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncSource {
+    /// `addons.sync`, with a value.
+    Addons,
+    /// Absent, null or a blank string: nothing was said, so sync is off.
+    Default,
+}
+
+/// What `addons.sync` says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncSelection {
+    /// `Err(raw)` is a value that is not a mode.
+    pub mode: Result<SyncMode, String>,
+    /// The canonical word (`none`, `git`) whenever the value is recognised, so every
+    /// reader prints the same text whichever YAML parser read the file; otherwise the
+    /// trimmed text, a number as text, `true`, or `(a list)` / `(a mapping)`.
+    pub raw: String,
+    pub source: SyncSource,
 }
 
 /// One agent identity: which memory stores it owns, and which vault it reads.
@@ -1213,6 +1245,57 @@ impl Config {
              log, so it has nothing to report"
                 .to_string()
         })
+    }
+
+    /// What `addons.sync` selects. Pure and never fails: a value that is not a mode
+    /// comes back as `mode: Err(raw)` and sync is off. A boolean `false` is `none`; a
+    /// boolean `true` is not a mode (`git` is the only way to turn it on). Absent, null
+    /// and a blank string are the default, `none`. The block's other keys (`remote`,
+    /// ...) are read by `bin/engram_sync.py`, not here.
+    pub fn sync_selection(&self) -> SyncSelection {
+        use serde_yaml::Value;
+        let known = |mode: SyncMode| SyncSelection {
+            mode: Ok(mode),
+            raw: mode.name().to_string(),
+            source: SyncSource::Addons,
+        };
+        let unknown = |raw: String| SyncSelection {
+            mode: Err(raw.clone()),
+            raw,
+            source: SyncSource::Addons,
+        };
+        let default = || SyncSelection {
+            mode: Ok(SyncMode::DEFAULT),
+            raw: SyncMode::DEFAULT.name().to_string(),
+            source: SyncSource::Default,
+        };
+        match &self.addons.sync {
+            None | Some(Value::Null) => default(),
+            Some(Value::Bool(false)) => known(SyncMode::None),
+            Some(Value::Bool(true)) => unknown("true".to_string()),
+            Some(Value::String(text)) if text.trim().is_empty() => default(),
+            Some(Value::String(text)) => match SyncMode::parse(text) {
+                Some(mode) => known(mode),
+                None => unknown(SyncMode::unknown_text(text)),
+            },
+            Some(Value::Number(number)) => unknown(number.to_string()),
+            Some(Value::Sequence(_)) => unknown("(a list)".to_string()),
+            Some(Value::Mapping(_)) => unknown("(a mapping)".to_string()),
+            Some(Value::Tagged(_)) => unknown("(a tagged value)".to_string()),
+        }
+    }
+
+    /// Why sync cannot do what `addons.sync` asks, or `None`: a value that is not a
+    /// mode. The text is pinned by the shared fixture (`sync_cases`) and is the Python
+    /// twin's, byte for byte.
+    pub fn sync_problem(&self) -> Option<String> {
+        match self.sync_selection().mode {
+            Err(raw) => Some(format!(
+                "addons.sync: unrecognised value '{raw}' (use none or git); \
+                 sync is off until it is fixed"
+            )),
+            Ok(_) => None,
+        }
     }
 
     /// The tenants the wiki is on for, in name order: the mode is not off AND the
@@ -2396,6 +2479,69 @@ mod tests {
         }
         let config = from_yaml("addons: {rerank: bogus, future_key: 1}\n");
         assert_eq!(config.addons.unknown, ["future_key"]);
+    }
+
+    /// `addons.sync` is read from the same rows tests/test_addons_config.py reads against
+    /// `engram_addons.py`.
+    #[test]
+    fn sync_cases_match_the_shared_fixture() {
+        let fixture = alias_fixture();
+        let cases = fixture["sync_cases"].as_array().unwrap();
+        assert!(cases.len() >= 15, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.sync_selection();
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                selection.mode.as_ref().ok().map(|mode| mode.name()),
+                case["expected_mode"].as_str(),
+                "{name}"
+            );
+            if let Err(raw) = &selection.mode {
+                assert_eq!(raw, &selection.raw, "{name}");
+            }
+            let source = match selection.source {
+                SyncSource::Addons => "addons",
+                SyncSource::Default => "default",
+            };
+            assert_eq!(source, case["expected_source"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                config.sync_problem().as_deref(),
+                case["expected_problem"].as_str(),
+                "{name}"
+            );
+            // never a load error, never an unknown key
+            assert!(config.addons.unknown.is_empty(), "{name}");
+        }
+    }
+
+    /// The value is kept as written (a save round-trips it), and an absent or null
+    /// key adds nothing to the rendered config.
+    #[test]
+    fn the_sync_value_round_trips_as_written() {
+        for yaml in [
+            "addons: {sync: git}\n",
+            "addons: {sync: none}\n",
+            "addons: {sync: off}\n",
+            "addons: {sync: false}\n",
+            "addons: {sync: [a]}\n",
+            "addons: {graph: sqlite, wiki: auto, sync: git}\n",
+        ] {
+            let config = from_yaml(&format!("backend: ollama\n{yaml}"));
+            assert!(config.addons.sync.is_some(), "{yaml}");
+            assert!(!config.addons.is_empty(), "{yaml}");
+            let rendered = serde_yaml::to_string(&config).unwrap();
+            let again: Config = serde_yaml::from_str(&rendered).unwrap();
+            assert_eq!(again.addons, config.addons, "{yaml}");
+        }
+        let absent = from_yaml("backend: ollama\naddons: {sync: null}\n");
+        assert_eq!(absent.addons.sync, None);
+        assert!(absent.addons.is_empty());
     }
 
     /// Unknown never fails the load: the config loads, the wiki is off everywhere

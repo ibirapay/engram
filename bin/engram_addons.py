@@ -29,6 +29,11 @@ The wiki is a mode, not a selection: `addons.wiki` is one install-wide switch
 declares a non-blank `vault:`. The word table, the problem texts and the per-tenant
 result are the Rust side's (crates/engram-addons `WikiMode`, crates/engram-config
 `Config::wiki_selection`), pinned by the fixture's `wiki_modes` and `wiki_cases`.
+
+Store sync is a selection with an off word: `addons.sync` is `none` (the default) or `git`
+(crates/engram-addons `SyncMode`, crates/engram-config `Config::sync_selection`, pinned by
+the fixture's `sync_modes` and `sync_cases`). The `sync:` block itself (remote, branch, ...)
+is read by bin/engram_sync.py, which this module does not know.
 """
 from __future__ import annotations
 
@@ -524,4 +529,82 @@ def observe_problem(cfg):
     if "prometheus" in enabled and "log" not in enabled:
         return ("addons.observe has prometheus without log: /metrics is derived from the "
                 "recall log, so it has nothing to report")
+    return None
+
+
+# ---- the store-sync add-on --------------------------------------------------
+SYNC_MODES = ("none", "git")
+SYNC_DEFAULT = "none"
+# `none` also takes the YAML 1.1 false words: PyYAML reads an unquoted `off` as a boolean
+# and serde_yaml as a string, so both parsers accept them either way.
+SYNC_WORDS = {
+    "git": "git",
+    **{word: "none" for word in ("none", "false", "False", "FALSE", "no", "No", "NO",
+                                  "off", "Off", "OFF")},
+}
+_YAML_TRUE_WORDS = ("true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON")
+
+# Where sync_source() says the mode came from. Same names as the shared fixture.
+SYNC_SOURCE_ADDONS = "addons"
+SYNC_SOURCE_DEFAULT = "default"
+
+
+def _sync_resolve(cfg):
+    """(mode, raw, source): mode is "none" | "git", or None for a value that is not a
+    mode (raw is then its trimmed text, a number as text, `true` for a boolean true or
+    one of the YAML 1.1 true words, `(a list)` or `(a mapping)`). Never raises: an
+    unknown value loads with sync off."""
+    value = _section(cfg, "addons").get("sync")
+    default = (SYNC_DEFAULT, SYNC_DEFAULT, SYNC_SOURCE_DEFAULT)
+    if value is None:
+        return default
+    if isinstance(value, bool):  # before int: a Python bool is an int
+        return ("none", "none", SYNC_SOURCE_ADDONS) if not value else (None, "true", SYNC_SOURCE_ADDONS)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        mode = SYNC_WORDS.get(text)
+        if mode:
+            return mode, mode, SYNC_SOURCE_ADDONS
+        return None, ("true" if text in _YAML_TRUE_WORDS else text), SYNC_SOURCE_ADDONS
+    if isinstance(value, (list, tuple)):
+        return None, "(a list)", SYNC_SOURCE_ADDONS
+    if isinstance(value, dict):
+        return None, "(a mapping)", SYNC_SOURCE_ADDONS
+    return None, str(value), SYNC_SOURCE_ADDONS
+
+
+def sync_raw(cfg) -> str:
+    """The `raw` column of the value grammar: the canonical word whenever the value is a
+    mode, else its trimmed text."""
+    return _sync_resolve(cfg)[1]
+
+
+def sync_mode(cfg):
+    """"none" | "git", or None for a value that is not a mode."""
+    return _sync_resolve(cfg)[0]
+
+
+def sync_source(cfg) -> str:
+    """Where sync_mode() read the mode: addons | default."""
+    return _sync_resolve(cfg)[2]
+
+
+def sync_enabled(cfg) -> bool:
+    """Whether the daemon's `sync` task has work: `addons.sync: git` on a config that
+    loads. An unknown value is off, never a guess."""
+    return not config_error(cfg) and sync_mode(cfg) == "git"
+
+
+def sync_problem(cfg):
+    """Why sync cannot do what `addons.sync` asks, or None: a value that is not a mode.
+    The text is crates/engram-config `Config::sync_problem`'s, byte for byte. None as
+    well for a config that does not load: that is reported by config_error."""
+    if config_error(cfg):
+        return None
+    mode, raw, _ = _sync_resolve(cfg)
+    if mode is None:
+        return ("addons.sync: unrecognised value '%s' (use none or git); "
+                "sync is off until it is fixed" % raw)
     return None

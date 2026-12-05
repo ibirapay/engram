@@ -27,7 +27,7 @@ FAILURES = []
 ROW_FIELDS = {"kind", "name", "summary", "contract_version", "capabilities", "services",
               "install_deps", "feature", "compiled", "aliases", "selected", "connected",
               "wiring"}
-CONFIG_FIELDS = {"path", "loaded", "error", "graph", "wiki", "unknown_keys"}
+CONFIG_FIELDS = {"path", "loaded", "error", "graph", "wiki", "unknown_keys", "sync"}
 
 REPORT = {
     "registry_version": 1,

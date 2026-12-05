@@ -137,6 +137,12 @@ What the daemon tasks do beyond the obvious:
   with `daemon.graphiti_export: true`, and writes a verbatim copy of the memories (see below). See
   "The graphiti add-on".
 
+- **`sync`.** `addons.sync: git` only: `engram_sync.py push`, default interval `79200` s (or
+  `sync.interval_seconds`; `daemon.intervals.sync` wins when both are set). Anything but `git` is a silent
+  permanent skip that spawns nothing. A clean push, and a push that the secret scanner partly refused
+  (exit 4, logged), stamp; a moved remote, an unreachable remote or a missing script are failures
+  (not stamped, retried next tick, the unit shows failed). See "Store sync".
+
 ## Vector store — optional
 A semantic index over the `.md` store for dense recall (and, on Qdrant, fast ANN dedup).
 **Off by default**; with it disabled or its store unreachable, engram falls back to pure
@@ -491,6 +497,7 @@ switched on by `addons.observe`, see "Recall health" below.)
 |---|---|---|
 | `llm` | `ollama` (`ollama.host`), `llama_cpp` (`llama_cpp.url`), `claude`, `ccg` | the top-level `backend:` names it |
 | `agent` | `claude_code`, `codex`, `hermes`, `opencode` | `-` (the installer wires each client it finds); see `connected` below |
+| `sync` | `git` (store sync, see "Store sync") | `addons.sync` is `git` |
 
 The `embed` kind has one more family of descriptor rows besides `onnx`: one per `embed.provider`
 value, `llama_cpp` (alias `openai`; any OpenAI-compatible `/v1/embeddings` endpoint, service
@@ -522,6 +529,11 @@ a different `HOME` or without `CLAUDE_CONFIG_DIR` reports `null` or `false` for 
 somewhere else. The Atlas Add-ons page shows it as Connected / Not connected / Not detected on
 each agent card, with the pieces. It does not check that the client trusts the hook (Codex
 asks for that separately; `engram_codex.py status` does) or that the binary still runs.
+
+`sync` is the one kind in this table that IS configured under `addons:`: `addons.sync` is `none` (the
+default, today's behaviour) or `git`. An unrecognised value loads with sync off and is reported, like an
+unknown `addons.graph`: `addons.sync: unrecognised value 'x' (use none or git); sync is off until it is
+fixed` (in `addons list`, and in the daemon log).
 
 `engram-app addons list` prints the table (`--json` for scripts: `registry_version`, one row per add-on
 with its `compiled` flag, capabilities and `selected`, and a `config` block, excerpted below). It reads
@@ -1636,6 +1648,147 @@ yourself — restoring memories in place would be destructive.
 `.obsidian/` and `.trash/`), `engram.yaml`, and `graph/.env`. Transcripts
 (`*.jsonl`) and the rebuildable indexes are excluded.
 
+
+## Store sync (the `sync/git` add-on)
+
+An off-box, **versioned** copy of the memory stores in a git remote you own (a private repo on any
+git host, or a bare repo on another machine), with a safe restore. Off by default; nothing here runs
+until `addons.sync: git` and `sync.remote` are set. It is the cheap, readable counterpart of the
+encrypted restic backup above: every sync is a commit, so `git log -p` is the history of every
+memory, and a restore takes one store (or one older version of it) back without restic.
+
+```yaml
+addons:
+  sync: git                    # none (default) | git
+sync:
+  remote: git@github.com:me/engram-memory.git   # required; an ssh URL, https URL, or a path
+  branch: main                 # default main
+  interval_seconds: 79200      # default 79200 (22 h): the daemon's "daily"
+  include_staging: false       # default false: copy .staging/ candidates too
+  tenants: [alpha, beta]       # default: every tenant
+  author: { name: engram sync, email: engram-sync@localhost }   # the commit identity
+```
+
+| key | default | meaning |
+|---|---|---|
+| `addons.sync` | `none` | `none` or `git`. Anything else loads with sync off and a reported problem. |
+| `sync.remote` | none, **required** | The git remote. An ssh URL (`git@host:me/r.git`, `ssh://...`), `https://host/...`, `git://`, `file://` or a plain path. A remote that embeds credentials (`https://user:token@host/`, `ssh://user:pw@host/`), starts with `-`, or uses a remote helper (`ext::...`) is refused. |
+| `sync.branch` | `main` | The branch pushed. |
+| `sync.interval_seconds` | `79200` | Minimum seconds between daemon runs. The daemon only looks at a task when its timer ticks (the shipped systemd timer, `engram.timer`, fires once a day at 05:00; the container loop every 60 s), so this is a floor, not a schedule. `daemon.intervals.sync` overrides it. |
+| `sync.include_staging` | `false` | Also copy each store's `.staging/` (quarantined harvest candidates). Turning it off again removes them from the tip; history keeps them. |
+| `sync.tenants` | all | Which tenants to copy. Names must exist under `tenants:`. |
+| `sync.author` | `engram sync <engram-sync@localhost>` | `name` and `email` of the commits (author and committer). |
+
+**Set-up with an ssh remote.** Create an empty private repo, then give this box a key that can push
+to it and nothing else (a deploy key with write access on GitHub, or a dedicated user on your own
+server). The daemon has no terminal, so the key must work without a prompt: an unencrypted key, or
+an agent. Test it as the daemon's user, then turn it on:
+
+```
+git ls-remote git@github.com:me/engram-memory.git     # must answer without asking anything
+# engram.yaml: addons.sync: git and the sync: block above
+engram_sync.py push        # the first run; the daemon repeats it daily
+engram_sync.py status
+```
+
+git never prompts (`GIT_TERMINAL_PROMPT=0`, no controlling terminal) and uses your ssh config and
+credential helpers as they are. **No credentials are ever stored in `engram.yaml`**, and any URL
+shown in output, logs or errors has its userinfo replaced by `***`.
+
+### What is synced
+
+The working repo is `~/.claude/sync/repo` (`ENGRAM_SYNC_DIR` moves `sync/`), laid out as
+`<tenant>/<slug>/<file>.md` (`_untenanted/<slug>/` on an install without tenants), plus a
+`.engram-sync.json` marker. Per store only regular `.md` files are copied, up to 1 MiB each; hidden
+directories (`.quarantine`, `.trash`, `.approvals`, `.expired`), symlinks and other file types never
+are. A store that no tenant claims is not copied (the daemon's rule everywhere). One commit per run
+that changed something, `sync: +added ~changed -deleted across N store(s)`; an unchanged run makes no
+commit and pushes nothing.
+
+**Not synced, on purpose:** the graph databases (SQLite, Neo4j, Graphiti) and the vector indexes
+(Qdrant) are derived from the stores and rebuilt by the daemon's `graph` and `vector` tasks (or a
+re-index) after a restore; Obsidian vaults, `engram.yaml` and credentials. For those, and for an
+encrypted copy, use "Backups". The graphiti add-on's opt-in `export/<tenant>/` (a local, derived copy
+of one tenant's graph group, `daemon.graphiti_export`) is unrelated: it never leaves the box and sync
+does not read it.
+
+### The secret gate
+
+Every file is scanned with `engram_secrets` **before** it is written to the working repo, with the
+gate `memory_stage_apply` applies to what enters a store (every `SECRET_RE` match is a finding,
+except public values such as EVM and chain addresses and `originSessionId` metadata; recognised
+credentials always are). The file **name** is scanned too. A file with a finding is **refused**: not
+copied, not committed. The run still pushes everything else and exits `4`; the daemon logs it and
+stamps the run. Refusals are reported as `path (line N)`, in the output, in `status` and in
+`~/.claude/sync/state.json`, **never the value** (a file name that is itself the secret is masked).
+A file that was clean when it was synced and later gains a secret keeps its last committed version in
+the repo; fix the file and the next run syncs it. If the scanner cannot be loaded nothing is synced.
+
+**Last line of defence.** Just before every commit the staged blobs themselves (the index, not the
+working tree) are scanned with the same gate. A flagged file is unstaged and put back to its last
+committed version (removed if it never had one), the rest is committed, and the run exits `4`; if the
+index still holds a secret after that, the run aborts with nothing committed. This is also why a
+refused file's copy in the working repo is reset to the committed version instead of left modified.
+
+**Source stores are read without following links.** Each live store is opened below the engram dir
+with `O_NOFOLLOW` at `projects/`, the slug and `memory`, and read through directory descriptors;
+symlinked files and sub-directories inside a store are skipped, never followed. A store that is
+reached through a symlink is read only when it is an alias of **another store of the same selected
+tenant** (then it is skipped and the canonical store is synced once, under its own name). A link to
+anywhere else, another tenant's store included, is refused: reported as `REFUSED store <tenant>/<slug>`,
+never read, exit `4`, and its copy in the repo is left alone. Tenant selection therefore cannot be
+bypassed with a link.
+
+### The remote moved
+
+History is never rewritten and there is no force push. Before touching anything a run asks the remote
+for the branch tip and fetches it. If the remote has commits the working repo lacks (another box, a
+web edit) the run **stops with exit 3 before it mirrors or commits anything**, so nothing is lost
+and nothing is half done, and says how to look (`git -C ~/.claude/sync/repo log --oneline
+HEAD..origin/main`). The daemon reports the task as failed until you act. To continue over a remote
+that is strictly ahead, run `engram_sync.py push --fast-forward` (moves the working repo to the
+remote tip, then adds the new commit on top; the stores are the source of truth for the paths they
+own). A **diverged** history is never merged automatically: reconcile it in the working repo by hand.
+A fresh box (no working repo yet) adopts the remote history instead of diverging from it. An
+unreachable remote exits 1 after committing locally; the next run pushes both. A store directory that
+is missing, or that has no files while the repo holds some, is left alone (`--allow-empty-store`
+lets an empty store delete its copy).
+
+### The remote is not trusted
+
+The working repo holds whatever the remote holds. A fetched tree that contains a symlink or a
+submodule is **refused before it is checked out** (exit 1, nothing mirrored, nothing pushed), git runs
+with `core.symlinks=false`, and every read and write in the working repo and in a restore destination
+uses no-follow directory descriptors with exclusively created temp files: a symlink in any tenant,
+store or sub-directory component, or a plain file replaced by a link, is refused instead of followed.
+`restore --apply` checks every component of every destination (the `projects/<slug>/memory` path
+below the engram dir, sub-directories, files) before it takes the backup or writes the first file; a
+store you keep behind a symlink is therefore refused, so restore with `--to` and move the files.
+
+### Operating it
+
+```
+engram_sync.py push [--fast-forward] [--allow-empty-store] [--json]
+engram_sync.py status [--json]      # last push, pending changes, remote reachable? (pushes nothing)
+engram_sync.py restore --tenant T --slug S [--at COMMIT] [--to DIR | --apply [--force]] [--dry-run]
+```
+
+Exit codes: `0` done, `1` failed (unreachable remote, git error), `2` bad config or usage, `3` the
+remote moved or diverged, `4` pushed, but the secret scanner refused files.
+
+**Restore** never writes by accident. With neither `--to` nor `--apply` it is a dry run that lists the
+files. `--to DIR` writes the store's files into an **empty or new** directory (refused otherwise, and
+for a symlink), so you can diff and move them yourself. `--apply` writes into the live store path of a
+configured store: it refuses a non-empty store; `--force` first takes a backup with
+`engram_backup.py backup` (so restic must be set up, with its environment present) and stops, changing
+nothing, if that backup fails. Files are replaced one by one, atomically; files that are not in the
+snapshot are never deleted. `--at` takes a commit, branch or tag (default: the newest known). A box with no
+working repo fetches it from the remote first. After a restore the graph and vector indexes catch up
+on their own, or re-index at once. Store slugs begin with a dash (`-root-proj`): `--slug -root-proj` works.
+
+**Python and git.** `engram_sync.py` needs Python 3.9 or newer, PyYAML (to read `engram.yaml`, like
+`engram_backup.py`) and a `git` on the PATH; nothing else. It runs git with explicit `-C`, no shell, no
+hooks, no user attributes or excludes, and only the file, git, ssh, http and https transports.
 
 ## SilverBullet (browser editor over the vaults)
 

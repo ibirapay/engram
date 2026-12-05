@@ -522,13 +522,26 @@ hooks in `settings.json`. **Codex** gets the same recall through
 The isolation rule is unchanged: Codex can only ever land on a store some tenant
 claims, so the tenant still follows the store. See CONFIG.md → Codex CLI.
 
+## 4g. Store sync (`sync/git`) — OPTIONAL
+The stores are the source of truth; everything else is derived. `addons.sync: git` (off by default)
+adds an off-box, versioned copy of them: `bin/engram_sync.py` mirrors each owned store into a local
+working repo (`~/.claude/sync/repo`, `<tenant>/<slug>/<file>.md`), refuses every file the secret
+scanner flags (the gate `memory_stage_apply` uses; reported by path and line, never the value),
+commits when something changed and pushes. It never force-pushes: if the remote moved it stops before
+touching anything (exit 3) and leaves the choice to a human. `restore` writes one store, at any
+commit, into an empty directory, or into the live store only when that is empty or after an
+`engram_backup` backup. It sits beside the restic backup (encrypted, whole system, opaque) and the
+graphiti add-on's `export/` (a local derived copy of one graph group): sync is the readable, diffable
+history of the memories themselves, and the graph and vector indexes are rebuilt from it, not copied.
+The daemon runs it as the `sync` task (79200 s).
+
 ## 5. The daemon (24/7) — `daemon/engram-daemon.py`
 A supervisor that runs tasks on independent cadences (a due-check against
 `daemon_state.json` means one timer yields per-task intervals):
 `health` (backend + Qdrant when it is the selected store, Neo4j under graphiti) · `graph` (the selected add-on's
 writer: `engram-native-graph-sync`, or `graph_sync.py --insert` under graphiti) ·
 `vector` (`engram-index`, or `vector_sync --insert` on Qdrant without it; the embedded store takes `engram-index` only) · `maintenance` (light pass + pipeline,
-gated) · `backup` · `curate` · `export` / `reconcile` (graphiti only: a silent permanent
+gated) · `backup` · `sync` (`addons.sync: git` only) · `curate` · `export` / `reconcile` (graphiti only: a silent permanent
 skip otherwise; `export` also needs `daemon.graphiti_export: true`) · `logs` (daily rotation of `~/.claude/logs/*.log`,
 `logs.max_mb`/`logs.keep`). Two shapes: **systemd** user timer (`--once`)
 or the **claude-only loop container** (`--loop`, `daemon/docker-compose.yml`).

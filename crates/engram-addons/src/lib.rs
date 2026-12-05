@@ -13,7 +13,7 @@
 //! forwarded only by the crates that implement the add-on.
 //!
 //! `tests/fixtures/addon_aliases.json` pins the graph names, the legacy aliases and
-//! the selection precedence and the wiki mode words and footprint;
+//! the selection precedence, the wiki mode words and footprint and the sync mode words;
 //! `bin/engram_addons.py` is its Python twin.
 
 use serde::{Serialize, Serializer};
@@ -24,12 +24,14 @@ pub mod graph;
 pub mod llm;
 pub mod observe;
 pub mod rerank;
+pub mod sync;
 pub mod vector;
 pub mod wiki;
 
 pub use graph::{GRAPH_CONTRACT_VERSION, GraphAddon};
 pub use observe::ObserveAddon;
 pub use rerank::{RERANK_CONTRACT_VERSION, RerankAddon};
+pub use sync::SyncMode;
 pub use vector::VectorAddon;
 pub use wiki::WikiMode;
 
@@ -52,6 +54,7 @@ pub enum AddonKind {
     Agent,
     Rerank,
     Observe,
+    Sync,
 }
 
 impl AddonKind {
@@ -65,6 +68,7 @@ impl AddonKind {
             AddonKind::Agent => "agent",
             AddonKind::Rerank => "rerank",
             AddonKind::Observe => "observe",
+            AddonKind::Sync => "sync",
         }
     }
 }
@@ -219,6 +223,7 @@ pub static ADDONS: &[AddonDescriptor] = &[
     observe::LOG,
     observe::PROMETHEUS,
     vector::SQLITE,
+    sync::GIT,
 ];
 
 #[cfg(test)]
@@ -909,6 +914,63 @@ mod tests {
             assert_eq!(row.kind, AddonKind::Vector);
             assert_eq!(row.name, addon.name());
             assert!(row.compiled && row.feature.is_none());
+        }
+    }
+
+    /// The sync row is listed in every build, last, and `addons.sync` words are the
+    /// shared fixture's.
+    #[test]
+    fn the_sync_row_and_word_table_match_the_shared_fixture() {
+        let last = ADDONS.last().unwrap();
+        assert_eq!((last.kind.name(), last.name), ("sync", "git"));
+        assert!(last.compiled);
+        assert_eq!(last.feature, None);
+        assert_eq!(last.contract_version, 0);
+        assert!(last.capabilities.is_empty() && last.aliases.is_empty());
+        assert!(last.services.is_empty() && last.install_deps.is_empty());
+        assert_eq!(
+            serde_json::to_value(AddonKind::Sync).unwrap(),
+            serde_json::json!("sync")
+        );
+        // the pre-existing rows keep their positions: new rows are appended
+        assert_eq!((ADDONS[0].kind.name(), ADDONS[0].name), ("graph", "sqlite"));
+        let opencode = ADDONS
+            .iter()
+            .position(|row| (row.kind.name(), row.name) == ("agent", "opencode"))
+            .unwrap();
+        assert!(opencode < ADDONS.len() - 1);
+
+        let modes = &fixture()["sync_modes"];
+        let names: Vec<&str> = modes["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        let ours: Vec<&str> = [SyncMode::None, SyncMode::Git]
+            .iter()
+            .map(|mode| mode.name())
+            .collect();
+        assert_eq!(ours, names);
+        assert_eq!(SyncMode::DEFAULT.name(), modes["default"].as_str().unwrap());
+        for (canonical, spellings) in modes["words"].as_object().unwrap() {
+            for word in spellings.as_array().unwrap() {
+                let word = word.as_str().unwrap();
+                assert_eq!(
+                    SyncMode::parse(word).map(SyncMode::name),
+                    Some(canonical.as_str()),
+                    "{word:?}"
+                );
+                assert_eq!(
+                    SyncMode::parse(&format!("  {word}\t")),
+                    SyncMode::parse(word),
+                    "{word:?}"
+                );
+            }
+        }
+        for word in modes["rejected"].as_array().unwrap() {
+            let word = word.as_str().unwrap();
+            assert_eq!(SyncMode::parse(word), None, "{word:?}");
         }
     }
 

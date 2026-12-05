@@ -20,6 +20,7 @@ Tasks + default intervals (s), override via engram.yaml `daemon.intervals`:
   logs        79200   rotate ~/.claude/logs/*.log over logs.max_mb (8) into .N.gz, keep logs.keep (3)
   export      79200   graphiti only: graph_sync.py --export --verify (round-trip drift report); skipped otherwise
   reconcile   79200   graphiti only: graph_sync.py --reconcile (superseded-fact report); skipped otherwise
+  sync        79200   addons.sync = git only: engram_sync.py push (off-box git copy of the stores); skipped otherwise
 
 Paths are resolved from env (the installer / container set these):
   ENGRAM_BIN   engine dir (default ~/.claude)        ENGRAM_GRAPH_DB  graph file (default $ENGRAM_BIN/index/graph.db)
@@ -65,11 +66,13 @@ except Exception:
 DEFAULT_INTERVALS = {"health": 300, "approvals": 300, "harvest": 3600,
                      "graph": 1800, "vector": 1800, "wiki": 1800, "maintenance": 79200,
                      "backup": 79200, "curate": 604800, "export": 79200, "reconcile": 79200,
-                     "logs": 79200}
+                     "logs": 79200, "sync": 79200}
 ORDER = ["health", "approvals", "harvest", "graph", "vector", "wiki", "maintenance",
-         "backup", "curate", "export", "reconcile", "logs"]
+         "backup", "curate", "export", "reconcile", "logs", "sync"]
 # engram-wiki-index's exit code for "the wiki is off for this tenant" (Tenant::wiki_gate).
 WIKI_REFUSED = 4
+# engram_sync.py push: it pushed, and the secret scanner refused some files (see its docs).
+SYNC_REFUSED = 4
 
 
 def cfg():
@@ -239,6 +242,12 @@ def _rust(name: str):
 
 def intervals():
     iv = dict(DEFAULT_INTERVALS)
+    # sync.interval_seconds is the add-on's own cadence key; daemon.intervals.sync, the
+    # general mechanism, wins when both are written.
+    block = cfg().get("sync")
+    seconds = block.get("interval_seconds") if isinstance(block, dict) else None
+    if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0:
+        iv["sync"] = seconds
     iv.update((cfg().get("daemon", {}) or {}).get("intervals", {}) or {})
     return iv
 
@@ -699,6 +708,49 @@ def task_backup():
                  "--check-every-days", str(check_every)], timeout=3600) == 0
 
 
+def task_sync():
+    """Push the memory stores to the git remote, when `addons.sync: git`.
+
+    The selection is engram_addons.sync_enabled (the Rust resolver's twin, pinned by a
+    shared fixture): off, or a value that is not a mode, is a PERMANENT skip (None,
+    stamped, nothing spawned, no directory made); an unrecognised value is logged once
+    per run. On, the work is `engram_sync.py push`, a child with its own per-git-command
+    timeouts, so a dead remote cannot hang the daemon; the 3600 s cap here is the
+    outer bound, as for backup.
+
+    Returns (tick() stamps anything but False): True for a clean push and for exit 4 (it
+    pushed; the secret scanner refused some files, which the child names, never their
+    values); False for anything else: exit 3 (the remote moved: needs a human, the child
+    says how), an unreachable remote, a missing script or a config that does not load. A
+    False is retried next tick and shows the unit as failed; nothing here raises.
+    """
+    try:
+        config = cfg()
+        if engram_addons.sync_mode(config) != "git":
+            problem = engram_addons.sync_problem(config)
+            if problem:
+                log("sync: %s" % problem)
+            return None
+        error = engram_addons.config_error(config)
+        if error:
+            # As task_graph: nothing Rust runs would honour this file.
+            log("sync: %s" % error)
+            return False
+        script = ENGRAM_BIN / "engram_sync.py"
+        if not script.is_file():
+            log("sync: addons.sync is git but engram_sync.py is not installed (%s); run install.sh" % script)
+            return False
+        rc = _run([sys.executable, str(script), "push"], timeout=3600)
+        if rc == SYNC_REFUSED:
+            log("sync: pushed, but the secret scanner refused file(s): `engram_sync.py status` lists them "
+                "(paths and line numbers, never the values)")
+            return True
+        return rc == 0
+    except Exception as error:
+        log("sync: failed: %s" % error)
+        return False
+
+
 def _generate_available() -> bool:
     """Can the configured backend (or its fallback) actually generate right now?
     Gate the LLM pipeline on this so a down backend DEFERS cleanly (skip + one log
@@ -832,7 +884,7 @@ TASKS = {"health": task_health, "approvals": task_approvals, "harvest": task_har
          "graph": task_graph, "vector": task_vector, "wiki": task_wiki,
          "backup": task_backup, "maintenance": task_maintenance,
          "curate": task_curate, "export": task_export, "reconcile": task_reconcile,
-         "logs": task_logs}
+         "logs": task_logs, "sync": task_sync}
 
 
 def tick(force=None):
