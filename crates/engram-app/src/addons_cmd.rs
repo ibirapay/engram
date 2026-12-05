@@ -334,7 +334,11 @@ pub fn render_human(report: &AddonsReport) -> String {
             ));
         }
     }
-    if let Some(vector) = &config.vector {
+    // Said only when the config said something (or the name is unknown): a default
+    // install's table is what it was before the vector add-ons existed.
+    if let Some(vector) = &config.vector
+        && (vector.source == "addons" || vector.refusal.is_some())
+    {
         out.push_str(&format!(
             "vector: {} ({}), {}\n",
             vector.raw,
@@ -624,8 +628,10 @@ mod tests {
             assert_eq!(vector["addon"], addon, "{yaml}");
             assert_eq!(vector["source"], source, "{yaml}");
             assert_eq!(vector["enabled"], enabled, "{yaml}");
-            assert!(
+            // the table says it only when the config did
+            assert_eq!(
                 human.contains(&format!("vector: {addon} ({source}), ")),
+                source == "addons",
                 "{yaml}: {human}"
             );
             assert!(!human.contains("not available"), "{yaml}: {human}");
