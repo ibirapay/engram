@@ -7,8 +7,11 @@
 
 #[cfg(feature = "graphiti")]
 mod graphiti;
+mod rerank;
 
-use engram_config::Config;
+pub use rerank::Dropped;
+
+use engram_config::{Config, RerankState};
 use engram_graph::{Capability, GraphAddon, GraphClient, GraphError};
 
 // The registry's `compiled` flag for the Graphiti add-on must equal the Cargo feature
@@ -54,6 +57,12 @@ pub struct ResultItem {
     /// every indexed memory in scope and this one was not among them).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cosine_at_most: Option<f64>,
+    /// The cross-encoder's relevance score for the query and this memory, in the
+    /// reranker's own scale, when `addons.rerank` scored it. Absent when reranking is
+    /// off, failed or timed out (then `legs.rerank` says why), or when the memory ranked
+    /// beyond `rerank.candidates`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_score: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,6 +76,13 @@ pub struct Output {
     /// not produce them, so it is empty.
     pub neighbours: Vec<String>,
     pub legs: HashMap<String, String>,
+    /// Candidates `rerank.min_score` removed, with their scores. Absent unless it
+    /// removed something.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rerank_dropped: Vec<Dropped>,
+    /// How long the rerank call took, when one was made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_ms: Option<u64>,
 }
 
 /// What the graph leg produced.
@@ -113,7 +129,11 @@ pub async fn recall(
     k: usize,
 ) -> Result<Output, String> {
     let config = Config::load(config_path).map_err(|error| error.to_string())?;
-    recall_with_config(config, config_path, tenant, slug, query, k).await
+    let mut output = recall_with_config(config, config_path, tenant, slug, query, k).await?;
+    // With a reranker the pipeline works on a wider pool than `k`; the caller asked
+    // for `k`.
+    output.results.truncate(k);
+    Ok(output)
 }
 
 /// Recall for the prompt hook: the cheap legs only.
@@ -121,6 +141,24 @@ pub async fn recall(
 /// Fast mode runs the keyword index and the vector leg, plus ONE graph fact query,
 /// so a prompt stays well inside its 2.5s budget.
 pub async fn recall_fast(
+    config_path: &Path,
+    tenant: &Tenant,
+    slug: &str,
+    query: &str,
+    k: usize,
+) -> Result<Output, String> {
+    let mut output = recall_fast_pool(config_path, tenant, slug, query, k).await?;
+    output.results.truncate(k);
+    Ok(output)
+}
+
+/// [`recall_fast`] without the final cut to `k`: what the prompt hook uses.
+///
+/// Without a reranker the pool IS `k` results and this is `recall_fast`. With one it is
+/// the reranked candidates (`rerank.candidates`, at least `k`), best first, so the
+/// hook can apply its relevance floor to the whole pool and only then take `k`: a
+/// memory the floor drops is replaced by the next candidate, not by nothing.
+pub async fn recall_fast_pool(
     config_path: &Path,
     tenant: &Tenant,
     slug: &str,
@@ -223,9 +261,21 @@ async fn recall_with_backend_in(
     // ranking one RRF voter among the local legs. The registry is the one gate:
     // `is_compiled()` stays false until the add-on is selectable, and the body is
     // absent without the feature.
+    let started = std::time::Instant::now();
     let graphiti_mode = graphiti_mode(mode, &env.selection);
     let fused_graphiti = graphiti_mode && config.recall.graphiti_fuse;
     let local_legs = !graphiti_mode || fused_graphiti;
+    // The reranker re-scores the top `rerank.candidates` of the fusion, so the fusion
+    // and its legs are sized for that when it runs (never smaller than `k`). Graphiti's
+    // own ordering (the unfused mode) IS the product and is not reranked. With the
+    // reranker off `pool` is `k` and nothing below changes.
+    let rerank_state = config.rerank_state();
+    let reranking = rerank_state == RerankState::On && (!graphiti_mode || fused_graphiti);
+    let pool = if reranking {
+        k.max(config.rerank.candidates())
+    } else {
+        k
+    };
     // In fast mode each remote leg gets its OWN deadline, a fraction of the prompt
     // budget.
     //
@@ -240,9 +290,9 @@ async fn recall_with_backend_in(
     let leg_budget = (mode == Mode::Fast)
         .then(|| Duration::from_millis(config.recall.inject.timeout_ms.max(250) * 2 / 5));
     let graph_limit = if graphiti_mode && !fused_graphiti {
-        k
+        pool
     } else {
-        k * 2
+        pool * 2
     };
     // The legs are independent, so they run at once: the recall costs its slowest
     // leg, not the sum, and each leg records its own status.
@@ -264,7 +314,7 @@ async fn recall_with_backend_in(
             &store,
             slug,
             query,
-            k * 2,
+            pool * 2,
             mode,
             deadline,
             &mut keyword_legs,
@@ -281,7 +331,7 @@ async fn recall_with_backend_in(
             tenant,
             query,
             slug,
-            k * 2,
+            pool * 2,
             &mut vector_legs,
             leg_budget,
         )
@@ -358,7 +408,7 @@ async fn recall_with_backend_in(
                 weight_of("vector"),
                 weight_of("graph"),
             ],
-            k,
+            pool,
             config.recall.hybrid.k_rrf,
         )
         .into_iter()
@@ -393,7 +443,7 @@ async fn recall_with_backend_in(
             ),
         );
     }
-    let results = ranked
+    let mut results: Vec<ResultItem> = ranked
         .into_iter()
         .filter_map(|file| {
             let memory = by_file.get(&file)?;
@@ -419,15 +469,42 @@ async fn recall_with_backend_in(
                     .is_none()
                     .then_some(vector.unscored_at_most)
                     .flatten(),
+                rerank_score: None,
             })
         })
         .collect();
+    // fuse -> rerank -> (min_score) -> the caller's floor and cut to `k`.
+    let outcome = if reranking {
+        // In fast mode the call lives inside the hook's budget (`recall.inject.timeout_ms`,
+        // the same number the hook's own deadline uses): what the legs left of it.
+        let remaining = (mode == Mode::Fast).then(|| {
+            Duration::from_millis(config.recall.inject.timeout_ms.max(250))
+                .saturating_sub(started.elapsed())
+        });
+        rerank::apply(&config, query, &mut results, &by_file, remaining, &mut legs).await
+    } else {
+        match &rerank_state {
+            RerankState::Broken(problem) => {
+                legs.insert("rerank".into(), format!("off: {problem}"));
+            }
+            RerankState::On => {
+                legs.insert(
+                    "rerank".into(),
+                    "skipped: the graphiti add-on returns Graphiti's own ordering".into(),
+                );
+            }
+            RerankState::Off => {}
+        }
+        rerank::Outcome::default()
+    };
     Ok(Output {
         query: query.into(),
         results,
         facts: graph.all_facts(),
         neighbours: graph.neighbours.clone(),
         legs,
+        rerank_dropped: outcome.dropped,
+        rerank_ms: outcome.elapsed_ms,
     })
 }
 
