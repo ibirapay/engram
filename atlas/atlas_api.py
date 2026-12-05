@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -117,6 +118,9 @@ _pending_cache: tuple[tuple, float, object] | None = None
 _PENDING_TTL = 15.0
 _PENDING_TIMEOUT_MS = 4000      # below the page's 5 s poll
 _model_cache: tuple[float, dict] | None = None
+_addons_cache: tuple[float, dict] | None = None
+_ADDONS_TTL = 30.0
+_ADDONS_TIMEOUT_S = 5.0
 
 
 def _project_dirs() -> list[Path]:
@@ -732,6 +736,55 @@ def _wiki_report(cfg: dict, effective: bool) -> dict:
         return {"mode": None, "raw": None, "effective": effective, "problem": None}
     return {"mode": _addons.wiki_mode(cfg), "raw": _addons.wiki_raw(cfg),
             "effective": effective, "problem": _addons.wiki_problem(cfg)}
+
+
+def _addons_binary() -> Path:
+    """The installed engram-app, from ENGRAM_BIN like every other helper Atlas runs: the
+    registry it reports is the one the running install was built with, never a checkout's."""
+    return ENGRAM_BIN / "rust" / "engram-app"
+
+
+def _addons_listing() -> dict:
+    """`engram-app addons list --json` for the live config, or an `available: false`
+    payload saying why. The command never fails on a bad config (the failure is part of
+    its report), so a non-zero exit or unparsable output means a missing or old binary."""
+    binary = _addons_binary()
+    unavailable = {"available": False, "binary": str(binary), "registry_version": None,
+                   "addons": [], "config": None}
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        return {**unavailable, "warning": "%s is missing; re-run install.sh" % binary}
+    try:
+        done = subprocess.run([str(binary), "--config", str(_config_path()), "addons", "list", "--json"],
+                              capture_output=True, text=True, timeout=_ADDONS_TIMEOUT_S, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {**unavailable, "warning": "engram-app addons list failed: %s" % str(exc)[:160]}
+    try:
+        report = json.loads(done.stdout) if done.returncode == 0 else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict) or not isinstance(report.get("addons"), list):
+        detail = (done.stderr or done.stdout).strip().splitlines()[-1:] or ["no output"]
+        return {**unavailable, "warning": "engram-app predates `addons list` or failed (exit %d): %s"
+                % (done.returncode, detail[0][:160])}
+    return {"available": True, "binary": str(binary), "warning": None,
+            "registry_version": report.get("registry_version"),
+            "addons": report["addons"], "config": report.get("config")}
+
+
+@app.get("/api/atlas/addons")
+def atlas_addons():
+    """The add-on registry of the installed binaries: every add-on (kind, name, summary,
+    contract version, capabilities, services, install deps, Cargo feature, aliases),
+    whether this build includes it (`compiled`) and whether engram.yaml selects it
+    (`selected`), plus the config's graph and wiki selection. Read-only; asked at most
+    once per _ADDONS_TTL."""
+    global _addons_cache
+    now = time.monotonic()
+    if _addons_cache and now - _addons_cache[0] < _ADDONS_TTL:
+        return _addons_cache[1]
+    listing = _addons_listing()
+    _addons_cache = (now, listing)
+    return listing
 
 
 @app.get("/api/atlas/tenants")

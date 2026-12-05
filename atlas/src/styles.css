@@ -384,3 +384,13 @@ button, select { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* Add-ons: one section per registry kind, 3-up cards; the selected add-on is outlined. */
+.addon-kind { margin-top: 22px; }
+.addon-kind .section-heading > span { max-width: 55%; text-align: right; }
+.addon-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 0; }
+.addon-card.addon-selected { border-color: #245747; }
+.addon-summary { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
+.addon-card .metadata div { grid-template-columns: 110px minmax(0, 1fr); }
+@media (max-width: 1100px) { .addon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 700px) { .addon-grid { grid-template-columns: 1fr; } .addon-kind .section-heading > span { display: none; } }

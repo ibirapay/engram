@@ -6,7 +6,7 @@ import {
   Activity, AlertTriangle, BookOpen, Boxes, BrainCircuit, ChevronLeft,
   ChevronRight, CircleDot, Database, ExternalLink, Filter, Focus, GitBranch,
   HeartPulse, HelpCircle, Info, Layers3, List, LocateFixed, Menu, Network,
-  Network as GraphIcon, PanelLeftClose, PanelRightClose, RefreshCw, ScrollText,
+  Network as GraphIcon, PanelLeftClose, Puzzle, PanelRightClose, RefreshCw, ScrollText,
   Search, Server, Settings2, Sparkles, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 import "./styles.css";
@@ -33,6 +33,8 @@ const HINTS = {
   rrf: "RRF combines the rank from each search source; a result found by more sources can rank higher.",
   digest: "Short identifier for detecting identical prompts; prompt text is not shown.",
   genWindow: "Counted from the latest 300 audit events; a busy 5-minute window may be truncated.",
+  addonBuilt: "Built: these binaries were compiled with this add-on. A Cargo-feature add-on that is not built needs a rebuild (install.sh) before it can be selected.",
+  addonContract: "The version of the interface the add-on implements. 0 means a registry entry only, with no versioned interface yet.",
   scope: "Scope filters Atlas and Memories. Pending jobs covers all stores; Recall searches the -root store.",
 };
 const NAV = [
@@ -42,6 +44,7 @@ const NAV = [
   ["activity", "Activity", Activity],
   ["llm", "LLM Calls", ScrollText],
   ["tenants", "Tenants", Boxes],
+  ["addons", "Add-ons", Puzzle],
   ["wiki", "Wiki", ExternalLink],
   ["system", "System", Server],
   ["models", "Models", BrainCircuit],
@@ -721,6 +724,77 @@ function TenantsPage() {
   </div>;
 }
 
+// Registry kinds in display order, with how engram.yaml picks among them.
+const ADDON_KINDS = [
+  ["graph", "Graph", "Exactly one is selected, by addons.graph (graph.backend is still read as an alias)."],
+  ["wiki", "Wiki", "On where addons.wiki allows it and the tenant declares a vault."],
+  ["vector", "Vector index", "Selected by vector_store.enabled."],
+  ["embed", "Embeddings", "A Cargo feature; the embedding provider itself is chosen by embed.provider."],
+  ["llm", "Model backend", "Selected by the top-level backend: key."],
+  ["agent", "Agent clients", "The agents engram wires its hooks and MCP into; there is no selection key."],
+];
+
+function addonState(addon) {
+  if (!addon.compiled) return ["Not built", "stale"];
+  if (addon.selected === true) return ["In use", "ok"];
+  if (addon.selected === false) return ["Available", "neutral"];
+  return ["Built", "neutral"];
+}
+
+function AddonCard({addon}) {
+  const [label, tone] = addonState(addon);
+  return <article className={`tenant-card addon-card ${addon.selected ? "addon-selected" : ""}`}>
+    <div className="section-heading"><div><span className="eyebrow">{addon.kind}</span><h3 className="llm-mono">{addon.name}</h3></div><Badge tone={tone}>{label}</Badge></div>
+    <p className="addon-summary">{addon.summary}</p>
+    <dl className="metadata">
+      <div><dt>Contract<Hint text={HINTS.addonContract} label="Contract"/></dt><dd>v{addon.contract_version}</dd></div>
+      <div><dt>Cargo feature<Hint text={HINTS.addonBuilt} label="Built"/></dt><dd>{addon.feature || "— (always built)"}</dd></div>
+      {addon.aliases.length > 0 && <div><dt>Aliases</dt><dd>{addon.aliases.join(", ")}</dd></div>}
+      <div><dt>Services</dt><dd>{addon.services.length ? addon.services.map(s => `${s.name} (${s.config_key})`).join(", ") : "none"}</dd></div>
+      {addon.install_deps.length > 0 && <div><dt>Installs</dt><dd>{addon.install_deps.map(d => d.type === "uv_venv" ? `uv venv ${d.dir}` : `${d.type} ${d.file || d.dir || ""}`.trim()).join(", ")}</dd></div>}
+    </dl>
+    {addon.capabilities.length > 0 && <div className="tenant-slugs"><span>Capabilities</span>{addon.capabilities.map(c => <Badge key={c}>{c}</Badge>)}</div>}
+  </article>;
+}
+
+function AddonsPage() {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const load = () => {setData(null); setError(""); api("/api/atlas/addons").then(setData).catch(error => setError(error.message));};
+  useEffect(load, []);
+  if (error) return <div className="page-content"><InlineError message={error} onRetry={load}/></div>;
+  if (!data) return <Spinner label="Loading add-ons…"/>;
+  if (!data.available) return <div className="page-content"><span className="eyebrow">Add-ons</span><h2>Add-on registry</h2><Notice>{data.warning}</Notice><button className="action-button" onClick={load}><RefreshCw size={15}/>Retry</button></div>;
+  const addons = data.addons;
+  const built = addons.filter(a => a.compiled).length;
+  const inUse = addons.filter(a => a.selected === true).length;
+  const known = new Set(ADDON_KINDS.map(([kind]) => kind));
+  const kinds = [...ADDON_KINDS, ...[...new Set(addons.map(a => a.kind))].filter(k => !known.has(k)).map(k => [k, k, ""])];
+  const cards = [
+    {label: "Registered", value: addons.length, tone: "indexed"},
+    {label: "Kinds", value: kinds.filter(([kind]) => addons.some(a => a.kind === kind)).length, tone: "indexed"},
+    {label: "Built into this install", value: built, tone: built === addons.length ? "indexed" : "stale", hint: HINTS.addonBuilt},
+    {label: "In use", value: inUse, tone: "indexed"},
+  ];
+  const cfg = data.config;
+  return <div className="page-content tenant-page">
+    <div className="section-heading"><div><span className="eyebrow">Add-ons · registry v{data.registry_version}</span><h3>{addons.length} add-ons in {cards[1].value} kinds</h3></div><button className="action-button" onClick={load}><RefreshCw size={15}/>Refresh</button></div>
+    <div className="metric-grid">{cards.map(card => <div className="metric-card" key={card.label}><i className={`dot ${card.tone}`}/><span>{card.label}{card.hint && <Hint text={card.hint} label={card.label}/>}</span><strong>{card.value}</strong></div>)}</div>
+    <Notice tone="info">What the installed binaries ({data.binary}) were built with, and what engram.yaml selects. Shown read-only: change the selection in engram.yaml or on the Configuration page, and rebuild with install.sh to add a Cargo-feature add-on.</Notice>
+    {cfg && !cfg.loaded && <Notice>engram.yaml does not load ({cfg.path}): {cfg.error}. Nothing is marked as in use.</Notice>}
+    {cfg?.graph && <Notice tone="info">Graph: {cfg.graph.addon || `unknown add-on "${cfg.graph.raw}"`} (set by {cfg.graph.source === "graph_backend" ? "graph.backend" : cfg.graph.source === "addons" ? "addons.graph" : cfg.graph.source === "env" ? "ENGRAM_GRAPH_BACKEND" : "the default"}){cfg.graph.ignored_graph_backend ? `; graph.backend: ${cfg.graph.ignored_graph_backend} is ignored` : ""}. Wiki: addons.wiki is {cfg.wiki?.raw ?? "unknown"}, {cfg.wiki?.effective ? `on for ${Object.values(cfg.wiki.tenants || {}).filter(Boolean).length} of ${Object.keys(cfg.wiki.tenants || {}).length} tenants` : "off"}{cfg.wiki?.problem ? `. ${cfg.wiki.problem}` : ""}.</Notice>}
+    {cfg?.unknown_keys?.length > 0 && <Notice>Unknown keys under addons: {cfg.unknown_keys.join(", ")} (this build ignores them).</Notice>}
+    {kinds.map(([kind, title, detail]) => {
+      const rows = addons.filter(a => a.kind === kind);
+      if (!rows.length) return null;
+      return <section className="addon-kind" key={kind}>
+        <div className="section-heading"><div><span className="eyebrow">{kind}</span><h3>{title} · {rows.length}</h3></div>{detail && <span>{detail}</span>}</div>
+        <div className="tenant-grid addon-grid">{rows.map(addon => <AddonCard key={`${addon.kind}/${addon.name}`} addon={addon}/>)}</div>
+      </section>;
+    })}
+  </div>;
+}
+
 function App() {
   const url = useUrlState();
   const [snapshot, setSnapshot] = useState(null);
@@ -760,6 +834,7 @@ function App() {
       {snapshot && url.view === "activity" && <ActivityPage snapshot={snapshot}/>}
       {snapshot && url.view === "llm" && <LlmPage/>}
       {snapshot && url.view === "tenants" && <TenantsPage/>}
+      {snapshot && url.view === "addons" && <AddonsPage/>}
       {snapshot && url.view === "system" && <SystemPage/>}
       {snapshot && url.view === "models" && <ModelsPage/>}
       {snapshot && url.view === "config" && <ConfigPage/>}

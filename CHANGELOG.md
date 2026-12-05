@@ -198,6 +198,11 @@ copy tool (`engram-graph-copy`). The entries below are grouped by series.
     store. Pending makes one `synced-files` call per 15 s. A graph that cannot be asked is a warning and
     `unknown`/unmeasured, never zero. The System card reads `Graph · <add-on>` from `?scope=all`; its
     numbers on a graphiti box are per-tenant live-fact totals, not the old whole-database card.
+  - **Atlas has an Add-ons page.** `GET /api/atlas/addons` passes through the installed
+    `engram-app addons list --json` (cached 30 s): every registered add-on grouped by kind, whether this
+    build includes it, whether `engram.yaml` selects it, and its contract version, Cargo feature,
+    aliases, services, install footprint and capabilities. Read-only; a missing or pre-registry binary
+    is a warning on the page, not an error.
   - **The TUI** reads the active store through the helper with a 3 s budget (`N memories, E entities, F
     facts (<addon> graph[, tenant-wide])`) and exits with instructions, instead of a traceback, when an
     installed `engram_tenant.py` predates `pinned_slug` and `engram.env` pins a store.
