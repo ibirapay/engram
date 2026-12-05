@@ -294,10 +294,18 @@ fn a_stalled_reranker_costs_the_hook_its_deadline_not_its_injection() {
     let out = hook(&root, &home, &config);
     // the fused order, within the budget
     assert_eq!(injected(&out.stdout), ["a", "b"], "{}", out.stdout);
+    // The recall budget is 1500ms and the rerank deadline stops 60ms short of it. The
+    // process start and exit are outside that budget, and a loaded box adds to them:
+    // what is pinned is that the 20s `rerank.timeout_ms` and the 30s stall do not apply.
     assert!(
-        out.elapsed < Duration::from_millis(1500),
+        out.elapsed < Duration::from_millis(2500),
         "{:?}",
         out.elapsed
+    );
+    let waited: u64 = out.log[0]["elapsed_ms"].as_u64().unwrap();
+    assert!(
+        waited < 1500,
+        "the recall itself stayed inside inject.timeout_ms: {waited}ms"
     );
     let why = out.log[0]["legs"]["rerank"].as_str().unwrap();
     assert!(why.starts_with("fallback: timed out after "), "{why}");

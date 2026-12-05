@@ -582,3 +582,23 @@ async fn a_disabled_reranker_changes_nothing() {
         "a disabled reranker makes no call"
     );
 }
+
+/// The prompt goes to the rerank server redacted, like the candidates' text.
+#[tokio::test]
+async fn the_prompt_is_redacted_before_it_is_sent() {
+    let server = serve(scores_by_name(BEST_LAST_FIRST)).await;
+    let with = store("redact", &rerank_yaml(&server.url, ""));
+    let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz1234";
+    recall(
+        &with.config,
+        &tenant(),
+        "-test",
+        &format!("gateway api_key={secret}"),
+        4,
+    )
+    .await
+    .unwrap();
+    let sent = server.requests()[0]["query"].as_str().unwrap().to_string();
+    assert!(sent.starts_with("gateway"), "{sent}");
+    assert!(!sent.contains(secret), "{sent}");
+}

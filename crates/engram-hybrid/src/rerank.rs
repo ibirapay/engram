@@ -130,7 +130,12 @@ pub(crate) async fn apply(
             None => item.description.clone(),
         })
         .collect();
-    let query: String = query.chars().take(QUERY_CHARS).collect();
+    // The server may be off-box: the prompt is redacted like the candidates' text.
+    let query: String = engram_secrets::redact(query)
+        .0
+        .chars()
+        .take(QUERY_CHARS)
+        .collect();
     let started = Instant::now();
     let answered = client.rerank(&query, &documents).await;
     let elapsed_ms = Some(started.elapsed().as_millis() as u64);
