@@ -1,0 +1,22 @@
+[package]
+name = "engram-addons"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Set only by the crate that builds the add-on (engram-app forwards embed-onnx,
+# graphiti, neo4j). Enabling one of these on this crate alone makes the
+# registry claim an add-on the implementing crates were not built with; the const
+# asserts in engram-app (embed-onnx) and engram-graph / engram-hybrid (graphiti, neo4j) turn
+# that into a compile error.
+embed-onnx = []
+graphiti = []
+neo4j = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

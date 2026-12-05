@@ -189,6 +189,18 @@ The installer copies the engine into `~/.claude`, writes `engram.yaml`, register
 `/memory-*` commands + the graph recall MCP server, and (optionally) sets up the 24/7
 daemon. Restart your agents (Claude Code, opencode) afterward so they load the new commands, plugin and MCP servers.
 
+**Keeping or using a Graphiti graph (opt-in).** The default graph is SQLite. If you want the Graphiti
+knowledge graph in Neo4j instead (or already have one), install with
+`./install.sh --graph-addon graphiti` on a fresh box, or set `addons.graph: graphiti` in an existing
+`engram.yaml` and re-run `./install.sh` (it never edits your config). The installer builds the
+binaries with the `graphiti` Cargo feature, installs the Python writer into `~/.claude/graph/`, builds
+its venv with `uv` (an existing venv is never recreated), starts Neo4j with `docker compose` and
+registers the `engram-graph` MCP server. See [CONFIG.md](CONFIG.md#the-graphiti-add-on).
+
+> **Python 3.10 or newer** runs the engine (3.12 recommended). `install.sh` checks it before
+> building or placing anything; on a host whose `python3` is older, name a newer one with
+> `ENGRAM_PYTHON=/usr/bin/python3.12 ./install.sh ...` (the daemon unit is written with it).
+
 > **Trying it without touching an existing `~/.claude`?** Install into a sandbox:
 > `ENGRAM_CLAUDE_HOME=~/engram-sandbox/.claude ./install.sh --yes`
 
@@ -207,17 +219,25 @@ cd engram
 # then restart Claude Code / opencode so they reload the commands, plugin and MCP servers
 ```
 
-- **Safe pull:** fast-forward only; refuses a dirty tree, a non-default branch or a
-  diverged one.
+- **Safe pull:** fast-forward only; refuses a diverged tree. A dirty tree is refused
+  unless you pass `--stash` (the edits are stashed under an `engram-update-…` name and left
+  there; the update never re-applies them). Deploys the default branch, or the branch
+  `--branch <name>` names, which must be the one checked out.
 - **Same daemon mode:** re-runs `install.sh --yes --daemon <mode>` with the mode the box
-  already uses (`systemd` when `engram.timer` is enabled, else `none`), so a manual-only
-  box is never switched back to a scheduled one. Override with `--daemon`; pass extra
-  installer flags after `--`.
+  already uses (`systemd` when the user `engram.timer` or the system-wide
+  `engram-daemon.service` is enabled, else `none`), so a manual-only box is never switched
+  back to a scheduled one. Override with `--daemon`; pass extra installer flags after `--`.
+- **Preflight:** every `engram*.service` unit, user or system, must run an `ExecStart`
+  program that exists, and a Python one must be 3.10 or newer; `--apply` refuses until
+  they do (the dry run lists them). Unless `ENGRAM_PYTHON` is set, `install.sh` is given
+  the interpreter the daemon unit already runs.
 - **Local overrides:** every file under `~/.claude/engram-local-overrides/` is copied back
   over `~/.claude` after the install (e.g. a hand-customised
   `commands/memory-reformat.md`), which a reinstall would otherwise overwrite.
 - **Atlas and Rust API:** rebuilds the Atlas (`npm ci`, only when `atlas/` changed) and
-  restarts `engram-atlas` / `engram-api` when those user services exist.
+  restarts every unit that runs `atlas_api.py`, and `engram-api` when it is active, each in
+  the scope it lives in (`systemctl --user` or system; a system unit it cannot restart is
+  reported with the `sudo systemctl restart` to run).
 - **Verified:** runs the registered recall hook on a probe prompt and checks the Atlas
   answers; exits 1 with the rollback command if either fails.
 
@@ -263,10 +283,27 @@ Run in any Claude session. Each is **dry-run first** — it shows a plan and you
 - **Auto-recall** (the `UserPromptSubmit` hook): every prompt gets the memories that match it injected automatically — no waiting for Claude to think of calling a recall tool. Names + one-line descriptions only, **at most once per memory per session**, ~0.3s, fail-open. The installer uses the Rust hook when available. Off with `recall.inject.enabled: false`.
 - **Rust hybrid recall** (`engram-rust` MCP): `memory_recall_hybrid` fuses Markdown, Qdrant, and SQLite-graph rankings via Reciprocal Rank Fusion. Native triples use a controlled relation taxonomy, temporal state, and confidence quarantine.
 - **Hybrid recall** (`memory_recall` / `memory_recall_hybrid`, on the `engram-rust` MCP): the single recall path — fuses graph + vector + keyword (BM25) into one ranking via Reciprocal Rank Fusion, keyed by the memory filename, embedding the query once. Degrades to keyword+vector when no graph is installed. Each ranker degrades independently; optional `type` filter.
-- **Graph**: lives in `~/.claude/index/graph.db`; the Python `engram-graph` MCP server was removed in 1.6.0 (recall is on `engram-rust`).
+- **Graph**: lives in `~/.claude/index/graph.db`; the Python `engram-graph` MCP server was removed in 1.6.0 (recall is on `engram-rust`). With the opt-in `neo4j` add-on (`addons.graph: neo4j`, built with the `neo4j` Cargo feature) the same graph lives in a Neo4j server several hosts can share, with the same recall. With the opt-in `graphiti` add-on (`addons.graph: graphiti`) the graph is a Graphiti graph in Neo4j instead and `engram-graph` is back, with `memory_search_facts`, `memory_neighbors` and `memory_stats`; recall itself is still on `engram-rust`.
 - **Vector inspection** (the optional `engram-vector` MCP): `memory_vector_search`, `memory_vector_stats` — raw dense-search debugging ("is there a memory about X") and index stats via Qdrant. Off by default; enable with `./install.sh --vector`.
 
 - **Other agents** (`opencode`, `hermes`): if the CLI is on `PATH` the installer registers the `engram` MCP server with it (`--no-opencode` / `--no-hermes` skip it). opencode also gets the `engram-recall` plugin, so recall happens on every prompt; Hermes gets a managed block in its `SOUL.md` that teaches it when to recall and how to save. A **local Ollama model** driven through Hermes can therefore recall your memories from the terminal: `hermes -z "recall what you know about X"`. Their sessions are exported to `<store>/.sources/` (`bin/engram_sources.py`: user and assistant text only, no tools, reasoning, sub-agents or cron) and harvested like Claude Code transcripts.
+
+### Codex CLI
+Codex is a first-class client too. When `codex` is on `PATH`, `install.sh` (or
+`python3 ~/.claude/engram_codex.py install`) sets up four things:
+
+- It registers the `engram-rust` MCP server, so Codex has `memory_recall`.
+- It adds the same prompt recall hook, trusted through Codex itself.
+- It sets MCP approval to `writes`, so read-only recall never prompts.
+- It adds a usage block to `~/.codex/AGENTS.md`.
+
+A Codex session resolves to the nearest store a tenant claims at or above its
+directory, so `/root/work/api/src` recalls `-root-work-api`. It never falls into a
+catch-all like `$HOME`. Recall is skipped for `codex exec` runs.
+
+Set `harvest.codex.enabled: true` to also learn from interactive Codex sessions.
+Check the wiring with `engram_codex.py status`; details are in
+[CONFIG.md → Codex CLI](CONFIG.md#codex-cli).
 
 ### Automatic
 A Stop hook harvests new facts each session; the daemon consolidates / fixates / syncs the graph (and the vector index, if enabled) on a cadence — all dry-run + human-approved.
@@ -282,6 +319,9 @@ queues. Pure stdlib `curses`, no server and no browser; saves and deletes go thr
 `engram-daemon` runs the pipeline + graph sync + health on independent cadences:
 - **systemd** (GPU/host): a user timer fires `engram-daemon --once`.
 - **container** (claude-only): `docker compose up` in `daemon/` runs the loop.
+
+Its `graph` task runs the writer of whichever graph add-on is selected (the Rust sync for SQLite,
+the Python writer in the add-on venv for graphiti).
 
 ## Safety & privacy
 - **Local-first.** No account needed; memories live in `~/.claude/projects/<slug>/memory`. GitHub sync is opt-in (`--storage github`).
@@ -314,7 +354,24 @@ The graph is a SQLite file, `~/.claude/index/graph.db`. The synchronizer records
 triples with confidence, preserves replaced claims as history, and excludes quarantined
 claims from recall. An install that still has the old Neo4j graph copies it once with
 `engram-graph-to-sqlite`, which is read-only on Neo4j and checks that every count matches
-before it reports success; then set `graph.backend: sqlite` (the default).
+before it reports success; then set `addons.graph: sqlite` (the default). `engram-app addons list`
+shows which graph add-on this build contains and which one the config selects; see
+[CONFIG.md](CONFIG.md#the-graph).
+
+An install that still has a 1.4 **native** Neo4j graph can keep it where it is: select the opt-in
+**neo4j add-on** (`addons.graph: neo4j`; `graph.backend: native` is the same), which reads that
+graph as it is.
+
+An install that already has a **Graphiti** graph has two choices. To leave Graphiti, copy it with
+`engram-graph-copy --from graphiti --to sqlite --slug <store>` (store-driven: only memories whose
+file is byte-identical to what Graphiti ingested are copied, with their facts; the rest is listed
+and left for the native sync). `engram-graph-to-sqlite` handles only native `Engram*` graphs and
+refuses a Graphiti one. To keep it, select the opt-in **graphiti add-on** (`addons.graph: graphiti`, built with the `graphiti`
+Cargo feature, which `install.sh` turns on for you). Neo4j stays the store; Rust reads it for the
+prompt hook, a Python child in the add-on venv serves full recall, and the daemon runs the Python
+writer (plus its `reconcile` report, and an `export` report that is off unless you set `daemon.graphiti_export: true`: it writes a verbatim git-versioned copy of the memories under `~/.claude/graph/export/`). Graphiti recall fails closed and keeps its own
+ordering instead of fusing with the keyword and vector legs. Atlas, the one-store API and the TUI read the graph through `engram-graph-query`, so their graph views work on such a box too. Details, limits and the install steps are in
+[CONFIG.md](CONFIG.md#the-graphiti-add-on) and [ARCHITECTURE.md](ARCHITECTURE.md#4a-bis-the-graphiti-add-on-cargo-feature-graphiti).
 
 See **[ARCHITECTURE.md](ARCHITECTURE.md)** for the full data flow and **[CONFIG.md](CONFIG.md)** for `engram.yaml`.
 

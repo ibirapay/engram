@@ -553,11 +553,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
+name = "engram-addons"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engram-app"
 version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "engram-addons",
  "engram-config",
  "engram-graph",
  "engram-hybrid",
@@ -583,6 +592,7 @@ dependencies = [
 name = "engram-config"
 version = "0.1.0"
 dependencies = [
+ "engram-addons",
  "engram-paths",
  "serde",
  "serde_json",
@@ -596,14 +606,18 @@ dependencies = [
 name = "engram-graph"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
+ "engram-addons",
  "engram-config",
  "engram-paths",
+ "engram-secrets",
  "engram-tenant",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
 ]
@@ -612,6 +626,7 @@ dependencies = [
 name = "engram-hybrid"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "engram-config",
  "engram-graph",
  "engram-models",
@@ -622,6 +637,7 @@ dependencies = [
  "engram-tenant",
  "engram-vector",
  "engram-wiki",
+ "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -643,6 +659,9 @@ dependencies = [
 [[package]]
 name = "engram-paths"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "engram-retrieval"

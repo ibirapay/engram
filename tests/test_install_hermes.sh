@@ -92,14 +92,26 @@ grep -q -- "--no-hermes) WANT_HERMES=\"no\"" "$REPO/install.sh" \
 "$REPO/install.sh" --help | grep -q -- "--hermes" \
     && ok "--hermes documented in --help" || bad "--hermes missing from --help output"
 
-# ── 6. the Graphiti graph venv is gone ─────────────────────────────────────
-# The graph is a SQLite file read by the Rust recall; nothing builds a graph venv,
-# pins graphiti-core or registers the Python engram-graph server any more. This keeps
-# a copy-paste of the old block from coming back.
-if grep -qE 'graphiti-core|mg_mcp_server\.py"|graph/venv' "$REPO/install.sh"; then
-    bad "install.sh still builds or registers the Graphiti graph venv"
+# ── 6. the graph venv is built only when graphiti is selected ────────────────
+# The default graph is a SQLite file read by the Rust recall: nothing builds a graph venv
+# or registers the Python engram-graph server unless addons.graph selects graphiti. The
+# venv is built by `uv` inside install_graphiti_addon (never pip, never recreated), and the
+# server is registered by that function only. This keeps a copy-paste of the old
+# unconditional block from coming back (tests/test_install_graph_addon.sh runs it).
+body="$(awk '/^install_graphiti_addon\(\)\{/,/^\}/' "$REPO/install.sh")"
+rest="$(awk '/^install_graphiti_addon\(\)\{/,/^\}/{next} {print}' "$REPO/install.sh")"
+if [[ -n "$body" ]] && grep -q 'uv venv' <<<"$body" && grep -q 'mg_mcp_server.py' <<<"$body"; then
+    ok "the graph venv (uv) and the engram-graph MCP server live in install_graphiti_addon"
 else
-    ok "install.sh no longer builds the Graphiti graph venv"
+    bad "install_graphiti_addon does not build the venv / register the MCP server"
+fi
+outside="$(grep -v '^[[:space:]]*#' <<<"$rest" | grep -nE 'graphiti-core|uv venv|venv/bin/pip|mg_mcp_server\.py"' || true)"
+[[ -z "$outside" ]] && ok "no other block of install.sh builds the graph venv or registers the Python graph server" \
+    || bad "install.sh builds or registers the graph venv outside install_graphiti_addon: $outside"
+if grep -q 'graphiti)' <<<"$(awk '/^graph_addon_apply\(\)\{/,/^\}/' "$REPO/install.sh")"; then
+    ok "graph_addon_apply gates the venv on the graphiti selection"
+else
+    bad "graph_addon_apply does not gate the venv on graphiti"
 fi
 
 echo "── test_install_hermes: $([[ $fails -eq 0 ]] && echo PASS || echo "FAIL ($fails)") ──"

@@ -31,8 +31,8 @@ def load_daemon(home, config_text):
     os.environ["ENGRAM_BIN"] = str(claude)
     os.environ["ENGRAM_LOG_DIR"] = str(claude / "logs")  # never the real ~/.claude/logs
     os.environ["HOME"] = str(home)
-    os.environ.pop("ENGRAM_GRAPH_BACKEND", None)
-    os.environ.pop("CLAUDE_MEMORY_SLUG", None)
+    for var in ("ENGRAM_GRAPH_BACKEND", "CLAUDE_MEMORY_SLUG", "ENGRAM_GRAPH", "ENGRAM_GRAPH_PYTHON"):
+        os.environ.pop(var, None)
     sys.path.insert(0, str(claude))
     spec = importlib.util.spec_from_file_location(
         "engram_daemon", ROOT / "daemon" / "engram-daemon.py")
@@ -136,6 +136,13 @@ def test_graph_task_only_runs_the_sqlite_sync(home):
         write_config(home, f"backend: ollama\ngraph:\n  backend: {old}\n")
         assert mod.task_graph() is False, f"{old} must report failure, not run a writer"
     assert ran == [], f"a removed backend ran a writer: {ran}"
+    # graphiti_compat is the graphiti add-on, which the daemon does serve, but only with its
+    # Python footprint (venv + graph_sync.py). This home has none: nothing runs, and neither
+    # the SQLite sync nor sys.executable stands in for it.
+    for selection in ("addons: {graph: graphiti}\n", "graph: {backend: graphiti_compat}\n"):
+        write_config(home, "backend: ollama\n" + selection)
+        assert mod.task_graph() is False, f"{selection!r} without a footprint must defer"
+    assert ran == [], f"graphiti without its footprint ran a child: {ran}"
 
     # sqlite, but the Rust sync cannot serve the config (no generation endpoint)
     write_config(home, "backend: ollama\ngraph:\n  backend: sqlite\n"

@@ -20,13 +20,15 @@ first and then oldest first; model time is bounded by auto_graduate.llm_budget_s
 does not fit is deferred to the front of the next run.
 Graduation writes via save_memory.sh (GitHub + MEMORY.md) and removes the staged file.
 
-SAFETY: dry-run by default. Real mutation needs BOTH `--apply` AND
+SAFETY: dry-run by default. Graduation and quarantine need BOTH `--apply` AND
 auto_graduate.enabled=true in engram.yaml (the lights-out switch, OFF until
-the operator has watched the harvester's output on real transcripts).
+the operator has watched the harvester's output on real transcripts). TTL expiry
+(staging_ttl_days: stale candidates renamed into .staging/.expired/) is housekeeping
+and needs only `--apply`.
 
 CLI:
   memory_stage_apply.py                 # dry-run: print decisions, write nothing
-  memory_stage_apply.py --apply         # graduate/quarantine for real (needs config flag)
+  memory_stage_apply.py --apply         # graduate/quarantine for real (needs config flag); TTL expiry needs only --apply
   memory_stage_apply.py --max N         # cap candidates processed this run
   memory_stage_apply.py --json          # machine-readable decisions
 """
@@ -233,6 +235,9 @@ def canonical_content(meta, body, provenance, sid):
     # Carry the explicit skill-promotion request through graduation so the promoter
     # sees it on the live memory (bypasses the maturity wait; keeps the runbook gate).
     promote_line = "\npromote: requested" if ((meta.get("harvest") or {}).get("promote") == "requested") else ""
+    # Candidates from a non-Claude client (memory_harvest.py --source codex) say so.
+    client = str((meta.get("harvest") or {}).get("client") or "").strip()
+    session = f"{client} session" if client else "session"
     return f"""---
 name: {name}
 description: {json.dumps(desc, ensure_ascii=False)}
@@ -249,7 +254,7 @@ metadata:
 ## 1. {title}
 {body.strip()}
 {extra}
-_Provenance: auto-harvested from session {sid} ({provenance}); auto-graduated {now} by memory_stage_apply.py._
+_Provenance: auto-harvested from {session} {sid} ({provenance}); auto-graduated {now} by memory_stage_apply.py._
 """
 
 
@@ -299,10 +304,17 @@ def main():
     if "--max" in args:
         max_per = int(args[args.index("--max") + 1])
 
-    # Hard gate: real mutation requires BOTH the flag and the config switch.
+    # Expiry is housekeeping, not graduation: it follows the --apply the pipeline passes, NOT the
+    # lights-out switch. Tying it to the switch meant an install that never enabled
+    # auto-graduation also never expired anything, and .staging/ grew without bound. Without
+    # --apply the sweep only reports. (Expired files are renamed into .staging/.expired/.)
+    housekeep = apply
+    # Hard gate: real graduation requires BOTH the flag and the config switch.
     if apply and not ag["enabled"]:
-        print("[stage-apply] --apply ignored: auto_graduate.enabled is false in engram.yaml "
-              "(lights-out switch OFF). Running dry.", file=sys.stderr)
+        print("[stage-apply] --apply ignored for graduation: auto_graduate.enabled is false in "
+              "engram.yaml (lights-out switch OFF). Running dry"
+              + (" (stale candidates are still expired by staging_ttl_days)."
+                 if int(ag.get("staging_ttl_days", 14)) > 0 else "."), file=sys.stderr)
         apply = False
 
     if not STAGING.is_dir():
@@ -320,16 +332,18 @@ def main():
     # Prune stale staged candidates so held (never-graduating) items can't pile up.
     # RENAME to .staging/.expired/ (not unlink) so a starved/never-evaluated
     # user-direct candidate isn't silently destroyed — it's recoverable + auditable.
-    pruned = 0
+    pruned = stale = 0
     ttl_days = int(ag.get("staging_ttl_days", 14))
-    if ttl_days > 0 and apply:
+    if ttl_days > 0:
         expired = STAGING / ".expired"
         cutoff = datetime.datetime.now().timestamp() - ttl_days * 86400
         for p in STAGING.glob("*.md"):
             if p.stat().st_mtime < cutoff:
-                expired.mkdir(exist_ok=True)
-                p.rename(expired / p.name)
-                pruned += 1
+                stale += 1
+                if housekeep:
+                    expired.mkdir(exist_ok=True)
+                    p.rename(expired / p.name)
+                    pruned += 1
 
     # One parse per candidate, used for the order AND the gates (a regex for the order used to
     # disagree with the parser). Priority, not name order: user-direct first, then the OLDEST
@@ -477,7 +491,10 @@ def main():
         counts[d["action"]] = counts.get(d["action"], 0) + 1
     print(f"# memory_stage_apply — apply={apply}  enabled={ag['enabled']}  "
           f"allow_provenance={ag['allow_provenance']}  (assistant bar={ag['assistant_min_confidence']})")
-    print(f"pruned {pruned} stale staged file(s) (> {ttl_days}d)")
+    if housekeep:
+        print(f"pruned {pruned} stale staged file(s) (> {ttl_days}d)")
+    else:
+        print(f"would prune {stale} stale staged file(s) (> {ttl_days}d) — dry run, nothing moved")
     print(f"model time used: {int(llm_spent)}s of {int(budget) or 'unlimited'}"
           + (f" — stopped: {llm_off}" if llm_off else ""))
     print(f"processed {len(decisions)} staged candidate(s): {counts or '{}'}\n")

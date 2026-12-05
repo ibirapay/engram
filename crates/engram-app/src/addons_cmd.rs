@@ -1,0 +1,770 @@
+//! `engram-app addons list [--json]`: what this binary was built with, and which of
+//! it the config selects.
+//!
+//! The report is a pure function of the config path and one environment value, so it
+//! needs no API token, binds nothing, and still answers when the config is missing or
+//! invalid (the failure is part of the report, not an error of the command).
+
+use engram_addons::{ADDONS, AddonDescriptor, AddonKind, GraphAddon, REGISTRY_VERSION};
+use engram_config::{Config, GraphSelection, GraphSource, WikiSource};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Debug, Serialize)]
+pub struct AddonsReport {
+    pub registry_version: u32,
+    pub addons: Vec<AddonRow>,
+    pub config: ConfigReport,
+}
+
+/// A registry row plus whether the config selects it.
+#[derive(Debug, Serialize)]
+pub struct AddonRow {
+    #[serde(flatten)]
+    pub descriptor: &'static AddonDescriptor,
+    /// When a config loaded: `true`/`false` on graph rows, on the wiki row (the wiki
+    /// is on for at least one tenant), on llm rows (the top-level `backend:` names it)
+    /// and on the vector row (`vector_store.enabled`). `null` otherwise, and on the
+    /// kinds with no selection key (embed, agent).
+    pub selected: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConfigReport {
+    pub path: String,
+    pub loaded: bool,
+    pub error: Option<String>,
+    /// `null` when no config loaded.
+    pub graph: Option<GraphReport>,
+    /// `null` when no config loaded.
+    pub wiki: Option<WikiReport>,
+    /// Keys under `addons:` this binary does not know.
+    pub unknown_keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GraphReport {
+    /// The canonical add-on name; `null` for a name this binary does not know.
+    pub addon: Option<String>,
+    /// The selecting value as written, trimmed.
+    pub raw: String,
+    /// `env`, `addons`, `graph_backend` or `default`.
+    pub source: &'static str,
+    /// A `graph.backend` that names another add-on than the one selected, because
+    /// `addons.graph` or the environment overrides it. `graph.backend: sqlite` cannot
+    /// be told from the default, so it is never reported.
+    pub ignored_graph_backend: Option<String>,
+    /// Why the selected add-on would be refused at runtime; `null` when it opens.
+    #[serde(skip)]
+    pub refusal: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WikiReport {
+    /// `auto`, `true` or `false`; `null` for a value that is not a mode (the wiki is
+    /// then off everywhere and `problem` says why).
+    pub mode: Option<&'static str>,
+    /// The canonical word whenever the value is recognised, else the trimmed text
+    /// (a number as text, `(a list)`, `(a mapping)`): the same text the installer's
+    /// Python fallback prints.
+    pub raw: String,
+    /// `addons` (a value was written) or `default`.
+    pub source: &'static str,
+    /// The wiki is on for at least one tenant.
+    pub effective: bool,
+    /// Every tenant, by name: whether the wiki is on for it (a vault and a mode that
+    /// is not off).
+    pub tenants: BTreeMap<String, bool>,
+    /// Why the wiki cannot do what `addons.wiki` asks; `null` when nothing is wrong.
+    pub problem: Option<String>,
+}
+
+fn source_name(source: GraphSource) -> &'static str {
+    match source {
+        GraphSource::Env => "env",
+        GraphSource::Addons => "addons",
+        GraphSource::GraphBackend => "graph_backend",
+        GraphSource::Default => "default",
+    }
+}
+
+/// The report for `config_path`, reading `ENGRAM_GRAPH_BACKEND` from the process.
+pub fn addons_report(config_path: &Path) -> AddonsReport {
+    addons_report_with(
+        config_path,
+        std::env::var("ENGRAM_GRAPH_BACKEND").ok().as_deref(),
+    )
+}
+
+/// [`addons_report`] with the environment value passed in, so tests need no process
+/// environment.
+pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport {
+    let loaded = Config::load(config_path);
+    let (graph, wiki, unknown_keys, error) = match &loaded {
+        Ok(config) => {
+            let selection = config.graph_selection_from(env);
+            (
+                Some(graph_report(config, &selection)),
+                Some(wiki_report(config)),
+                config.addons.unknown.clone(),
+                None,
+            )
+        }
+        Err(error) => (None, None, Vec::new(), Some(error.to_string())),
+    };
+    let selected_graph = graph
+        .as_ref()
+        .map(|report| report.addon.clone().unwrap_or_default());
+    let wiki_effective = wiki.as_ref().map(|report| report.effective);
+    let backend = loaded
+        .as_ref()
+        .ok()
+        .map(|config| config.backend.trim().to_string());
+    let vector_enabled = loaded
+        .as_ref()
+        .ok()
+        .map(|config| config.vector_store.enabled);
+    let addons = ADDONS
+        .iter()
+        .map(|descriptor| AddonRow {
+            descriptor,
+            selected: match (descriptor.kind, &selected_graph) {
+                (AddonKind::Graph, Some(name)) => Some(descriptor.name == name),
+                (AddonKind::Wiki, _) => wiki_effective,
+                (AddonKind::Llm, _) => backend.as_deref().map(|name| descriptor.name == name),
+                (AddonKind::Vector, _) => vector_enabled,
+                _ => None,
+            },
+        })
+        .collect();
+    AddonsReport {
+        registry_version: REGISTRY_VERSION,
+        addons,
+        config: ConfigReport {
+            path: config_path.display().to_string(),
+            loaded: loaded.is_ok(),
+            error,
+            graph,
+            wiki,
+            unknown_keys,
+        },
+    }
+}
+
+fn graph_report(config: &Config, selection: &GraphSelection) -> GraphReport {
+    let selected = selection.addon.as_ref().ok().copied();
+    let legacy = config.graph.backend.trim();
+    let overridden = matches!(selection.source, GraphSource::Env | GraphSource::Addons);
+    let ignored = (overridden
+        && !legacy.is_empty()
+        && legacy != GraphAddon::DEFAULT.name()
+        && GraphAddon::parse(legacy) != selected)
+        .then(|| legacy.to_string());
+    GraphReport {
+        addon: selected.map(|addon| addon.name().to_string()),
+        raw: selection.raw.clone(),
+        source: source_name(selection.source),
+        ignored_graph_backend: ignored,
+        refusal: engram_graph::selection_refusal(selection),
+    }
+}
+
+fn wiki_report(config: &Config) -> WikiReport {
+    let selection = config.wiki_selection();
+    let on = config.wiki_tenants();
+    let tenants: BTreeMap<String, bool> = config
+        .tenants
+        .keys()
+        .map(|name| (name.clone(), on.contains(&name.as_str())))
+        .collect();
+    WikiReport {
+        mode: selection.mode.as_ref().ok().map(|mode| mode.name()),
+        raw: selection.raw,
+        source: match selection.source {
+            WikiSource::Addons => "addons",
+            WikiSource::Default => "default",
+        },
+        effective: !on.is_empty(),
+        tenants,
+        problem: config.wiki_problem(),
+    }
+}
+
+/// The one-line wiki summary: the mode, where it came from, and who it is on for.
+fn wiki_line(wiki: &WikiReport) -> String {
+    let head = format!("wiki: {} ({})", wiki.raw, wiki.source);
+    let names = |on: bool| -> Vec<&str> {
+        wiki.tenants
+            .iter()
+            .filter(|(_, state)| **state == on)
+            .map(|(name, _)| name.as_str())
+            .collect()
+    };
+    if wiki.mode.is_none() {
+        return format!("{head}: off everywhere (not a mode)");
+    }
+    if wiki.tenants.is_empty() {
+        return format!("{head}: off (no tenants)");
+    }
+    let (on, off) = (names(true), names(false));
+    if wiki.mode == Some("false") {
+        return format!("{head}: off for {}", off.join(", "));
+    }
+    let mut parts = Vec::new();
+    if !on.is_empty() {
+        parts.push(format!("on for {}", on.join(", ")));
+    }
+    if !off.is_empty() {
+        parts.push(format!("off for {} (no vault)", off.join(", ")));
+    }
+    format!("{head}: {}", parts.join("; "))
+}
+
+/// The report as one pretty JSON document.
+pub fn render_json(report: &AddonsReport) -> String {
+    // The report holds only strings, numbers and options; serialising it cannot fail.
+    serde_json::to_string_pretty(report).expect("an add-ons report serialises")
+}
+
+/// The report as a table plus one line per thing the operator should look at.
+pub fn render_human(report: &AddonsReport) -> String {
+    let yes_no = |value: bool| if value { "yes" } else { "no" };
+    let mut rows = vec![[
+        "KIND".to_string(),
+        "NAME".into(),
+        "BUILT".into(),
+        "SELECTED".into(),
+        "CONTRACT".into(),
+        "CAPABILITIES".into(),
+    ]];
+    for row in &report.addons {
+        let descriptor = row.descriptor;
+        rows.push([
+            descriptor.kind.name().to_string(),
+            descriptor.name.to_string(),
+            yes_no(descriptor.compiled).to_string(),
+            row.selected.map_or("-", yes_no).to_string(),
+            match descriptor.contract_version {
+                0 => "-".to_string(),
+                version => version.to_string(),
+            },
+            if descriptor.capabilities.is_empty() {
+                "-".to_string()
+            } else {
+                descriptor
+                    .capabilities
+                    .iter()
+                    .map(|capability| capability.name())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
+        ]);
+    }
+    let widths: Vec<usize> = (0..5)
+        .map(|column| rows.iter().map(|row| row[column].len()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for row in &rows {
+        for (column, width) in widths.iter().enumerate() {
+            out.push_str(&format!("{:<width$}  ", row[column]));
+        }
+        out.push_str(&row[5]);
+        out.push('\n');
+    }
+
+    let config = &report.config;
+    if let Some(error) = &config.error {
+        out.push_str(&format!("config not loaded ({}): {error}\n", config.path));
+    }
+    if let Some(graph) = &config.graph {
+        if let Some(hint) = &graph.refusal {
+            out.push_str(&format!("selected graph add-on is not available: {hint}\n"));
+        }
+        if let Some(ignored) = &graph.ignored_graph_backend {
+            let by = match graph.source {
+                "env" => "ENGRAM_GRAPH_BACKEND",
+                _ => "addons.graph",
+            };
+            out.push_str(&format!(
+                "graph.backend '{ignored}' is ignored: {by} selects '{}'\n",
+                graph.raw
+            ));
+        }
+    }
+    if let Some(wiki) = &config.wiki {
+        out.push_str(&wiki_line(wiki));
+        out.push('\n');
+        if let Some(problem) = &wiki.problem {
+            out.push_str(&format!("{problem}\n"));
+        }
+    }
+    for key in &config.unknown_keys {
+        out.push_str(&format!(
+            "unknown key under addons: '{key}' (this build does not use it)\n"
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn config(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-addons-cmd-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engram.yaml");
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn row<'a>(json: &'a serde_json::Value, kind: &str, name: &str) -> &'a serde_json::Value {
+        json["addons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == kind && row["name"] == name)
+            .unwrap_or_else(|| panic!("no {kind}/{name} row in {json}"))
+    }
+
+    fn json_of(report: &AddonsReport) -> serde_json::Value {
+        serde_json::from_str(&render_json(report)).unwrap()
+    }
+
+    /// No config, no token, no environment: the registry still answers.
+    #[test]
+    fn addons_list_needs_no_config_or_token() {
+        let missing = std::env::temp_dir().join("engram-addons-cmd-absent/engram.yaml");
+        let report = addons_report_with(&missing, None);
+        assert!(!report.config.loaded);
+        assert!(report.config.error.is_some());
+        assert!(report.config.graph.is_none());
+        assert!(report.config.wiki.is_none());
+        assert!(report.addons.iter().all(|row| row.selected.is_none()));
+        let json = json_of(&report);
+        assert_eq!(json["config"]["loaded"], false);
+        assert!(json["config"]["graph"].is_null());
+        assert_eq!(json["config"]["unknown_keys"], serde_json::json!([]));
+        assert_eq!(row(&json, "graph", "sqlite")["compiled"], true);
+        let human = render_human(&report);
+        assert!(human.contains("config not loaded"), "{human}");
+        assert!(human.contains("sqlite"), "{human}");
+        assert!(!human.contains("wiki:"), "{human}");
+
+        // An invalid config is reported the same way, not raised.
+        let path = config("invalid", "graph: {backend: kuzu}\n");
+        let report = addons_report_with(&path, None);
+        assert!(!report.config.loaded, "{:?}", report.config.error);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn addons_list_json_has_the_registry_shape() {
+        let path = config("shape", "backend: ollama\n");
+        let json = json_of(&addons_report_with(&path, None));
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        assert_eq!(json["registry_version"], 1);
+        let rows = json["addons"].as_array().unwrap();
+        assert_eq!(rows.len(), ADDONS.len());
+        for (row, descriptor) in rows.iter().zip(ADDONS) {
+            for key in [
+                "kind",
+                "name",
+                "summary",
+                "contract_version",
+                "compiled",
+                "feature",
+                "aliases",
+                "selected",
+                "capabilities",
+                "services",
+                "install_deps",
+            ] {
+                assert!(
+                    row.get(key).is_some(),
+                    "{}: no {key} in {row}",
+                    descriptor.name
+                );
+            }
+            assert_eq!(row["name"], descriptor.name);
+            assert_eq!(row["compiled"], descriptor.compiled);
+        }
+        let sqlite = row(&json, "graph", "sqlite");
+        assert_eq!(sqlite["compiled"], true);
+        assert_eq!(sqlite["selected"], true);
+        assert_eq!(sqlite["contract_version"], 1);
+        assert_eq!(
+            sqlite["capabilities"],
+            serde_json::json!([
+                "scope:slug",
+                "fact_lookup",
+                "file_recall",
+                "native_write",
+                "writer_status",
+                "stats",
+                "neighbors",
+                "evidence"
+            ])
+        );
+        assert_eq!(
+            row(&json, "graph", "neo4j")["aliases"],
+            serde_json::json!(["native"])
+        );
+        assert_eq!(row(&json, "graph", "neo4j")["selected"], false);
+        // The graphiti row names how to get it in every build, and serves its ten
+        // capabilities only when this binary has it.
+        let graphiti = row(&json, "graph", "graphiti");
+        assert_eq!(graphiti["feature"], "graphiti");
+        assert_eq!(graphiti["compiled"], cfg!(feature = "graphiti"));
+        assert_eq!(graphiti["services"][0]["name"], "neo4j");
+        assert_eq!(graphiti["install_deps"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            graphiti["capabilities"].as_array().unwrap().len(),
+            if cfg!(feature = "graphiti") { 10 } else { 0 }
+        );
+        // Kinds with no selection key report null, not false.
+        assert!(row(&json, "embed", "onnx")["selected"].is_null());
+        assert!(row(&json, "agent", "codex")["selected"].is_null());
+        // The descriptor-only kinds: `backend:` picks the llm row, the vector row is
+        // `vector_store.enabled` (off by default).
+        assert_eq!(row(&json, "llm", "ollama")["selected"], true);
+        assert_eq!(row(&json, "llm", "llama_cpp")["selected"], false);
+        assert_eq!(row(&json, "vector", "qdrant")["selected"], false);
+        assert_eq!(
+            row(&json, "vector", "qdrant")["services"][0]["config_key"],
+            "vector_store.url"
+        );
+        assert_eq!(
+            row(&json, "embed", "onnx")["compiled"],
+            cfg!(feature = "embed-onnx")
+        );
+        let graph = &json["config"]["graph"];
+        assert_eq!(graph["addon"], "sqlite");
+        assert_eq!(graph["raw"], "sqlite");
+        assert_eq!(graph["source"], "default");
+        assert!(graph["ignored_graph_backend"].is_null());
+        assert_eq!(json["config"]["loaded"], true);
+        assert!(json["config"]["error"].is_null());
+    }
+
+    #[test]
+    fn the_llm_and_vector_rows_follow_their_config_keys() {
+        let path = config("llm", "backend: llama_cpp\nvector_store: {enabled: true}\n");
+        let report = addons_report_with(&path, None);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        let json = json_of(&report);
+        let llm: Vec<(&str, bool)> = json["addons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "llm")
+            .map(|row| (row["name"].as_str().unwrap(), row["selected"] == true))
+            .collect();
+        assert_eq!(
+            llm,
+            [
+                ("ollama", false),
+                ("llama_cpp", true),
+                ("claude", false),
+                ("ccg", false)
+            ]
+        );
+        assert_eq!(row(&json, "vector", "qdrant")["selected"], true);
+        let human = render_human(&report);
+        assert!(
+            human.lines().any(|line| line.starts_with("llm")
+                && line.contains("llama_cpp")
+                && line.contains("yes")),
+            "{human}"
+        );
+    }
+
+    #[test]
+    fn addons_list_marks_the_selected_graph_and_reports_unknown_keys() {
+        // An unbuilt add-on selected through addons.graph, a stale graph.backend that
+        // names another one, and a key this build does not know.
+        let path = config(
+            "selected",
+            "backend: ollama\naddons: {graph: graphiti, grph: x}\ngraph: {backend: native}\n",
+        );
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        assert_eq!(row(&json, "graph", "graphiti")["selected"], true);
+        assert_eq!(row(&json, "graph", "sqlite")["selected"], false);
+        assert_eq!(json["config"]["graph"]["addon"], "graphiti");
+        assert_eq!(json["config"]["graph"]["source"], "addons");
+        assert_eq!(json["config"]["graph"]["ignored_graph_backend"], "native");
+        assert_eq!(json["config"]["unknown_keys"], serde_json::json!(["grph"]));
+        let human = render_human(&report);
+        // Selected through addons.graph, so the add-on is available exactly when this
+        // build has it.
+        assert_eq!(
+            human.contains("selected graph add-on is not available"),
+            !cfg!(feature = "graphiti"),
+            "{human}"
+        );
+        assert_eq!(
+            human.contains("not built into this engram"),
+            !cfg!(feature = "graphiti"),
+            "{human}"
+        );
+        assert!(!human.contains("engram-graph-to-sqlite"), "{human}");
+        assert!(
+            human.contains("graph.backend 'native' is ignored"),
+            "{human}"
+        );
+        assert!(
+            human.contains("unknown key under addons: 'grph'"),
+            "{human}"
+        );
+
+        // The environment beats the file and is named as the cause.
+        let report = addons_report_with(&path, Some("sqlite"));
+        let json = json_of(&report);
+        assert_eq!(json["config"]["graph"]["source"], "env");
+        assert_eq!(row(&json, "graph", "sqlite")["selected"], true);
+        assert_eq!(json["config"]["graph"]["ignored_graph_backend"], "native");
+        let human = render_human(&report);
+        assert!(!human.contains("not available"), "{human}");
+        assert!(human.contains("ENGRAM_GRAPH_BACKEND selects"), "{human}");
+
+        // graph.backend alone is the selection, so nothing is ignored.
+        let legacy = config("legacy", "backend: ollama\ngraph: {backend: native}\n");
+        let json = json_of(&addons_report_with(&legacy, None));
+        assert_eq!(row(&json, "graph", "neo4j")["selected"], true);
+        assert_eq!(json["config"]["graph"]["raw"], "native");
+        assert!(json["config"]["graph"]["ignored_graph_backend"].is_null());
+
+        // A name this build does not know loads, selects nothing, and says why.
+        let unknown = config("unknown", "backend: ollama\naddons: {graph: kuzu}\n");
+        let report = addons_report_with(&unknown, None);
+        let json = json_of(&report);
+        assert!(json["config"]["graph"]["addon"].is_null());
+        assert!(
+            json["addons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["kind"] == "graph")
+                .all(|row| row["selected"] != true)
+        );
+        assert!(render_human(&report).contains("unknown graph add-on 'kuzu'"));
+        for p in [path, legacy, unknown] {
+            fs::remove_dir_all(p.parent().unwrap()).ok();
+        }
+    }
+
+    /// A fixture case's YAML with its `/vaults/x` paths pointed at real directories
+    /// under `root`, because `Config::load` requires a vault to exist.
+    fn with_real_vaults(yaml: &str, root: &Path) -> String {
+        let mut out = String::new();
+        for line in yaml.lines() {
+            match line.split_once("vault: ") {
+                Some((head, path)) if path.starts_with("/v") => {
+                    let real = root.join(path.trim_start_matches('/'));
+                    fs::create_dir_all(&real).unwrap();
+                    out += &format!("{head}vault: {}\n", real.display());
+                }
+                _ => out += &format!("{line}\n"),
+            }
+        }
+        out
+    }
+
+    /// Every row of the shared fixture reports the same mode, raw text, source,
+    /// per-tenant state and problem as the config model, in JSON and in the human
+    /// text, and the wiki row's `selected` follows `effective`.
+    #[test]
+    fn addons_list_reports_the_wiki_mode_and_per_tenant_state() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/addon_aliases.json"))
+                .unwrap();
+        let cases = fixture["wiki_cases"].as_array().unwrap();
+        assert!(cases.len() >= 30, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let path = config("wiki-case", "");
+            let root = path.parent().unwrap();
+            fs::write(
+                &path,
+                with_real_vaults(case["yaml"].as_str().unwrap(), root),
+            )
+            .unwrap();
+            let report = addons_report_with(&path, None);
+            assert!(report.config.loaded, "{name}: {:?}", report.config.error);
+            let json = json_of(&report);
+            let wiki = &json["config"]["wiki"];
+            assert_eq!(wiki["raw"], case["expected_raw"], "{name}");
+            assert_eq!(wiki["mode"], case["expected_mode"], "{name}");
+            assert_eq!(wiki["source"], case["expected_source"], "{name}");
+            assert_eq!(wiki["problem"], case["expected_problem"], "{name}");
+            let on: Vec<&str> = wiki["tenants"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, state)| **state == true)
+                .map(|(tenant, _)| tenant.as_str())
+                .collect();
+            assert_eq!(
+                serde_json::json!(on),
+                case["expected_tenants"],
+                "{name}: {wiki}"
+            );
+            let effective = !on.is_empty();
+            assert_eq!(wiki["effective"], effective, "{name}");
+            let row = row(&json, "wiki", "vault");
+            assert_eq!(row["selected"], effective, "{name}");
+            assert_eq!(row["compiled"], true, "{name}");
+
+            let human = render_human(&report);
+            assert!(
+                human.contains(&format!(
+                    "wiki: {} ({})",
+                    case["expected_raw"].as_str().unwrap(),
+                    case["expected_source"].as_str().unwrap()
+                )),
+                "{name}: {human}"
+            );
+            match case["expected_problem"].as_str() {
+                Some(problem) => assert!(human.contains(problem), "{name}: {human}"),
+                None => assert!(!human.contains("addons.wiki"), "{name}: {human}"),
+            }
+            fs::remove_dir_all(root).ok();
+        }
+    }
+
+    /// The design's example: the mode, the source and one line naming who the wiki is
+    /// on for and why it is off for the others.
+    #[test]
+    fn the_wiki_line_names_the_tenants_and_why() {
+        let path = config("wiki-line", "");
+        let root = path.parent().unwrap();
+        let body = "backend: ollama\ntenants:\n  smoke:\n    slugs: [s]\n  homelab:\n    slugs: [h]\n    vault: /vaults/homelab\n";
+        fs::write(&path, with_real_vaults(body, root)).unwrap();
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        assert_eq!(
+            json["config"]["wiki"],
+            serde_json::json!({
+                "mode": "auto", "raw": "auto", "source": "default", "effective": true,
+                "tenants": {"homelab": true, "smoke": false}, "problem": null
+            })
+        );
+        let human = render_human(&report);
+        assert!(
+            human.contains("wiki: auto (default): on for homelab; off for smoke (no vault)\n"),
+            "{human}"
+        );
+        assert!(
+            human.lines().any(|line| line.starts_with("wiki")
+                && line.contains("vault")
+                && line.contains("wiki_fetch")),
+            "{human}"
+        );
+
+        // Off by switch says so without blaming the vault; a stray value is off
+        // everywhere and reported.
+        fs::write(
+            &path,
+            with_real_vaults(&format!("addons: {{wiki: off}}\n{body}"), root),
+        )
+        .unwrap();
+        let human = render_human(&addons_report_with(&path, None));
+        assert!(
+            human.contains("wiki: false (addons): off for homelab, smoke\n"),
+            "{human}"
+        );
+        fs::write(
+            &path,
+            with_real_vaults(&format!("addons: {{wiki: maybe}}\n{body}"), root),
+        )
+        .unwrap();
+        let human = render_human(&addons_report_with(&path, None));
+        assert!(
+            human.contains("wiki: maybe (addons): off everywhere (not a mode)\n"),
+            "{human}"
+        );
+        assert!(human.contains("unrecognised value 'maybe'"), "{human}");
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// No config means no wiki claim at all: `null`, an unselected row, no line.
+    #[test]
+    fn a_missing_config_reports_no_wiki() {
+        let missing = std::env::temp_dir().join("engram-addons-cmd-absent-wiki/engram.yaml");
+        let report = addons_report_with(&missing, None);
+        let json = json_of(&report);
+        assert!(json["config"]["wiki"].is_null());
+        assert!(row(&json, "wiki", "vault")["selected"].is_null());
+        assert_eq!(row(&json, "wiki", "vault")["compiled"], true);
+        let human = render_human(&report);
+        assert!(!human.contains("wiki:"), "{human}");
+        assert!(human.contains("config not loaded"), "{human}");
+    }
+
+    /// `true` while no tenant has a vault loads, selects nothing and says so; `auto`
+    /// in the same config is silent.
+    #[test]
+    fn true_without_a_vault_is_a_problem() {
+        let path = config(
+            "wiki-true",
+            "backend: ollama\naddons: {wiki: true}\ntenants:\n  a:\n    slugs: [s]\n",
+        );
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        let wiki = &json["config"]["wiki"];
+        assert_eq!(wiki["mode"], "true");
+        assert_eq!(wiki["effective"], false);
+        assert_eq!(wiki["tenants"], serde_json::json!({"a": false}));
+        assert_eq!(
+            wiki["problem"],
+            "addons.wiki is true but no tenant declares a vault, so the wiki has nothing to serve"
+        );
+        assert_eq!(row(&json, "wiki", "vault")["selected"], false);
+        let human = render_human(&report);
+        assert!(human.contains("nothing to serve"), "{human}");
+        assert!(human.contains("off for a (no vault)"), "{human}");
+
+        fs::write(&path, "backend: ollama\ntenants:\n  a:\n    slugs: [s]\n").unwrap();
+        let report = addons_report_with(&path, None);
+        assert!(report.config.wiki.as_ref().unwrap().problem.is_none());
+        assert!(!render_human(&report).contains("nothing to serve"));
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_table_lists_every_row_with_its_columns() {
+        let path = config("table", "backend: ollama\n");
+        let human = render_human(&addons_report_with(&path, None));
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        let lines: Vec<&str> = human.lines().collect();
+        assert!(lines[0].starts_with("KIND"), "{human}");
+        for column in ["NAME", "BUILT", "SELECTED", "CONTRACT", "CAPABILITIES"] {
+            assert!(lines[0].contains(column), "{human}");
+        }
+        // The header, one line per row, then the wiki summary of a loaded config.
+        assert_eq!(lines.len(), 2 + ADDONS.len(), "{human}");
+        assert_eq!(
+            lines[1 + ADDONS.len()],
+            "wiki: auto (default): off (no tenants)",
+            "{human}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("graph")
+                && line.contains("sqlite")
+                && line.contains("yes")),
+            "{human}"
+        );
+    }
+}

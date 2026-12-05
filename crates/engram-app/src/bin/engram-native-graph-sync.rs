@@ -8,12 +8,11 @@
 //! now the last write, and a memory that fails any stage stays retryable.
 
 use clap::Parser;
-use engram_config::Config;
-use engram_graph::{GraphClient, NativeTriple, RELATION_TAXONOMY, is_valid_relation};
+use engram_config::{Config, GraphSelection};
+use engram_graph::{Capability, GraphClient, NativeTriple, RELATION_TAXONOMY, is_valid_relation};
 use engram_models::OpenAiCompatibleClient;
 use engram_store::load;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 /// See `engram-index`: "this configuration is not mine to serve".
@@ -107,15 +106,17 @@ async fn run(args: Args) -> Result<usize, SyncError> {
     if !config.local_enabled {
         return Err("local_enabled is false".into());
     }
-    let backend = std::env::var("ENGRAM_GRAPH_BACKEND")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| config.graph.backend.clone());
-    if engram_config::Graph::is_legacy(&backend) {
-        return Err(engram_config::Graph::legacy_message(&backend).into());
+    // Capabilities are static per add-on, so the gate runs before `connect`: a refused
+    // run reads no password and opens no transport. It only fires for an add-on this
+    // binary has; an unbuilt selection still gets the not-built hint from `connect`.
+    let selection = config.graph_selection();
+    if let Some(why) = native_write_refusal(&selection) {
+        return Err(why.into());
     }
-    let client = GraphClient::connect(&config_path).map_err(|error| error.to_string())?;
+    // Refuses with the operator hint when the config selects an add-on this binary
+    // does not have, before any model is called.
+    let client = GraphClient::connect_selected(&selection, &config, &config_path)
+        .map_err(|error| error.to_string())?;
 
     // Everything past here calls models. A native sync needs BOTH an
     // OpenAI-compatible embedding endpoint and a generation endpoint for fact
@@ -228,6 +229,22 @@ async fn run(args: Args) -> Result<usize, SyncError> {
     Ok(count)
 }
 
+/// Why this tool must not run on `selection`, or `None`. An add-on that is built in but
+/// does not declare `native_write` (Graphiti) has its own writer; running the native
+/// sync against it would be refused write by write after the models had been called.
+/// An add-on this binary lacks is not refused here: `GraphClient::connect_selected`
+/// says how to get it.
+fn native_write_refusal(selection: &GraphSelection) -> Option<String> {
+    let addon = selection.addon.as_ref().ok()?;
+    (addon.is_compiled() && !addon.supports(Capability::NativeWrite)).then(|| {
+        format!(
+            "graph add-on '{}' is not written by this tool; its writer is graph/graph_sync.py \
+             (the daemon's graph task runs it)",
+            addon.name()
+        )
+    })
+}
+
 /// The freshness key. The embedding space is part of it: a model swap at the same
 /// dimension must invalidate stored fact vectors.
 /// The file names that stay in the graph, or `None` when the store lists no memory at all. An empty
@@ -238,16 +255,9 @@ fn files_to_keep(files: Vec<engram_store::FileStamp>) -> Option<Vec<String>> {
 }
 
 fn memory_sha(space: &str, memory: &engram_store::Memory) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "{space}\u{0}{}\u{0}{}\u{0}{}",
-                memory.name, memory.description, memory.body
-            )
-            .as_bytes()
-        )
-    )
+    // One definition for the sync and engram-graph-copy, so a memory the copy marks
+    // committed is one this finds current.
+    engram_graph::copy::memory_sha(space, &memory.name, &memory.description, &memory.body)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -437,6 +447,82 @@ fn facts(description: &str, body: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn selection(yaml: &str) -> GraphSelection {
+        serde_yaml::from_str::<Config>(yaml)
+            .unwrap()
+            .graph_selection_from(None)
+    }
+
+    /// The gate is a pure function of the selection: a built add-on with no native
+    /// writer names the Python writer; sqlite, an unknown name and an unbuilt add-on
+    /// are not its business.
+    #[test]
+    fn native_write_refusal_names_the_python_writer() {
+        assert_eq!(
+            native_write_refusal(&selection("addons: {graph: sqlite}\n")),
+            None
+        );
+        assert_eq!(native_write_refusal(&selection("backend: ollama\n")), None);
+        assert_eq!(
+            native_write_refusal(&selection("addons: {graph: kuzu}\n")),
+            None
+        );
+        assert_eq!(
+            native_write_refusal(&selection("addons: {graph: neo4j}\n")),
+            None
+        );
+        let graphiti = native_write_refusal(&selection("addons: {graph: graphiti}\n"));
+        if cfg!(feature = "graphiti") {
+            assert_eq!(
+                graphiti.as_deref(),
+                Some(
+                    "graph add-on 'graphiti' is not written by this tool; its writer is \
+                     graph/graph_sync.py (the daemon's graph task runs it)"
+                )
+            );
+            // an alias and the environment select the same add-on
+            assert!(
+                native_write_refusal(&selection("graph: {backend: graphiti_compat}\n")).is_some()
+            );
+        } else {
+            assert_eq!(graphiti, None, "an unbuilt add-on keeps its not-built hint");
+        }
+    }
+
+    /// An add-on this binary lacks is not refused by the gate, so `connect_selected`
+    /// still tells the operator how to get it.
+    #[test]
+    fn an_unbuilt_selection_still_gets_the_not_built_hint() {
+        let mut unbuilt = Vec::new();
+        if !cfg!(feature = "neo4j") {
+            unbuilt.push("neo4j");
+        }
+        if !cfg!(feature = "graphiti") {
+            unbuilt.push("graphiti");
+        }
+        for name in unbuilt {
+            let yaml = format!("addons: {{graph: {name}}}\n");
+            let selection = selection(&yaml);
+            assert_eq!(native_write_refusal(&selection), None, "{name}");
+            let config = serde_yaml::from_str::<Config>(&yaml).unwrap();
+            // The path is never opened: a refusal precedes any open.
+            match GraphClient::connect_selected(
+                &selection,
+                &config,
+                std::path::Path::new("/nonexistent/engram-test/engram.yaml"),
+            ) {
+                Err(engram_graph::GraphError::AddonUnavailable(hint)) => {
+                    assert!(
+                        hint.contains("not built into this engram"),
+                        "{name}: {hint}"
+                    );
+                }
+                Err(other) => panic!("{name}: expected the hint, got {other}"),
+                Ok(_) => panic!("{name}: an unbuilt add-on opened"),
+            }
+        }
+    }
 
     fn stamp(file: &str) -> engram_store::FileStamp {
         engram_store::FileStamp {

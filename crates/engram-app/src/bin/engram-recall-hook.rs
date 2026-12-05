@@ -6,12 +6,12 @@
 //! a stalled Neo4j delayed the prompt indefinitely rather than being abandoned.
 
 use clap::Parser;
-use engram_config::Config;
-use engram_hybrid::recall_fast;
+use engram_config::{Config, FloorMode};
+use engram_hybrid::{Output, ResultItem, recall_fast};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
-    io::Read,
+    io::{BufRead, Read},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -39,18 +39,44 @@ struct Args {
     /// stderr rather than guessing which identity the session belongs to.
     #[arg(long, env = "ENGRAM_TENANT")]
     tenant: Option<String>,
+    /// Resolve the store from the deepest ancestor of the session `cwd` that
+    /// holds a known store, instead of the cwd itself. For clients with no
+    /// per-directory memory of their own (Codex), whose sessions run in project
+    /// subdirectories that are not stores.
+    #[arg(long)]
+    nearest_store: bool,
+    /// Inject nothing into a session nobody is typing into. Codex runs its
+    /// hooks for `codex exec` too — review gates, advisors, other agents — and
+    /// says which kind of session it is only in the transcript's first record.
+    #[arg(long)]
+    interactive_only: bool,
 }
 
 #[derive(Deserialize)]
 struct Prompt {
     prompt: String,
     session_id: Option<String>,
-    /// The session's project directory, as Claude Code supplies it.
+    /// The session's working directory, as the client (Claude Code, Codex)
+    /// supplies it.
     cwd: Option<String>,
+    transcript_path: Option<String>,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    runtime.block_on(run());
+    // Not a plain drop: dropping a runtime waits for its blocking tasks, and a recall
+    // leg that outlived its deadline (a keyword index stuck on a slow disk) would hold
+    // the hook, and with it the prompt, until SQLite returned. The output is written.
+    runtime.shutdown_background();
+}
+
+async fn run() {
     let args = Args::parse();
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
@@ -64,6 +90,15 @@ async fn main() {
         return;
     }
 
+    if args.interactive_only
+        && payload
+            .transcript_path
+            .as_deref()
+            .is_some_and(|path| automated_session(Path::new(path)))
+    {
+        return;
+    }
+
     let config_path = engram_paths::config_path(args.config);
     // The hook runs inside a Claude Code session, so the session's project
     // directory IS the project whose memories are wanted — and that is the `cwd`
@@ -72,20 +107,24 @@ async fn main() {
     // used the payload value; reading current_dir() here resolved a different
     // store, and a store that does not exist injects nothing, silently. The slug
     // was hard-wired to "-root" before that.
-    let derived = engram_paths::resolve_slug_in(
-        args.slug.as_deref(),
-        payload
-            .cwd
-            .as_deref()
-            .map(str::trim)
-            .filter(|dir| !dir.is_empty())
-            .map(Path::new),
-    );
+    let config = Config::load(&config_path);
+    let session_dir = payload
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let session_dir = match (&config, session_dir) {
+        (Ok(config), Some(dir)) if args.nearest_store => {
+            Some(engram_tenant::nearest_store_dir(config, &config_path, &dir).unwrap_or(dir))
+        }
+        (_, dir) => dir,
+    };
+    let derived = engram_paths::resolve_slug_in(args.slug.as_deref(), session_dir.as_deref());
 
     // recall.inject was read by the Python hook and ignored here: `enabled` had no
     // effect and `k` was the literal 4. A config that cannot be read leaves the
     // documented defaults in place rather than disabling recall.
-    let config = Config::load(&config_path);
     let inject = config
         .as_ref()
         .map(|config| config.recall.inject.clone())
@@ -159,14 +198,45 @@ async fn main() {
     // recall_fast, not recall: the full path adds the graph's keyword and semantic
     // legs, which this per-prompt budget does not need.
     let budget = Duration::from_millis(inject.timeout_ms.max(250));
-    let Ok(Ok(result)) = tokio::time::timeout(
+    let started = std::time::Instant::now();
+    let recalled = tokio::time::timeout(
         budget,
         recall_fast(&config_path, &tenant, &slug, prompt, inject.k.max(1)),
     )
-    .await
-    else {
-        return;
+    .await;
+    let elapsed = started.elapsed();
+    let floor = inject.floor();
+    let mut result = match recalled {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            if let Some(floor) = floor {
+                let record = floor_record(&session, &slug, prompt, floor, elapsed, Err(&error));
+                append_floor_log(&state_dir, &record);
+            }
+            return;
+        }
+        Err(_) => {
+            if let Some(floor) = floor {
+                let reason = format!("timed out after {}ms", budget.as_millis());
+                let record = floor_record(&session, &slug, prompt, floor, elapsed, Err(&reason));
+                append_floor_log(&state_dir, &record);
+            }
+            return;
+        }
     };
+
+    // The relevance floor runs BEFORE the per-session dedup: a memory it drops is not
+    // marked seen, so it can still be injected later in the session when a prompt is
+    // actually about it.
+    if let Some(floor) = floor {
+        let record = floor_record(&session, &slug, prompt, floor, elapsed, Ok(&result));
+        append_floor_log(&state_dir, &record);
+        if floor.1 == FloorMode::Enforce {
+            result
+                .results
+                .retain(|item| floor_decision(item, floor.0) != Decision::Drop);
+        }
+    }
 
     let facts = fresh_facts(&result.facts, &seen, inject.max_facts);
     let fresh = result
@@ -205,6 +275,112 @@ async fn main() {
 /// not attributed to any memory, so printing only each item's `facts` dropped all
 /// of them, and the hook injected memory names with no facts at all. Same section
 /// and per-session dedup as hooks/memory-recall-inject.py.
+/// What the relevance floor makes of one recalled memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    /// Scored at or above the floor.
+    Keep,
+    /// Scored below it, or bounded below it (indexed, outside the vector leg's window).
+    Drop,
+    /// No score and no bound: the vector leg failed or timed out, or the memory is not
+    /// indexed. Kept, so a dead embedder or a fresh memory degrades to today's
+    /// behaviour rather than to an empty injection.
+    Unknown,
+}
+
+fn floor_decision(item: &ResultItem, floor: f64) -> Decision {
+    match (item.cosine, item.cosine_at_most) {
+        (Some(cosine), _) if cosine >= floor => Decision::Keep,
+        (Some(_), _) => Decision::Drop,
+        (None, Some(bound)) if bound < floor => Decision::Drop,
+        _ => Decision::Unknown,
+    }
+}
+
+/// Characters of the (redacted) prompt kept in the floor log: enough to label the
+/// prompt later, not a transcript.
+const FLOOR_LOG_PROMPT_CHARS: usize = 300;
+
+/// The floor log rotates to `floor.jsonl.1` past this size.
+const FLOOR_LOG_MAX_BYTES: u64 = 4 << 20;
+
+/// One floor-log line: what was recalled, each memory's score and the decision, the
+/// legs' statuses and the elapsed time — the data for calibrating the floor and for
+/// the hook's latency under load. Written in shadow and enforce mode alike.
+fn floor_record(
+    session: &str,
+    slug: &str,
+    prompt: &str,
+    (floor, mode): (f64, FloorMode),
+    elapsed: Duration,
+    result: Result<&Output, &str>,
+) -> serde_json::Value {
+    let prompt: String = engram_secrets::redact(prompt)
+        .0
+        .chars()
+        .take(FLOOR_LOG_PROMPT_CHARS)
+        .collect();
+    let mut record = serde_json::json!({
+        "ts": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or_default(),
+        "session": session,
+        "slug": slug,
+        "prompt": prompt,
+        "floor": floor,
+        "mode": match mode {
+            FloorMode::Shadow => "shadow",
+            FloorMode::Enforce => "enforce",
+        },
+        "elapsed_ms": elapsed.as_millis() as u64,
+    });
+    match result {
+        Ok(output) => {
+            record["legs"] = serde_json::json!(output.legs);
+            record["facts"] = serde_json::json!(output.facts.len());
+            record["items"] = output
+                .results
+                .iter()
+                .map(|item| {
+                    serde_json::json!({
+                        "file": item.file,
+                        "sources": item.sources,
+                        "cosine": item.cosine,
+                        "cosine_at_most": item.cosine_at_most,
+                        "decision": format!("{:?}", floor_decision(item, floor)).to_lowercase(),
+                    })
+                })
+                .collect();
+        }
+        Err(error) => record["error"] = serde_json::json!(error),
+    }
+    record
+}
+
+/// Append one line, owner-only (it holds prompt text), rotating once past the cap.
+/// Best effort: the log must never cost the prompt its injection.
+fn append_floor_log(state_dir: &Path, record: &serde_json::Value) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::create_dir_all(state_dir);
+    let path = state_dir.join("floor.jsonl");
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > FLOOR_LOG_MAX_BYTES) {
+        let _ = std::fs::rename(&path, state_dir.join("floor.jsonl.1"));
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+    else {
+        return;
+    };
+    let mut line = record.to_string();
+    line.push('\n');
+    let _ = file.write_all(line.as_bytes());
+}
+
 fn fresh_facts(all: &[String], seen: &BTreeSet<String>, max: usize) -> Vec<String> {
     // Redacted before dedup and printing: facts reach the model verbatim, and
     // legacy/imported facts never passed the save-time secret guard.
@@ -218,6 +394,42 @@ fn fresh_facts(all: &[String], seen: &BTreeSet<String>, max: usize) -> Vec<Strin
 /// Facts share the session state with memory files; the prefix keeps them apart.
 fn fact_key(fact: &str) -> String {
     format!("fact:{fact}")
+}
+
+/// Whether a Codex transcript's `session_meta` says no human is driving it:
+/// `codex exec`, or a subagent / guardian-review thread. Anything unreadable or
+/// unrecognised is treated as interactive, so a format change costs a skipped
+/// filter rather than every prompt's recall.
+fn automated_session(transcript: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(transcript) else {
+        return false;
+    };
+    // The first record carries the full base instructions, so it is large, but
+    // it is one line; the cap only guards against a file that is not JSONL.
+    let mut first = String::new();
+    if std::io::BufReader::new(file)
+        .take(8 << 20)
+        .read_line(&mut first)
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(record) = serde_json::from_str::<serde_json::Value>(&first) else {
+        return false;
+    };
+    if record.get("type").and_then(|kind| kind.as_str()) != Some("session_meta") {
+        return false;
+    }
+    let meta = &record["payload"];
+    let interactive = matches!(
+        meta.get("source").and_then(|source| source.as_str()),
+        Some("cli" | "vscode")
+    );
+    let top_level = meta
+        .get("thread_source")
+        .and_then(|thread| thread.as_str())
+        .is_none_or(|thread| thread == "user");
+    !(interactive && top_level)
 }
 
 fn load_seen(path: &std::path::Path) -> BTreeSet<String> {
@@ -262,11 +474,195 @@ mod tests {
         assert!(fresh_facts(&all, &seen, 6).is_empty());
     }
 
+    fn item(file: &str, cosine: Option<f64>, cosine_at_most: Option<f64>) -> ResultItem {
+        ResultItem {
+            file: file.into(),
+            name: file.into(),
+            description: String::new(),
+            sources: vec!["keyword".into()],
+            facts: Vec::new(),
+            cosine,
+            cosine_at_most,
+        }
+    }
+
+    #[test]
+    fn the_floor_keeps_drops_and_never_guesses() {
+        assert_eq!(
+            floor_decision(&item("a", Some(0.62), None), 0.45),
+            Decision::Keep
+        );
+        assert_eq!(
+            floor_decision(&item("a", Some(0.45), None), 0.45),
+            Decision::Keep
+        );
+        assert_eq!(
+            floor_decision(&item("a", Some(0.31), None), 0.45),
+            Decision::Drop
+        );
+        // Outside the window, under a bound that is itself below the floor.
+        assert_eq!(
+            floor_decision(&item("a", None, Some(0.30)), 0.45),
+            Decision::Drop
+        );
+        // A bound above the floor says nothing.
+        assert_eq!(
+            floor_decision(&item("a", None, Some(0.50)), 0.45),
+            Decision::Unknown
+        );
+        // No vector answer, or not indexed: kept.
+        assert_eq!(
+            floor_decision(&item("a", None, None), 0.45),
+            Decision::Unknown
+        );
+    }
+
+    #[test]
+    fn a_floor_record_carries_scores_decisions_and_a_redacted_prompt() {
+        let output = Output {
+            query: String::new(),
+            results: vec![
+                item("on.md", Some(0.6), None),
+                item("off.md", Some(0.3), None),
+            ],
+            facts: vec!["f".into()],
+            neighbours: Vec::new(),
+            legs: [("vector".to_string(), "ok".to_string())].into(),
+        };
+        let prompt = format!(
+            "use api_key=sk-proj-abcdefghijklmnopqrstuvwxyz1234 then {}",
+            "the gateway runs unbound. ".repeat(30)
+        );
+        let record = floor_record(
+            "s1",
+            "-root",
+            &prompt,
+            (0.45, FloorMode::Shadow),
+            Duration::from_millis(42),
+            Ok(&output),
+        );
+        assert_eq!(record["mode"], "shadow");
+        assert_eq!(record["elapsed_ms"], 42);
+        assert_eq!(record["facts"], 1);
+        assert_eq!(record["items"][0]["decision"], "keep");
+        assert_eq!(record["items"][1]["decision"], "drop");
+        assert_eq!(record["items"][1]["cosine"], 0.3);
+        let logged = record["prompt"].as_str().unwrap();
+        assert!(!logged.contains("sk-proj-"), "{logged}");
+        assert_eq!(logged.chars().count(), FLOOR_LOG_PROMPT_CHARS);
+
+        let failed = floor_record(
+            "s1",
+            "-root",
+            "p",
+            (0.45, FloorMode::Enforce),
+            Duration::from_millis(2500),
+            Err("timed out after 2500ms"),
+        );
+        assert_eq!(failed["mode"], "enforce");
+        assert_eq!(failed["error"], "timed out after 2500ms");
+        assert!(failed.get("items").is_none());
+    }
+
+    #[test]
+    fn the_floor_log_is_owner_only_and_rotates() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("engram-hook-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        append_floor_log(&dir, &serde_json::json!({"n": 1}));
+        append_floor_log(&dir, &serde_json::json!({"n": 2}));
+        let log = dir.join("floor.jsonl");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "{\"n\":1}\n{\"n\":2}\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::write(&log, vec![b'x'; (FLOOR_LOG_MAX_BYTES + 1) as usize]).unwrap();
+        append_floor_log(&dir, &serde_json::json!({"n": 3}));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "{\"n\":3}\n");
+        assert!(dir.join("floor.jsonl.1").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn injected_facts_are_redacted() {
         let all = vec!["the key is api_key=sk-proj-abcdefghijklmnopqrstuvwxyz1234".to_string()];
         let out = fresh_facts(&all, &BTreeSet::new(), 6);
         assert_eq!(out.len(), 1);
         assert!(!out[0].contains("sk-proj-"), "{out:?}");
+    }
+
+    /// Write a transcript holding `contents`, and return its path. The
+    /// directory is unique per call so parallel tests cannot collide.
+    fn transcript(label: &str, contents: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("engram-hook-{}-{label}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn session_meta(payload: serde_json::Value) -> String {
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"session_meta","payload":payload}),
+            serde_json::json!({"type":"event_msg","payload":{}})
+        )
+    }
+
+    fn automated(label: &str, contents: &str) -> bool {
+        let path = transcript(label, contents);
+        let result = automated_session(&path);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        result
+    }
+
+    #[test]
+    fn exec_and_subagent_sessions_are_automated() {
+        use serde_json::json;
+        assert!(automated("exec", &session_meta(json!({"source":"exec"}))));
+        assert!(automated(
+            "subagent-thread",
+            &session_meta(json!({"source":"cli","thread_source":"subagent"}))
+        ));
+        assert!(automated(
+            "guardian",
+            &session_meta(json!({"source":"cli","thread_source":"guardian_review"}))
+        ));
+        // Codex records a spawned subagent's source as an object, not a string.
+        assert!(automated(
+            "subagent-source",
+            &session_meta(json!({"source":{"subagent":{"parent":"x"}}}))
+        ));
+    }
+
+    #[test]
+    fn interactive_sessions_are_not_automated() {
+        use serde_json::json;
+        assert!(!automated("cli", &session_meta(json!({"source":"cli"}))));
+        assert!(!automated(
+            "cli-user",
+            &session_meta(json!({"source":"cli","thread_source":"user"}))
+        ));
+        assert!(!automated(
+            "vscode",
+            &session_meta(json!({"source":"vscode"}))
+        ));
+    }
+
+    /// An unreadable or unrecognised transcript fails OPEN: a format change
+    /// costs the filter, not every prompt's recall.
+    #[test]
+    fn unreadable_or_unrecognised_transcripts_fail_open() {
+        assert!(!automated_session(Path::new("/nonexistent/rollout.jsonl")));
+        assert!(!automated("empty", ""));
+        assert!(!automated("not-json", "this is not json\n"));
+        assert!(!automated(
+            "not-meta",
+            "{\"type\":\"event_msg\",\"payload\":{\"source\":\"exec\"}}\n"
+        ));
     }
 }

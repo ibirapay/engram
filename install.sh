@@ -6,11 +6,45 @@
 #   --storage local|github      --repo owner/name (implies github)
 #   --daemon none|systemd|docker
 #   --graph | --no-graph        (accepted and ignored: the graph is a SQLite file, nothing to build)
+#   --graph-addon sqlite|neo4j|graphiti
+#                               (FRESH install only: writes addons.graph into the new engram.yaml.
+#                                An existing engram.yaml is never edited: if it selects another
+#                                add-on this exits 2 and changes nothing. graphiti builds the
+#                                binaries with the `graphiti` feature and installs the Python
+#                                writer, its uv venv, Neo4j (docker compose) and the engram-graph
+#                                MCP server. Same as ENGRAM_GRAPH_ADDON)
 #   --vector | --no-vector      (build the Qdrant vector venv + register the MCP server)
+#   --silverbullet | --no-silverbullet
+#                               (a SilverBullet editor per vault; needs the wiki add-on ON: a
+#                                tenant with a `vault:` and addons.wiki auto or true. While it is
+#                                off this exits 2 and places nothing. The installer never removes
+#                                a vault, a wiki collection, a running editor, silverbullet.env, a
+#                                Traefik route or an installed engram-wiki-index when the wiki is
+#                                switched off; a fresh install with the wiki off does not install
+#                                engram-wiki-index)
 #   --hermes | --no-hermes      (also register the MCP servers with hermes; default: auto)
 #   --opencode | --no-opencode  (recall plugin + MCP server for opencode; default: auto)
+#   --codex | --no-codex        (also wire the Codex CLI: MCP, recall hook, AGENTS.md; default: auto)
 #   --no-start-services         (do NOT `docker compose up` Qdrant; just print how)
+#   --embed-onnx | --no-embed-onnx
+#                               (also build + install engram-embed, the local ONNX embedding
+#                                server. Off on a fresh install: it needs a prebuilt onnxruntime
+#                                that wants glibc 2.38. An installed ~/.claude/rust/engram-embed
+#                                keeps it on, so an upgrade does not drop it; --no-embed-onnx
+#                                overrides that. Same as ENGRAM_EMBED_ONNX=yes|no)
 #   --yes                       (accept defaults, no prompts)
+#
+# Environment: ENGRAM_PYTHON=/path/to/python3   (default: python3 on PATH; must be 3.10+,
+#   checked before anything is built or placed; also what the daemon unit runs)
+# ENGRAM_RUST_BUILD=require|best-effort|skip   (default require)
+#   The Rust binaries are built BEFORE any file is placed; require stops the install
+#   (nothing changed on disk) when the build fails. best-effort warns and keeps the
+#   installed binaries; skip never runs cargo (tests, emergencies). A missing cargo is
+#   always only a warning.
+#   The built engram-app picks the Cargo features: when the config selects an add-on whose
+#   registry row names a feature that the first build lacks (graphiti, neo4j), it is built once
+#   more with it. Hard stops of the graphiti footprint (venv, uv, .env, config home) are
+#   raised before any file is placed; best-effort turns them into warnings.
 #
 # What it does: copies the engine into ~/.claude, writes engram.yaml, merges the
 # Stop/SessionStart hooks into settings.json, optionally builds the graph venv +
@@ -26,10 +60,22 @@ BACKEND=""; TIER="small"; OLLAMA_HOST="http://localhost:11434"
 STORAGE="local"; REPO_REMOTE=""; DAEMON="none"; YES=0; WANT_GRAPH="auto"; WANT_VECTOR="auto"
 WANT_HERMES="auto"   # auto = register only if the hermes CLI is on PATH
 WANT_OPENCODE="auto" # auto = register only if the opencode CLI is on PATH
+WANT_CODEX="auto"    # auto = wire Codex only if the codex CLI is on PATH
 WANT_BACKUP="no"     # off unless asked: backups need an operator-provided bucket
 WANT_SILVERBULLET="no"  # off unless asked: stands up a web editor per vault
 WANT_WEB_AUTH="no"      # off unless asked: one web credential for atlas + SilverBullet
 START_SERVICES="yes" # bring Qdrant UP (it was only ever printed as a hint)
+# engram-embed (the local ONNX server) is built only on request; see embed_wants_onnx.
+WANT_EMBED_ONNX="${ENGRAM_EMBED_ONNX:-auto}"   # yes | no | auto (auto = keep an installed copy)
+RUST_BUILD_MODE="${ENGRAM_RUST_BUILD:-require}"  # require | best-effort | skip
+GRAPH_ADDON_FLAG="${ENGRAM_GRAPH_ADDON:-}"       # sqlite | neo4j | graphiti (fresh installs only)
+# The graphiti add-on's footprint, the same relative path in the repo and in the engram home.
+# The installer cannot ask a binary for them (it must work with ENGRAM_RUST_BUILD=skip or no
+# cargo), so they are constants, pinned to the registry row by tests/test_install_graph_addon.sh
+# (tests/fixtures/addon_aliases.json: graphiti_footprint).
+GRAPHITI_VENV_DIR="graph/venv"
+GRAPHITI_REQUIREMENTS="graph/requirements.txt"
+GRAPHITI_COMPOSE_FILE="graph/docker-compose.yml"
 
 while [[ $# -gt 0 ]]; do case "$1" in
   --backend) BACKEND="$2"; shift 2;;
@@ -40,6 +86,7 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --daemon) DAEMON="$2"; shift 2;;
   --graph) WANT_GRAPH="yes"; shift;;
   --no-graph) WANT_GRAPH="no"; shift;;
+  --graph-addon) GRAPH_ADDON_FLAG="$2"; shift 2;;
   --vector) WANT_VECTOR="yes"; shift;;
   --no-vector) WANT_VECTOR="no"; shift;;
   --backup) WANT_BACKUP="yes"; shift;;
@@ -52,16 +99,364 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --no-hermes) WANT_HERMES="no"; shift;;
   --opencode) WANT_OPENCODE="yes"; shift;;
   --no-opencode) WANT_OPENCODE="no"; shift;;
+  --codex) WANT_CODEX="yes"; shift;;
+  --no-codex) WANT_CODEX="no"; shift;;
   --start-services) START_SERVICES="yes"; shift;;
   --no-start-services) START_SERVICES="no"; shift;;
+  --embed-onnx) WANT_EMBED_ONNX="yes"; shift;;
+  --no-embed-onnx) WANT_EMBED_ONNX="no"; shift;;
   --yes|-y) YES=1; shift;;
-  -h|--help) sed -n '2,17p' "$0"; exit 0;;
+  -h|--help) sed -n '2,/^set -eo/{/^set -eo/!p;}' "$0"; exit 0;;
   *) echo "unknown arg: $1" >&2; exit 2;;
 esac; done
+case "$WANT_EMBED_ONNX" in
+  yes|true|1) WANT_EMBED_ONNX=yes;;
+  no|false|0) WANT_EMBED_ONNX=no;;
+  auto|"") WANT_EMBED_ONNX=auto;;
+  *) echo "ENGRAM_EMBED_ONNX must be yes, no or unset (got '$WANT_EMBED_ONNX')" >&2; exit 2;;
+esac
+case "$GRAPH_ADDON_FLAG" in
+  ""|sqlite|neo4j|graphiti) ;;
+  *) echo "--graph-addon / ENGRAM_GRAPH_ADDON must be sqlite, neo4j or graphiti (got '$GRAPH_ADDON_FLAG')" >&2; exit 2;;
+esac
+case "$RUST_BUILD_MODE" in
+  require|best-effort|skip) ;;
+  *) echo "ENGRAM_RUST_BUILD must be require, best-effort or skip (got '$RUST_BUILD_MODE')" >&2; exit 2;;
+esac
+
+# ---- the Python interpreter (checked before anything is built or placed) ----
+# The engine needs Python 3.10+ (3.12 recommended). ENGRAM_PYTHON names the interpreter
+# (e.g. /usr/bin/python3.12 on a host whose python3 is older); otherwise python3 on PATH.
+# It runs every Python step below (the bare `python3` calls go through the function) and
+# is what the daemon unit's ExecStart is written with. update.sh passes the daemon unit's
+# current interpreter here when ENGRAM_PYTHON is unset.
+PY="${ENGRAM_PYTHON:-python3}"
+PY_PATH="$(command -v -- "$PY" 2>/dev/null || true)"
+if [[ -z "$PY_PATH" ]]; then
+  echo "python3 required: '$PY' not found (set ENGRAM_PYTHON=/path/to/python3.12)" >&2; exit 1
+fi
+if ! "$PY_PATH" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+  echo "Python 3.10 or newer required: $PY_PATH is $("$PY_PATH" -V 2>&1 || echo 'unusable'). Install python3.12 and re-run with ENGRAM_PYTHON=/path/to/python3.12" >&2
+  exit 1
+fi
+PY="$PY_PATH"
+python3() { "$PY" "$@"; }
 
 say()  { printf '\033[1;36m[engram]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[engram] warning:\033[0m %s\n' "$*"; }
 ask()  { local __v="$1" __p="$2" __d="$3" __a; if [[ "$YES" == 1 || ! -t 0 ]]; then printf -v "$__v" '%s' "${!__v:-$__d}"; return; fi; read -r -p "$__p [$__d]: " __a || true; printf -v "$__v" '%s' "${__a:-${!__v:-$__d}}"; }
+
+# ---- Rust build (runs BEFORE any file is placed; see "build the Rust binaries" below) ----
+# embed_wants_onnx — 0 when THIS install builds engram-embed (the local ONNX server).
+# It needs a prebuilt onnxruntime that wants glibc 2.38, so it is built only on request
+# (--embed-onnx / ENGRAM_EMBED_ONNX=yes) or when a copy is already installed, so an
+# upgrade does not silently drop a server an operator may be running. --no-embed-onnx /
+# ENGRAM_EMBED_ONNX=no forces it off. Nothing reads engram.yaml here: no config key says
+# "uses the local ONNX server" (embed.provider: fastembed embeds in-process in Python).
+embed_wants_onnx(){
+  case "${WANT_EMBED_ONNX:-auto}" in
+    yes) return 0;;
+    no)  return 1;;
+  esac
+  [[ -e "$CLAUDE/rust/engram-embed" ]]
+}
+
+# rust_features — the Cargo feature list for this install, comma separated (empty = none).
+# `--no-default-features` is always passed, so a feature is on only if it is named here.
+# GRAPH_FEATURE is empty on the first build and is set by graph_preflight to the feature the
+# selected graph add-on's registry row names (the built binary is the one authority).
+rust_features(){
+  local f=""
+  embed_wants_onnx && f="embed-onnx"
+  [[ -n "${GRAPH_FEATURE:-}" ]] && f="${f:+$f,}$GRAPH_FEATURE"
+  printf '%s' "$f"
+}
+
+# build_rust — build every engram-app binary. The output goes to a log; on failure the
+# tail is printed to stderr and the cargo exit status is returned.
+build_rust(){
+  local f args log rc=0
+  f="$(rust_features)"
+  args=(build --release -q -p engram-app --bins --no-default-features)
+  [[ -n "$f" ]] && args+=(--features "$f")
+  log="$(mktemp "${TMPDIR:-/tmp}/engram-rust-build.XXXXXX")"
+  (cd "$REPO" && cargo "${args[@]}") >"$log" 2>&1 || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    echo "---- last lines of the cargo output (cargo ${args[*]}) ----" >&2
+    tail -n 40 "$log" >&2
+  fi
+  rm -f "$log"
+  return "$rc"
+}
+
+# read_graph_selection <engram.yaml> — which graph add-on the config selects, as the engine
+# itself resolves it (design §1.6/§9: there is NO shell parser for the selection). Sets
+#   GSEL_STATE   loaded | error        (error: the engine refuses to load the file)
+#   GSEL_ADDON   canonical add-on name, empty for a name this engram does not know
+#   GSEL_RAW     the value as written, trimmed (aliases NOT resolved)
+#   GSEL_SOURCE  addons | graph_backend | default   (env is never reported: see below)
+#   GSEL_ERROR   why the file does not load (GSEL_STATE=error)
+#   GSEL_VIA     what answered: engram-app | engram_addons.py
+#   GSEL_FEATURE the Cargo feature the selected row names (empty: none, or unknown)
+#   GSEL_COMPILED 1 | 0 = the row says this binary has the add-on; empty = nobody could say
+#                 (the engram_addons.py fallback never can)
+#   GSEL_UNKNOWN_KEYS  keys under `addons:` this binary does not know (engram-app only)
+# and returns 1 when nothing could answer (the caller then says so; it never guesses).
+#
+# The installer builds Rust BEFORE placing files, so the answer comes from the freshly
+# built binary: `engram-app addons list --json --config <cfg>`. Only when that binary is
+# not available (cargo missing, ENGRAM_RUST_BUILD=skip, a failed best-effort build) does
+# bin/engram_addons.py answer, the Python helper the daemon and Atlas use, which
+# implements the same precedence, aliases and refusals (a shared fixture pins the two
+# together). It needs PyYAML. ENGRAM_GRAPH_BACKEND is dropped from the environment on
+# purpose: the installer's environment is not the service's.
+read_graph_selection(){
+  local cfg="$1" app="${RUST_OUT:-}/engram-app" out=""
+  GSEL_STATE=""; GSEL_ADDON=""; GSEL_RAW=""; GSEL_SOURCE=""; GSEL_ERROR=""; GSEL_VIA=""
+  GSEL_FEATURE=""; GSEL_COMPILED=""; GSEL_UNKNOWN_KEYS=""
+  [[ -f "$cfg" ]] || return 1
+  if [[ "${RUST_BUILT:-0}" == 1 && -x "$app" ]]; then
+    if out="$(env -u ENGRAM_GRAPH_BACKEND "$app" addons list --json --config "$cfg" 2>/dev/null \
+        | python3 -c 'import json, sys
+doc = json.load(sys.stdin)
+c = doc["config"]
+g = c.get("graph") or {}
+one = lambda v: " ".join(str(v or "").split())
+rows = [r for r in (doc.get("addons") or [])
+        if r.get("kind") == "graph" and g.get("addon") and r.get("name") == g.get("addon")]
+print("loaded" if c["loaded"] else "error")
+print(one(g.get("addon")))
+print(one(g.get("raw")))
+print(one(g.get("source")))
+print(one(c.get("error")))
+print(one(rows[0].get("feature")) if rows else "")
+print(("1" if rows[0].get("compiled") else "0") if rows else "")
+print(one(" ".join(str(k) for k in (c.get("unknown_keys") or []))))' 2>/dev/null)" && [[ -n "$out" ]]; then
+      GSEL_VIA="engram-app"
+    fi
+  fi
+  if [[ -z "$GSEL_VIA" ]]; then
+    if out="$(python3 -c 'import sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons as a
+cfg = yaml.safe_load(open(sys.argv[2])) or {}
+one = lambda v: " ".join(str(v or "").split())
+err = a.config_error(cfg)
+print("error" if err else "loaded")
+print(one(a.graph_addon(cfg)))
+print(one(a.graph_raw(cfg)))
+print(one(a.graph_source(cfg)))
+print(one(err))
+print("")
+print("")
+print("")' "$REPO/bin" "$cfg" 2>/dev/null)" && [[ -n "$out" ]]; then
+      GSEL_VIA="engram_addons.py"
+    fi
+  fi
+  [[ -n "$GSEL_VIA" ]] || return 1
+  {
+    IFS= read -r GSEL_STATE; IFS= read -r GSEL_ADDON; IFS= read -r GSEL_RAW
+    IFS= read -r GSEL_SOURCE; IFS= read -r GSEL_ERROR
+    IFS= read -r GSEL_FEATURE; IFS= read -r GSEL_COMPILED; IFS= read -r GSEL_UNKNOWN_KEYS
+  } <<<"$out"
+  return 0
+}
+
+# read_graph_row <name> — a FRESH install has no engram.yaml yet, so --graph-addon <name>
+# is asked about as a row: `engram-app addons list --json --config /nonexistent` still
+# answers (the config failure is part of the report) and lists every registry row. Sets
+# the same GSEL_* variables for that row (GSEL_SOURCE=flag). Without a usable built binary
+# the row stays unknown (GSEL_VIA, GSEL_FEATURE and GSEL_COMPILED empty); the name itself
+# was already validated by the flag parser. Returns 0 always.
+read_graph_row(){
+  local name="$1" app="${RUST_OUT:-}/engram-app" out=""
+  GSEL_STATE="loaded"; GSEL_ADDON="$name"; GSEL_RAW="$name"; GSEL_SOURCE="flag"; GSEL_ERROR=""; GSEL_VIA=""
+  GSEL_FEATURE=""; GSEL_COMPILED=""; GSEL_UNKNOWN_KEYS=""
+  if [[ "${RUST_BUILT:-0}" == 1 && -x "$app" ]]; then
+    if out="$(env -u ENGRAM_GRAPH_BACKEND "$app" addons list --json --config /nonexistent 2>/dev/null \
+        | python3 -c 'import json, sys
+rows = [r for r in (json.load(sys.stdin).get("addons") or [])
+        if r.get("kind") == "graph" and r.get("name") == sys.argv[1]]
+one = lambda v: " ".join(str(v or "").split())
+print(one(rows[0].get("feature")) if rows else "")
+print(("1" if rows[0].get("compiled") else "0") if rows else "")' "$name" 2>/dev/null)" && [[ -n "$out" ]]; then
+      GSEL_VIA="engram-app"
+      { IFS= read -r GSEL_FEATURE; IFS= read -r GSEL_COMPILED; } <<<"$out"
+    fi
+  fi
+  return 0
+}
+
+# read_wiki_selection <engram.yaml> — what `addons.wiki` says, from the same two authorities
+# as read_graph_selection and in the same order: the built `engram-app addons list --json`
+# (its `config.wiki` block), else bin/engram_addons.py (PyYAML). There is NO shell parser.
+# A FRESH install has no config: the mode is `auto`, no tenant declares a vault, so the wiki
+# is off. Sets
+#   WSEL_STATE    loaded | error      (error: the engine refuses to load the file; wiki off)
+#   WSEL_MODE     auto | true | false, empty for a value that is not a mode
+#   WSEL_RAW      the canonical word when the value is a mode, else its trimmed text
+#                 (the same text whichever authority answers; `yes` is reported as `true`)
+#   WSEL_SOURCE   addons | default
+#   WSEL_ON       1 when the wiki is on for at least one tenant, else 0
+#   WSEL_TENANTS  the tenants it is on for, sorted, space separated
+#   WSEL_PROBLEM  why the wiki cannot do what addons.wiki asks (a value that is not a mode,
+#                 `true` with no vault), else empty
+#   WSEL_ERROR    why the file does not load (WSEL_STATE=error)
+#   WSEL_VIA      what answered: engram-app | engram_addons.py | none (a fresh install)
+# and returns 1 when nothing could answer for an existing config (WSEL_VIA is then empty,
+# WSEL_ON 0: the caller says so and never guesses).
+read_wiki_selection(){
+  local cfg="$1" app="${RUST_OUT:-}/engram-app" out=""
+  WSEL_STATE="loaded"; WSEL_MODE="auto"; WSEL_RAW="auto"; WSEL_SOURCE="default"; WSEL_ON=0
+  WSEL_TENANTS=""; WSEL_PROBLEM=""; WSEL_ERROR=""; WSEL_VIA=""
+  if [[ ! -f "$cfg" ]]; then WSEL_VIA="none"; return 0; fi
+  WSEL_MODE=""; WSEL_RAW=""; WSEL_SOURCE=""
+  if [[ "${RUST_BUILT:-0}" == 1 && -x "$app" ]]; then
+    if out="$(env -u ENGRAM_GRAPH_BACKEND "$app" addons list --json --config "$cfg" 2>/dev/null \
+        | python3 -c 'import json, sys
+c = json.load(sys.stdin)["config"]
+w = c.get("wiki") or {}
+one = lambda v: " ".join(str(v or "").split())
+print("loaded" if c["loaded"] else "error")
+print(one(w.get("mode")))
+print(one(w.get("raw")))
+print(one(w.get("source")))
+print("1" if w.get("effective") else "0")
+print(one(" ".join(sorted(n for n, on in (w.get("tenants") or {}).items() if on))))
+print(one(w.get("problem")))
+print(one(c.get("error")))' 2>/dev/null)" && [[ -n "$out" ]]; then
+      WSEL_VIA="engram-app"
+    fi
+  fi
+  if [[ -z "$WSEL_VIA" ]]; then
+    if out="$(python3 -c 'import sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons as a
+cfg = yaml.safe_load(open(sys.argv[2])) or {}
+one = lambda v: " ".join(str(v or "").split())
+err = a.config_error(cfg)
+tenants = a.wiki_tenants(cfg)
+print("error" if err else "loaded")
+print(one(a.wiki_mode(cfg)))
+print(one(a.wiki_raw(cfg)))
+print(one(a.wiki_source(cfg)))
+print("1" if tenants else "0")
+print(one(" ".join(tenants)))
+print(one(a.wiki_problem(cfg)))
+print(one(err))' "$REPO/bin" "$cfg" 2>/dev/null)" && [[ -n "$out" ]]; then
+      WSEL_VIA="engram_addons.py"
+    fi
+  fi
+  if [[ -z "$WSEL_VIA" ]]; then WSEL_STATE=""; return 1; fi
+  {
+    IFS= read -r WSEL_STATE; IFS= read -r WSEL_MODE; IFS= read -r WSEL_RAW
+    IFS= read -r WSEL_SOURCE; IFS= read -r WSEL_ON; IFS= read -r WSEL_TENANTS
+    IFS= read -r WSEL_PROBLEM; IFS= read -r WSEL_ERROR
+  } <<<"$out"
+  if [[ "$WSEL_STATE" == error ]]; then
+    # a config that does not load serves no wiki, whatever the file says
+    WSEL_MODE=""; WSEL_RAW=""; WSEL_SOURCE=""; WSEL_ON=0; WSEL_TENANTS=""; WSEL_PROBLEM=""
+  fi
+  return 0
+}
+
+# graph_selection_key — the config key the selection was read from, for a message.
+graph_selection_key(){
+  case "$GSEL_SOURCE" in
+    addons) printf 'addons.graph';;
+    *)      printf 'graph.backend';;
+  esac
+}
+
+# warn_legacy_graph_backend <engram.yaml> — the graph is a SQLite file by default. An
+# install that still selects `native` or `graphiti_compat` keeps loading, but its graph
+# leg and its sync refuse to run. The advice depends on WHICH graph it holds:
+#   * native (a Neo4j graph): `engram-graph-to-sqlite` copies it once;
+#   * graphiti / graphiti_compat: that tool copies only native Engram* graphs and would
+#     leave an EMPTY copy of a Graphiti graph, so it is never advised. When the add-on is
+#     not built into this engram the Graphiti graph is left untouched; when it is, there is
+#     nothing to warn about (the three states are GSEL_COMPILED 1, 0 and unknown).
+# The selection comes from read_graph_selection (the built engram-app, else
+# engram_addons.py), never from a shell parser. If neither can answer, say so.
+warn_legacy_graph_backend(){
+  local cfg="$1" key
+  [[ -f "$cfg" ]] || return 0
+  if ! read_graph_selection "$cfg"; then
+    warn "could not read the graph selection from $cfg (no usable engram-app build, and engram_addons.py needs PyYAML)"
+    warn "  -> check addons.graph / graph.backend by hand: anything but sqlite needs an engram build with that add-on"
+    return 0
+  fi
+  if [[ "$GSEL_STATE" == error ]]; then
+    warn "engram.yaml does not load: $GSEL_ERROR"
+    warn "  -> fix it: until it loads the graph leg and the graph sync are off"
+    return 0
+  fi
+  key="$(graph_selection_key)"
+  if [[ -z "$GSEL_ADDON" ]]; then
+    warn "engram.yaml: unknown graph add-on '$GSEL_RAW' ($key; known: sqlite, neo4j, graphiti)"
+    return 0
+  fi
+  case "$GSEL_ADDON" in
+    neo4j)
+      if [[ "$GSEL_COMPILED" == 1 ]]; then
+        # selected AND built: nothing to warn about
+        say "graph add-on neo4j: built into this engram and selected by $key"
+      elif [[ "$GSEL_SOURCE" == graph_backend ]]; then
+        # the legacy graph.backend spelling: the 1.5.0 removal text
+        warn "engram.yaml still has $key: $GSEL_RAW (removed in 1.5.0)"
+        warn "  -> run: $CLAUDE/rust/engram-graph-to-sqlite   then set $key: sqlite"
+      else
+        # addons.graph is a 2.0 key; the neo4j add-on is not built in (a failed or skipped
+        # feature build; same wording as the Rust hint / engram_addons.graph_refusal)
+        local named="graph add-on '$GSEL_RAW'"
+        [[ "$GSEL_RAW" == "$GSEL_ADDON" ]] || named="graph add-on '$GSEL_RAW' ($GSEL_ADDON)"
+        warn "engram.yaml: $named is not built into this engram; to keep it, rebuild with the \`neo4j\` feature (install.sh builds it when neo4j is selected), or copy it once with \`engram-graph-to-sqlite\`, then set $key: sqlite"
+        warn "  -> the tool is $CLAUDE/rust/engram-graph-to-sqlite"
+      fi;;
+    graphiti)
+      case "$GSEL_COMPILED" in
+        1)
+          # selected AND built: a correct cutover, nothing to warn about
+          say "graph add-on graphiti: built into this engram and selected by $key";;
+        0)
+          warn "engram.yaml has $key: $GSEL_RAW, but the graphiti graph add-on is not built into this engram,"
+          warn "  so the graph leg and the graph sync are off. Your Graphiti graph is not read, written or changed."
+          warn "  -> to use the built-in SQLite graph instead (it starts empty), set addons.graph: sqlite;"
+          warn "     to keep Graphiti, rebuild with the \`graphiti\` feature (install.sh does this when addons.graph selects it)";;
+        *)
+          # the engram_addons.py fallback (no built binary): it cannot see the Rust features
+          warn "engram.yaml has $key: $GSEL_RAW (graphiti): selected; this run did not verify that the Rust binaries include it"
+          warn "  -> build with the \`graphiti\` feature (install.sh does this when it can run cargo), or the graph leg will refuse";;
+      esac;;
+  esac
+  return 0
+}
+
+# note_addons_block_absent <engram.yaml> — engram.yaml.example now has a top-level
+# `addons:` block (addons.graph: sqlite). That block must NEVER be copied blindly: when
+# the operator's file has none, their graph selection comes from graph.backend, and an
+# `addons.graph` they add overrides it. Copying `addons.graph: sqlite` onto a box whose
+# graph.backend is native/graphiti_compat would silently switch it to the empty built-in
+# SQLite graph. So say where the selection comes from and what adding the key does.
+note_addons_block_absent(){
+  local cfg="$1" now resolved=0
+  # The caller's "no addons: block" is a line match; the resolved source is the
+  # authority. A config that selects through addons in another YAML spelling
+  # ("addons": {...}, `addons :`) already has the block, so say nothing.
+  if read_graph_selection "$cfg" && [[ "$GSEL_STATE" == loaded ]]; then
+    [[ "$GSEL_SOURCE" == addons ]] && return 0
+    resolved=1
+  fi
+  warn "engram.yaml has no addons: block (the shipped example has one) — do not copy it blindly."
+  if [[ "$resolved" == 1 ]]; then
+    case "$GSEL_SOURCE" in
+      graph_backend) now="your graph selection comes from graph.backend: $GSEL_RAW";;
+      *)             now="you select no graph, so the built-in default applies: $GSEL_RAW";;
+    esac
+    warn "  $now (resolved by $GSEL_VIA)."
+  else
+    warn "  your graph selection comes from graph.backend (or the sqlite default); it could not be resolved here."
+  fi
+  warn "  -> addons.graph overrides graph.backend. Add it only with the value you want, e.g. addons: {graph: <value>};"
+  warn "     do not add addons.graph: sqlite on a box whose graph.backend is native or graphiti_compat unless you"
+  warn "     mean to switch to the (empty) built-in SQLite graph. Leaving the block out changes nothing."
+}
 
 # compose_up <dir> <container> <label> — actually START a dependency instead of just
 # printing the command. Both compose files already declare `restart: unless-stopped`,
@@ -110,7 +505,9 @@ hermes_register() {
     return 0
   fi
   [[ -x "$2" ]] || return 0
-  if hermes mcp list 2>/dev/null | grep -q "$1"; then say "$1 already registered with hermes"; return 0; fi
+  # Whole-name match: a bare substring grep made "engram" match an existing "engram-graph"
+  # (or "engram-vector") entry and silently skip registering the Rust recall server.
+  if hermes mcp list 2>/dev/null | grep -Eq "(^|[^[:alnum:]_./-])$1([^[:alnum:]_./-]|\$)"; then say "$1 already registered with hermes"; return 0; fi
   if hermes mcp add "$1" --env "CLAUDE_MEMORY_SLUG=$SLUG" --env "ENGRAM_BIN=$CLAUDE" \
        --env "ENGRAM_CONFIG=$CLAUDE/engram.yaml" --command "$2" --args "${@:3}" >/dev/null 2>&1; then
     say "registered $1 with hermes (local LLM gets recall too)"
@@ -247,8 +644,359 @@ PY
   esac
 }
 
+# codex_register — make the Codex CLI an engram client too, via engram_codex.py:
+# the engram-rust MCP server, the prompt recall hook, an AGENTS.md block. No-op
+# when codex isn't installed. Runs AFTER the Rust binaries are in place, since
+# both the MCP entry and the hook point at them. Two things only Codex itself can
+# do are done through it rather than by editing config.toml here: trusting the
+# hook (Codex silently SKIPS an untrusted one, and trust is pinned to a hash of
+# Codex's choosing) and the MCP approval mode (Codex otherwise asks before every
+# recall, and refuses outright under `codex exec`).
+codex_register() {
+  [[ "$WANT_CODEX" == no ]] && return 0
+  if ! command -v codex >/dev/null; then
+    [[ "$WANT_CODEX" == yes ]] && warn "codex not found on PATH — skipping the Codex integration"
+    return 0
+  fi
+  if python3 "$CLAUDE/engram_codex.py" install --engram-home "$CLAUDE"; then
+    say "Codex wired to engram (check: python3 $CLAUDE/engram_codex.py status)"
+  else
+    warn "Codex integration incomplete (see above) — re-run: python3 $CLAUDE/engram_codex.py install"
+  fi
+}
+
+# ---- the graph add-on: preflight, footprint, apply (design §4) ----------------------------
+# GRAPH_SELECTED is the canonical add-on name the config selects (or, on a fresh install, the
+# --graph-addon flag, else the example's sqlite), as the BUILT engram-app reports it. It is
+# empty when the selection is unreadable or unknown, and every later graph step keys on it:
+# an empty value touches nothing.
+
+# graph_stop <message> — a hard stop of the graph preflight/apply. require (the default)
+# exits 1; best-effort turns it into a warning and returns 1 so the caller can skip what the
+# stop protects.
+graph_stop(){
+  if [[ "$RUST_BUILD_MODE" == best-effort ]]; then
+    warn "$* (ENGRAM_RUST_BUILD=best-effort: continuing without it)"
+    return 1
+  fi
+  echo "[engram] error: $*" >&2
+  exit 1
+}
+
+# graph_venv_ok <venv> <requirements> — 0 when the venv's interpreter exists and every
+# `name==version` line of the requirements file is the installed version. METADATA ONLY
+# (importlib.metadata): nothing is imported, installed or changed, so it is safe to run
+# against an existing, in-use venv. Lines that are not exact pins are not judged.
+graph_venv_ok(){
+  local venv="$1" req="$2"
+  [[ -x "$venv/bin/python" && -f "$req" ]] || return 1
+  "$venv/bin/python" -c 'import importlib.metadata as m, re, sys
+for raw in open(sys.argv[1]):
+    line = raw.split("#", 1)[0].strip()
+    hit = re.match(r"^([A-Za-z0-9._-]+)(?:\[[^]]*\])?==([^\s;]+)$", line)
+    if not hit:
+        continue
+    try:
+        if m.version(hit.group(1)) != hit.group(2):
+            sys.exit(1)
+    except m.PackageNotFoundError:
+        sys.exit(1)' "$req" >/dev/null 2>&1
+}
+
+# graph_resolve_selection — sets GSEL_* for THIS run: the existing engram.yaml, else the
+# --graph-addon row of a fresh install, else the sqlite the shipped example selects.
+graph_resolve_selection(){
+  if [[ -f "$CLAUDE/engram.yaml" ]]; then
+    read_graph_selection "$CLAUDE/engram.yaml"
+  elif [[ -n "$GRAPH_ADDON_FLAG" ]]; then
+    read_graph_row "$GRAPH_ADDON_FLAG"
+  else
+    GSEL_STATE="loaded"; GSEL_ADDON="sqlite"; GSEL_RAW="sqlite"; GSEL_SOURCE="default"; GSEL_ERROR=""
+    GSEL_VIA=""; GSEL_FEATURE=""; GSEL_COMPILED=""; GSEL_UNKNOWN_KEYS=""
+  fi
+}
+
+# graphiti_preflight — the footprint hard stops of a graphiti selection, all raised before a
+# file is placed. A relaxed stop (best-effort) clears GRAPHITI_APPLY, which skips the venv /
+# Neo4j / MCP steps; the scripts are still placed (they are harmless and old binaries ignore
+# them).
+graphiti_preflight(){
+  local venv="$CLAUDE/$GRAPHITI_VENV_DIR" gdir="$CLAUDE/graph"
+  # D9: the Python scripts resolve ~/.claude themselves (MEM_DIR, sys.path)
+  if [[ "${CLAUDE%/}" != "$HOME/.claude" ]]; then
+    graph_stop "graphiti needs the engram home to be \$HOME/.claude ($HOME/.claude); this run uses $CLAUDE. The graph scripts resolve ~/.claude themselves." || GRAPHITI_APPLY=0
+  fi
+  # the venv is the daemon's and the UI's own interpreter: never recreated
+  if [[ -e "$venv" && ! -x "$venv/bin/python" ]]; then
+    graph_stop "$venv exists but $venv/bin/python is not executable; the installer never recreates a venv. Repair it or move it aside, then re-run." || GRAPHITI_APPLY=0
+  elif ! graph_venv_ok "$venv" "$REPO/$GRAPHITI_REQUIREMENTS" && ! command -v uv >/dev/null; then
+    graph_stop "graphiti needs uv to build or repair $venv (pins in graph/requirements.txt), and uv is not on PATH. Install uv (https://docs.astral.sh/uv/) and re-run." || GRAPHITI_APPLY=0
+  fi
+  # NEO4J_AUTH applies only when Neo4j initialises an empty /data: a new password over
+  # existing data would lock every client out
+  if [[ ! -f "$gdir/.env" && -e "$gdir/neo4j/data" ]]; then
+    graph_stop "$gdir/neo4j/data exists but $gdir/.env does not: put the existing Neo4j password in $gdir/.env (NEO4J_PASSWORD=..., mode 600) and re-run; a new one would lock out the data." || GRAPHITI_APPLY=0
+  fi
+  return 0
+}
+
+# graph_preflight — runs after the first Rust build and before any file is placed.
+#   1. ask the built binary which graph add-on is selected and whether it has it;
+#   2. a selected row that names a feature the build lacks is built once more with it;
+#   3. hard stops (see graph_stop), then GRAPH_SELECTED.
+# Sets GRAPH_SELECTED, GRAPH_FEATURE and GRAPHITI_APPLY; may lower RUST_BUILT (best-effort).
+graph_preflight(){
+  local resolved=0
+  GRAPH_SELECTED=""; GRAPHITI_APPLY=1
+  graph_resolve_selection && resolved=1
+  if [[ -n "$GRAPH_ADDON_FLAG" && -f "$CLAUDE/engram.yaml" ]]; then
+    # an existing config is never edited: the flag may only confirm what it selects
+    if (( ! resolved )) || [[ "$GSEL_STATE" != loaded || "$GSEL_ADDON" != "$GRAPH_ADDON_FLAG" ]]; then
+      echo "[engram] error: --graph-addon $GRAPH_ADDON_FLAG, but $CLAUDE/engram.yaml selects '${GSEL_RAW:-unknown}'" >&2
+      echo "  The installer never edits an existing engram.yaml and nothing was changed. Set addons.graph: $GRAPH_ADDON_FLAG" >&2
+      echo "  in it yourself (or drop the flag) and re-run." >&2
+      exit 2
+    fi
+  elif [[ -n "$GRAPH_ADDON_FLAG" ]] && (( resolved )) && [[ "$GSEL_VIA" == engram-app && -z "$GSEL_FEATURE" && "$GSEL_COMPILED" == 0 ]]; then
+    # D15: a fresh install cannot start on an add-on this engram cannot build
+    echo "[engram] error: the $GRAPH_ADDON_FLAG graph add-on cannot be built from this engram yet; nothing was installed or changed." >&2
+    exit 2
+  fi
+  if (( resolved )) && [[ "$RUST_BUILT" == 1 && -n "$GSEL_FEATURE" && "$GSEL_COMPILED" == 0 ]]; then
+    GRAPH_FEATURE="$GSEL_FEATURE"
+    say "the $GSEL_ADDON graph add-on is selected but not built in: building again with --features $GRAPH_FEATURE"
+    if build_rust; then
+      graph_resolve_selection && resolved=1 || resolved=0
+      if (( resolved )) && [[ -n "$GSEL_FEATURE" && "$GSEL_COMPILED" == 0 ]]; then
+        if graph_stop "the $GSEL_ADDON add-on is still not built into engram-app after building with --features $GRAPH_FEATURE; nothing was installed or changed."; then :; else
+          warn "  -> the graph leg will refuse until a build with the $GRAPH_FEATURE feature succeeds; retaining the installed Rust binaries"
+          RUST_BUILT=0; EMBED_BUILT=0
+        fi
+      fi
+    elif [[ "$RUST_BUILD_MODE" == best-effort ]]; then
+      warn "Rust build with --features $GRAPH_FEATURE failed (ENGRAM_RUST_BUILD=best-effort) — retaining the installed Rust binaries; the graph leg will refuse until a build with the $GRAPH_FEATURE feature succeeds"
+      RUST_BUILT=0; EMBED_BUILT=0; GRAPH_FEATURE=""
+      graph_resolve_selection && resolved=1 || resolved=0
+    else
+      echo "[engram] error: the Rust build with --features $GRAPH_FEATURE failed; nothing was installed or changed." >&2
+      echo "  Fix the build above and re-run, or set ENGRAM_RUST_BUILD=best-effort to install the rest anyway." >&2
+      exit 1
+    fi
+  fi
+  if (( resolved )) && [[ -n "$GSEL_UNKNOWN_KEYS" ]]; then
+    graph_stop "engram.yaml has keys under addons: that this engram does not know ($GSEL_UNKNOWN_KEYS); it is older than the config, or a key is mistyped. Nothing was installed or changed." || true
+  fi
+  if (( resolved )) && [[ "$GSEL_STATE" == loaded && -n "$GSEL_ADDON" ]]; then
+    GRAPH_SELECTED="$GSEL_ADDON"
+  fi
+  if [[ "$GRAPH_SELECTED" == graphiti ]]; then
+    graphiti_preflight
+    if [[ -z "$GSEL_COMPILED" && ! -f "$CLAUDE/engram.yaml" ]]; then
+      # (an existing config gets the same message from warn_legacy_graph_backend)
+      warn "graph add-on graphiti: this run did not verify that the Rust binaries include it (no built engram-app to ask)"
+    fi
+  fi
+  return 0
+}
+
+# wiki_why_off — one phrase for why the wiki is off, for a message (WSEL_* must be read).
+wiki_why_off(){
+  if [[ "$WSEL_VIA" == none ]]; then
+    printf 'there is no engram.yaml yet, so no tenant declares a vault'
+  elif [[ "$WSEL_STATE" == error ]]; then
+    printf 'engram.yaml does not load: %s' "$WSEL_ERROR"
+  elif [[ -n "$WSEL_PROBLEM" ]]; then
+    printf '%s' "$WSEL_PROBLEM"
+  elif [[ "$WSEL_MODE" == false ]]; then
+    printf 'addons.wiki is false'
+  else
+    printf 'no tenant declares a vault'
+  fi
+}
+
+# wiki_preflight — runs after graph_preflight and before any file is placed. Reads
+# addons.wiki (read_wiki_selection) and:
+#   * --silverbullet with the wiki off exits 2: nothing was placed (a SilverBullet editor
+#     for a wiki the engine will not serve is the footprint of a switched-off add-on);
+#   * a problem (an unknown value, `true` with no vault) is a warning, never a stop;
+#   * an existing config nobody could read is a warning; --silverbullet then goes on (it
+#     is not known to be off) and the wiki is treated as unknown by the copy step.
+# Nothing here, or anywhere the wiki is concerned, deletes a vault, a collection, a running
+# editor, silverbullet.env, a Traefik route file or an installed engram-wiki-index.
+wiki_preflight(){
+  if ! read_wiki_selection "$CLAUDE/engram.yaml"; then
+    warn "could not read addons.wiki from $CLAUDE/engram.yaml (no usable engram-app build, and engram_addons.py needs PyYAML)"
+    warn "  -> the wiki is not known to be on or off; an installed engram-wiki-index is refreshed, a missing one is installed"
+    return 0
+  fi
+  [[ -n "$WSEL_PROBLEM" ]] && warn "engram.yaml: $WSEL_PROBLEM"
+  if [[ "$WANT_SILVERBULLET" == yes && "$WSEL_ON" != 1 ]]; then
+    echo "[engram] error: --silverbullet, but the wiki add-on is off ($(wiki_why_off)). Nothing was installed or changed." >&2
+    echo "  Give a tenant a \`vault:\` and leave addons.wiki at auto or true, or drop the flag." >&2
+    exit 2
+  fi
+  return 0
+}
+
+# wiki_binary_wanted — 0 when engram-wiki-index should be copied into $CLAUDE/rust: the wiki
+# is on for a tenant, or a copy is already installed (refreshed so it never lags the other
+# binaries; never deleted), or nobody could say whether the wiki is on. A fresh install with
+# the wiki off does not get it: the binary refuses while off (exit 4), so it would only be
+# dead weight, and the daemon's wiki task needs it only when the wiki is on.
+wiki_binary_wanted(){
+  [[ "$WSEL_ON" == 1 || -z "$WSEL_VIA" || -e "$CLAUDE/rust/engram-wiki-index" ]]
+}
+
+# install_graphiti_files — the add-on's scripts, prompt and pins into $CLAUDE/graph. Runs
+# BEFORE the Rust binaries are copied: a new binary refuses a recall reply that lacks the
+# `contract` key, while an old binary ignores it, so an install aborted after this point
+# leaves "new scripts, old binaries", which works. docker-compose.yml is only replaced when
+# it differs (cmp), so an unchanged file keeps its mtime for compose.
+install_graphiti_files(){
+  local f gdir="$CLAUDE/graph"
+  mkdir -p "$gdir"
+  for f in "$REPO"/graph/*.py "$REPO"/graph/extract_spec.md "$REPO/$GRAPHITI_REQUIREMENTS"; do
+    [[ -e "$f" ]] && install -m 0644 "$f" "$gdir/"
+  done
+  f="$REPO/$GRAPHITI_COMPOSE_FILE"
+  if [[ -f "$f" ]] && ! cmp -s "$f" "$CLAUDE/$GRAPHITI_COMPOSE_FILE"; then
+    install -m 0644 "$f" "$gdir/"
+  fi
+  return 0
+}
+
+# claude_config_note — `claude mcp ...` follows CLAUDE_CONFIG_DIR (a ccg shell sets it), not
+# $HOME/.claude.json. Said once, before the first claude mcp call.
+claude_config_note(){
+  [[ -n "${CLAUDE_CONFIG_DIR:-}" && -z "${CLAUDE_CONFIG_NOTED:-}" ]] || return 0
+  CLAUDE_CONFIG_NOTED=1
+  say "MCP servers are registered in $CLAUDE_CONFIG_DIR (CLAUDE_CONFIG_DIR is set)"
+}
+
+# graph_mcp_config_warn — the engram-graph entry this run would add or remove lives in
+# CLAUDE_CONFIG_DIR's config; one in $HOME/.claude.json is a different file. Called only
+# immediately before an add or a remove (design §4.7), never on a run that changes nothing.
+graph_mcp_config_warn(){
+  [[ -n "${CLAUDE_CONFIG_DIR:-}" && "${CLAUDE_CONFIG_DIR%/}" != "${HOME%/}" ]] || return 0
+  warn "an engram-graph entry in $HOME/.claude.json is not seen by this run (CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR); re-run without CLAUDE_CONFIG_DIR to change it"
+}
+
+# graphiti_remote_neo4j_note — Rust reads Neo4j over HTTP (graph.neo4j_http_url), the Python
+# scripts over Bolt (graph.neo4j_uri): a remote Neo4j needs both.
+graphiti_remote_neo4j_note(){
+  local host
+  [[ -f "$CLAUDE/engram.yaml" ]] || return 0
+  host="$(python3 - "$CLAUDE/engram.yaml" <<'PY' 2>/dev/null || true
+import sys, urllib.parse
+try:
+    import yaml
+    g = (yaml.safe_load(open(sys.argv[1])) or {}).get("graph") or {}
+except Exception:
+    sys.exit(0)
+uri = str(g.get("neo4j_uri") or "").strip()
+http = str(g.get("neo4j_http_url") or "").strip()
+host = urllib.parse.urlparse(uri).hostname if uri else None
+if host and host not in ("127.0.0.1", "localhost", "::1") and not http:
+    print(host)
+PY
+)"
+  [[ -z "$host" ]] || warn "graph.neo4j_uri points at $host (not loopback) and graph.neo4j_http_url is empty: the Rust read side needs an explicit https graph.neo4j_http_url as well as the Bolt URI"
+  return 0
+}
+
+# install_graphiti_addon — .env, venv (via uv), Neo4j, MCP, in that order. The venv rule:
+# an existing venv is never recreated (`uv venv` is only ever run on an ABSENT directory);
+# a present one that fails the metadata probe gets `uv pip install -r` only (never pip,
+# `uv pip sync`, --upgrade or --clear); one that still fails is a stop with the repair
+# command. $CLAUDE/graph/{neo4j,state,venv,.env} are never deleted.
+install_graphiti_addon(){
+  local gdir="$CLAUDE/graph" venv="$CLAUDE/$GRAPHITI_VENV_DIR" req="$CLAUDE/$GRAPHITI_REQUIREMENTS" repair
+  if [[ "${GRAPHITI_APPLY:-1}" != 1 ]]; then
+    warn "graphiti: skipping the venv, Neo4j and MCP steps (a stop above was relaxed)"
+    return 0
+  fi
+  repair="uv pip install --python \"$venv/bin/python\" -r \"$req\""
+  # 1. .env: only when it is absent AND Neo4j has no data yet
+  if [[ ! -f "$gdir/.env" && ! -e "$gdir/neo4j/data" ]]; then
+    ( umask 077
+      printf 'NEO4J_PASSWORD=%s\n' "$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$gdir/.env" )
+    chmod 600 "$gdir/.env"
+    say "generated $gdir/.env (Neo4j password)"
+  fi
+  # 2. the venv
+  if [[ ! -e "$venv" ]]; then
+    command -v uv >/dev/null || { graph_stop "uv is not on PATH; cannot build $venv" || return 0; }
+    say "building the graph venv with uv (graphiti-core, neo4j, fastembed)... this can take a few minutes"
+    if ! uv venv --python 3.12 "$venv" || ! uv pip install --python "$venv/bin/python" -r "$req"; then
+      graph_stop "the graph venv build failed; repair with: $repair" || return 0
+    fi
+  elif ! graph_venv_ok "$venv" "$req"; then
+    command -v uv >/dev/null || { graph_stop "uv is not on PATH; cannot repair $venv" || return 0; }
+    say "the graph venv does not match graph/requirements.txt: installing the pinned versions with uv pip"
+    uv pip install --python "$venv/bin/python" -r "$req" \
+      || { graph_stop "uv pip install failed in $venv; repair with: $repair" || return 0; }
+  else
+    say "graph venv already satisfies graph/requirements.txt"
+  fi
+  if ! graph_venv_ok "$venv" "$req"; then
+    graph_stop "$venv still does not satisfy graph/requirements.txt; nothing was recreated. Repair with: $repair" || return 0
+  fi
+  # 3. Neo4j (a no-op when it is already running)
+  graphiti_remote_neo4j_note
+  if [[ -f "$gdir/.env" ]]; then
+    compose_up "$gdir" memgraph-neo4j "Neo4j (graph)"
+  else
+    warn "no $gdir/.env: not starting Neo4j"
+  fi
+  # 4. the engram-graph MCP server (the tools: memory_search_facts, memory_neighbors, memory_stats)
+  if command -v claude >/dev/null; then
+    claude_config_note
+    if claude mcp list 2>/dev/null | grep -q '^engram-graph'; then
+      say "engram-graph MCP already registered"
+    else
+      graph_mcp_config_warn   # only when this run actually adds the entry
+      claude mcp add --scope user engram-graph \
+        -e "ENGRAM_BIN=$CLAUDE" -e "ENGRAM_CONFIG=$CLAUDE/engram.yaml" -e "ENGRAM_GRAPH=$gdir" \
+        -- "$venv/bin/python" "$gdir/mg_mcp_server.py" \
+        && say "registered the engram-graph MCP server" \
+        || warn "could not register the engram-graph MCP server (claude mcp add engram-graph)"
+    fi
+  else
+    warn "claude CLI missing — skipping engram-graph MCP registration (run 'claude mcp add' later)"
+  fi
+  # 5. Hermes: only checks `hermes mcp list` for the main config; never rewrites an entry or a profile
+  hermes_register engram-graph "$venv/bin/python" "$gdir/mg_mcp_server.py"
+  return 0
+}
+
+# retire_graphiti_mcp — main's retire block: the Python engram-graph MCP server belongs to
+# the Graphiti add-on and is removed for a selection that does not use it.
+retire_graphiti_mcp(){
+  command -v claude >/dev/null || return 0
+  claude_config_note
+  if claude mcp list 2>/dev/null | grep -q '^engram-graph'; then
+    if claude mcp get engram-graph 2>/dev/null | grep -q 'mg_mcp_server'; then
+      graph_mcp_config_warn   # only when this run actually removes the entry
+      claude mcp remove --scope user engram-graph >/dev/null 2>&1 \
+        && say "removed the old engram-graph (Graphiti) MCP server" \
+        || warn "could not remove the old engram-graph MCP server (claude mcp remove engram-graph)"
+    fi
+  fi
+  return 0
+}
+
+# graph_addon_apply — keyed on GRAPH_SELECTED: graphiti installs its footprint; another known
+# add-on retires the Graphiti MCP entry (main's behaviour); an empty selection touches nothing.
+graph_addon_apply(){
+  case "$GRAPH_SELECTED" in
+    graphiti) install_graphiti_addon;;
+    "")       say "graph add-on selection unknown: leaving the engram-graph MCP entry and the graph venv alone";;
+    *)        retire_graphiti_mcp;;
+  esac
+}
+
 # ---- prereqs ----
-command -v python3 >/dev/null || { echo "python3 required" >&2; exit 1; }
+# python3 was checked (3.10+, or ENGRAM_PYTHON) before the build; see the top.
 command -v jq >/dev/null || warn "jq not found — settings.json hook merge will be skipped (install jq + re-run)"
 
 # ---- choices ----
@@ -259,14 +1007,99 @@ if [[ "$BACKEND" == ollama ]]; then
 fi
 ask STORAGE "Storage (local / github)" "$STORAGE"
 [[ "$STORAGE" == github && -z "$REPO_REMOTE" ]] && ask REPO_REMOTE "GitHub memory repo (owner/name)" ""
+# engram.env is read by strict parsers (CONFIG.md, "engram.env grammar"): %q would emit
+# backslashes or $'..' for an unusual value and a refused file loses the pins in it too.
+if [[ "$STORAGE" == github && -n "$REPO_REMOTE" && ! "$REPO_REMOTE" =~ ^[A-Za-z0-9._/:@+-]+$ ]]; then
+  echo "unsupported characters in repo '$REPO_REMOTE' (allowed: letters, digits and . _ / : @ + -)" >&2; exit 2
+fi
 ask DAEMON "24h daemon (none / systemd / docker)" "$DAEMON"
 if [[ "$WANT_VECTOR" == auto ]]; then WANT_VECTOR="no"; ask WANT_VECTOR "Build the Qdrant vector index (yes/no)" "no"; fi
-say "backend=$BACKEND tier=$TIER storage=$STORAGE daemon=$DAEMON vector=$WANT_VECTOR hermes=$WANT_HERMES"
+say "backend=$BACKEND tier=$TIER storage=$STORAGE daemon=$DAEMON vector=$WANT_VECTOR hermes=$WANT_HERMES codex=$WANT_CODEX"
+
+# ---- build the Rust binaries (BEFORE any file is placed) ----
+# update.sh is `set -euo pipefail` and re-applies local overrides only after this script
+# returns, so a build that failed AFTER the files were placed would leave new Python
+# beside old binaries. Build first: on failure nothing on disk has changed. cargo is
+# built into CARGO_TARGET_DIR when the operator sets one (relative to $REPO, where cargo
+# runs); the copy step below reads the binaries from there.
+RUST_OUT="${CARGO_TARGET_DIR:-$REPO/target}"
+[[ "$RUST_OUT" == /* ]] || RUST_OUT="$REPO/$RUST_OUT"
+RUST_OUT="$RUST_OUT/release"
+RUST_BUILT=0; EMBED_BUILT=0
+GRAPH_FEATURE=""   # set by graph_preflight to the selected add-on's Cargo feature (a second build)
+if [[ "$RUST_BUILD_MODE" == skip ]]; then
+  say "ENGRAM_RUST_BUILD=skip — not building the Rust binaries; none will be installed"
+elif command -v cargo >/dev/null; then
+  embed_wants_onnx && EMBED_BUILT=1
+  say "building Rust API and recall tools (engram-embed: $( ((EMBED_BUILT)) && echo yes || echo 'no — pass --embed-onnx to build it'))"
+  if build_rust; then
+    RUST_BUILT=1
+  else
+    EMBED_BUILT=0
+    if [[ "$RUST_BUILD_MODE" == best-effort ]]; then
+      warn "Rust build failed (ENGRAM_RUST_BUILD=best-effort) — retaining the installed Rust binaries and Python services"
+    else
+      echo "[engram] error: the Rust build failed; nothing was installed or changed." >&2
+      echo "  Fix the build above and re-run, or set ENGRAM_RUST_BUILD=best-effort to install the rest anyway." >&2
+      exit 1
+    fi
+  fi
+else
+  warn "cargo not found — Rust API not installed; install Rust and re-run this installer"
+fi
+
+# ---- graph add-on preflight (still BEFORE any file is placed) ----
+# Ask the binary just built which graph add-on is selected; when its registry row names a
+# Cargo feature the build lacks (graphiti), build once more with it; then the hard stops of
+# the add-on's Python footprint. Exits here leave the disk untouched.
+GRAPH_SELECTED=""; GRAPHITI_APPLY=1
+graph_preflight
+
+# ---- wiki add-on preflight (still BEFORE any file is placed) ----
+# --silverbullet with the wiki off is refused here (exit 2, nothing placed).
+WSEL_VIA=""; WSEL_ON=0
+wiki_preflight
+
+# ---- engram.env preflight (still BEFORE any file is placed) ----
+# The installer sources an existing engram.env further down (under `set -e`), and
+# memory_lib.sh sources it on every save. An assignment to a name bash owns (UID, EUID, PPID,
+# SHELLOPTS, BASHOPTS, BASH_VERSINFO abort a `set -e` shell; POSIXLY_CORRECT silently turns on
+# POSIX mode) would die mid-install with a bare bash error, so refuse it here, naming the line.
+# The check is engram_tenant.parse_env_pin (the same grammar every other reader applies); any
+# other problem it reports stays the readers' business (no pin, one warning), as before.
+env_preflight(){
+  local envf="$CLAUDE/engram.env" found
+  [[ -f "$envf" ]] || return 0
+  found="$(python3 - "$envf" "$REPO/bin" <<'PY' 2>/dev/null || true
+import sys
+sys.path.insert(0, sys.argv[2])
+import engram_tenant as t
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+except (OSError, UnicodeDecodeError):
+    sys.exit(0)
+problem = t.parse_env_pin(text)[1]
+if problem and problem.endswith(t.RESERVED_WHY):
+    number = int(problem.split(":", 1)[0].split()[1])
+    print(f"{number}\t{text.split(chr(10))[number - 1]}")
+PY
+)"
+  [[ -n "$found" ]] || return 0
+  echo "[engram] error: $envf line ${found%%$'\t'*}: assignment to a shell-reserved variable: ${found#*$'\t'}" >&2
+  echo "  UID, EUID, PPID, SHELLOPTS, BASHOPTS and BASH_VERSINFO are read-only in bash, and POSIXLY_CORRECT" >&2
+  echo "  switches it to POSIX mode; sourcing the file would abort the install or change how every engram" >&2
+  echo "  script runs. Remove that line (a bare 'export NAME' is fine). Nothing was installed or changed." >&2
+  exit 1
+}
+env_preflight
 
 # ---- place files ----
 mkdir -p "$CLAUDE/commands" "$CLAUDE/graph" "$CLAUDE/vector" "$CLAUDE/logs"
 install -m 0755 "$REPO"/bin/*.sh "$CLAUDE"/ 2>/dev/null || true
 install -m 0755 "$REPO"/bin/*.py "$CLAUDE"/ 2>/dev/null || true
+# The graphiti add-on's scripts go in BEFORE the Rust binaries are copied (further down): a new
+# binary refuses a recall reply without the `contract` key, an old one ignores it.
+if [[ "$GRAPH_SELECTED" == graphiti ]]; then install_graphiti_files; fi
 install -m 0644 "$REPO"/commands/*.md "$CLAUDE"/commands/ 2>/dev/null || true
 # natural-language skills (memory-tidy / memory-promote) — the zero-command entry points
 for skdir in "$REPO"/skills/*/; do
@@ -388,20 +1221,13 @@ provision_silverbullet(){
   [[ -f "$compose" ]] || { warn "missing $compose"; return; }
   mkdir -p "$(dirname "$envf")"; touch "$envf"; chmod 600 "$envf"
 
-  # Which tenants have a vault? Ask the config, same resolver the rest uses.
+  # Which tenants does the wiki serve? The preflight already asked the engine (the built
+  # engram-app, else engram_addons.py): a tenant with a vault while addons.wiki is not
+  # false. If that could not be read then (PyYAML was not installed yet), ask once more.
   local tenants
-  tenants="$(python3 - "$CLAUDE/engram.yaml" <<'PYT' 2>/dev/null || true
-import sys
-try:
-    import yaml; cfg = yaml.safe_load(open(sys.argv[1])) or {}
-except Exception:
-    sys.exit(0)
-for name, entry in (cfg.get("tenants") or {}).items():
-    if str((entry or {}).get("vault") or "").strip():
-        print(name)
-PYT
-)"
-  [[ -n "$tenants" ]] || { warn "no tenant has a 'vault:' configured — nothing to serve"; return; }
+  [[ -n "$WSEL_VIA" ]] || read_wiki_selection "$CLAUDE/engram.yaml" || true
+  tenants="$WSEL_TENANTS"
+  [[ -n "$tenants" ]] || { warn "the wiki is on for no tenant (no 'vault:' configured, or it is unreadable) — nothing to serve"; return; }
 
   # One SB_USER per tenant, generated once and preserved. Service name wiki-<t>.
   #
@@ -639,7 +1465,7 @@ sync_service_binaries(){
       # Already the installer-managed copy, or not ours to touch.
       [[ "$path" == "$CLAUDE/rust/engram-app" ]] && continue
       [[ -f "$path" ]] || continue
-      install -m 0755 "$REPO/target/release/engram-app" "$path" || continue
+      install -m 0755 "${RUST_OUT:-$REPO/target/release}/engram-app" "$path" || continue
       command -v restorecon >/dev/null && restorecon "$path" 2>/dev/null
       say "refreshed $path (run by $(basename "$unit"))"
       updated=1
@@ -649,28 +1475,53 @@ sync_service_binaries(){
   return 0
 }
 
-# Build the Rust API and command-line migration tools when Cargo is available.
-# Python services remain installed during the staged cutover, so a missing Rust
-# toolchain never turns an update into an outage.
-if command -v cargo >/dev/null; then
-  say "building Rust API and recall tools"
-  if (cd "$REPO" && cargo build --release -q -p engram-app --bins); then
-    mkdir -p "$CLAUDE/rust"
-    for rust_bin in engram-app engram-embed engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall engram-recall-hook engram-wiki-index; do
-      [[ -x "$REPO/target/release/$rust_bin" ]] && install -m 0755 "$REPO/target/release/$rust_bin" "$CLAUDE/rust/$rust_bin"
-    done
-    # Binaries retired with the Graphiti graph (1.5.0): drop copies left by older installs.
-    rm -f "$CLAUDE/rust/engram-graph-compat" "$CLAUDE/rust/engram-graph-sync" \
-          "$CLAUDE/rust/engram-graph-recall-eval" "$CLAUDE/rust/engram-tenant-migrate" \
-          "$CLAUDE/rust/engram-graph-facts" "$CLAUDE/rust/graph_recall_eval.json"
-    say "Rust executables installed into $CLAUDE/rust"
-    sync_service_binaries
-  else
-    warn "Rust build failed — retaining the installed Python services"
+# Warn (never fix) about an Atlas unit this install does not serve. The installer does not
+# build, place or restart Atlas: it is a hand-deployed service, and atlas_api.py serves only
+# the bundle of ITS OWN checkout (atlas/dist, whatever the unit's ENGRAM_UI_DIR says) and
+# loads the helpers it needs from $CLAUDE. A unit that runs an atlas_api.py from another
+# checkout keeps running that code; a checkout with no built bundle answers "UI not found".
+warn_atlas_units(){
+  local unit script real repo_atlas units=""
+  local sysdir="${ENGRAM_SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}"
+  repo_atlas="$(readlink -f -- "$REPO/atlas" 2>/dev/null || printf '%s' "$REPO/atlas")"
+  for unit in "$sysdir"/engram-*.service "$HOME/.config/systemd/user"/engram-*.service; do
+    [[ -f "$unit" ]] || continue
+    script="$(grep -h '^ExecStart=' "$unit" 2>/dev/null | grep -oE '[^[:space:]=]*atlas_api\.py' | head -n1 || true)"
+    [[ -n "$script" ]] || continue
+    units="$units $(basename "$unit")"
+    real="$(readlink -f -- "$script" 2>/dev/null || printf '%s' "$script")"
+    if [[ "$real" != "$repo_atlas"/* ]]; then
+      warn "$(basename "$unit") runs $script, which is outside $REPO/atlas/. Atlas keeps running that checkout's code and bundle, not this one's. To serve this install: repoint ExecStart at $REPO/atlas/atlas_api.py (keep its ENGRAM_BIN and ENGRAM_GRAPH lines), build the bundle (cd $REPO/atlas && npm ci && npm run build), then systemctl daemon-reload && systemctl restart $(basename "$unit"). The installer does not do this for you."
+    fi
+  done
+  if [[ -n "$units" && ! -f "$REPO/atlas/dist/index.html" ]]; then
+    warn "$REPO/atlas/dist/index.html is missing, so an Atlas run from this checkout answers 'UI not found' (unit:${units}). Build it: cd $REPO/atlas && npm ci && npm run build, then restart the unit."
   fi
-else
-  warn "cargo not found — Rust API not installed; install Rust and re-run this installer"
+  return 0
+}
+
+# Install the Rust API and command-line migration tools built above. A failed build
+# stopped the install (or, under best-effort, left the installed binaries alone), and a
+# missing cargo is only a warning: the Python services stay installed during the staged
+# cutover, so a missing Rust toolchain never turns an update into an outage.
+if [[ "$RUST_BUILT" == 1 ]]; then
+  mkdir -p "$CLAUDE/rust"
+  for rust_bin in engram-app engram-embed engram-graph-copy engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall engram-recall-hook engram-wiki-index; do
+    # engram-embed only when THIS run built it: a target/release/engram-embed left by an
+    # earlier default-feature build is stale. An already-installed copy is never deleted.
+    [[ "$rust_bin" == engram-embed && "$EMBED_BUILT" != 1 ]] && continue
+    # engram-wiki-index only where the wiki is on, or a copy is already there (see wiki_binary_wanted)
+    [[ "$rust_bin" == engram-wiki-index ]] && ! wiki_binary_wanted && continue
+    [[ -x "$RUST_OUT/$rust_bin" ]] && install -m 0755 "$RUST_OUT/$rust_bin" "$CLAUDE/rust/$rust_bin"
+  done
+  # Binaries retired with the Graphiti graph (1.5.0): drop copies left by older installs.
+  rm -f "$CLAUDE/rust/engram-graph-compat" "$CLAUDE/rust/engram-graph-sync" \
+        "$CLAUDE/rust/engram-graph-recall-eval" "$CLAUDE/rust/engram-tenant-migrate" \
+        "$CLAUDE/rust/engram-graph-facts" "$CLAUDE/rust/graph_recall_eval.json"
+  say "Rust executables installed into $CLAUDE/rust"
+  sync_service_binaries
 fi
+warn_atlas_units
 
 # ---- engram.yaml ----
 if [[ -f "$CLAUDE/engram.yaml" ]]; then
@@ -678,27 +1529,41 @@ if [[ -f "$CLAUDE/engram.yaml" ]]; then
   # UPDATE aid: surface top-level config keys that exist in the shipped example but
   # NOT in the user's config, so they can opt into new features after an update.
   # (Non-destructive — we never edit their file; missing keys fall back to code defaults.)
-  NEWKEYS=""
+  # `addons` is deliberately NOT in the generic "copy the blocks you want" list: copying
+  # the example's addons.graph would override the operator's graph.backend (see
+  # note_addons_block_absent).
+  NEWKEYS=""; ADDONS_ABSENT=0
   for k in $(grep -oE '^[a-z_]+:' "$REPO/engram.yaml.example" | tr -d ':' | sort -u); do
-    grep -qE "^${k}:" "$CLAUDE/engram.yaml" || NEWKEYS="$NEWKEYS $k"
+    grep -qE "^${k}:" "$CLAUDE/engram.yaml" && continue
+    if [[ "$k" == addons ]]; then ADDONS_ABSENT=1; else NEWKEYS="$NEWKEYS $k"; fi
   done
   if [[ -n "$NEWKEYS" ]]; then
     warn "new config keys available since your engram.yaml was written:${NEWKEYS}"
     warn "  -> compare $REPO/engram.yaml.example and add the blocks you want (e.g. auto_curate, telegram)."
   fi
-  # The graph is a SQLite file (graph.backend: sqlite, the default). An install that
-  # still says `native` or `graphiti_compat` keeps loading, but its graph leg and its
-  # sync refuse to run until the old graph is copied once.
-  if grep -qE '^\s*backend:\s*(native|graphiti_compat)\s*$' "$CLAUDE/engram.yaml" 2>/dev/null \
-     && awk '/^graph:/{g=1;next} /^[^ #]/{g=0} g&&/backend:/{print}' "$CLAUDE/engram.yaml" | grep -qE 'native|graphiti_compat'; then
-    warn "engram.yaml still has graph.backend: native/graphiti_compat (removed in 1.5.0)"
-    warn "  -> run: $CLAUDE/rust/engram-graph-to-sqlite   then set graph.backend: sqlite"
-  fi
+  [[ "$ADDONS_ABSENT" == 1 ]] && note_addons_block_absent "$CLAUDE/engram.yaml"
+  # The graph is a SQLite file (the default). An install that still selects `native` or
+  # `graphiti_compat` keeps loading, but its graph leg and its sync refuse to run; what to
+  # do about it depends on which graph it holds (see warn_legacy_graph_backend).
+  warn_legacy_graph_backend "$CLAUDE/engram.yaml"
 else
   sed -e "s|^backend: .*|backend: $BACKEND|" \
       -e "s|^tier: .*|tier: $TIER|" \
       -e "s|host: \"http://localhost:11434\"|host: \"$OLLAMA_HOST\"|" \
       "$REPO/engram.yaml.example" > "$CLAUDE/engram.yaml"
+  # --graph-addon on a fresh install: rewrite the example's `addons:` / `graph: sqlite` line
+  # (the only place the installer ever writes the selection; an existing file is never edited).
+  if [[ -n "$GRAPH_ADDON_FLAG" && "$GRAPH_ADDON_FLAG" != sqlite ]]; then
+    if awk -v name="$GRAPH_ADDON_FLAG" '/^addons:/{ina=1; print; next} ina && /^[^[:space:]#]/{ina=0}
+         ina && !done && /^[[:space:]]+graph:[[:space:]]*sqlite[[:space:]]*(#.*)?$/{print "  graph: " name; done=1; next} {print}
+         END{exit done ? 0 : 1}' "$CLAUDE/engram.yaml" > "$CLAUDE/engram.yaml.tmp"; then
+      mv "$CLAUDE/engram.yaml.tmp" "$CLAUDE/engram.yaml"
+      say "engram.yaml: addons.graph: $GRAPH_ADDON_FLAG (--graph-addon)"
+    else
+      rm -f "$CLAUDE/engram.yaml.tmp" "$CLAUDE/engram.yaml"
+      echo "[engram] error: engram.yaml.example has no 'addons: / graph: sqlite' line to rewrite for --graph-addon" >&2; exit 1
+    fi
+  fi
   # Flip the optional vector store on only when --vector was chosen: rewrite the
   # FIRST `enabled:` line inside the vector_store: block (robust to spacing).
   if [[ "$WANT_VECTOR" == yes ]]; then
@@ -713,6 +1578,10 @@ fi
 # notably CLAUDE_MEMORY_SLUG (canonical store) and CLAUDE_MEMORY_USERNAME. We own
 # only the CLAUDE_MEMORY_REPO line: PRESERVE every other line, because a re-install
 # used to truncate the file (`>`) or delete it outright, silently dropping pins.
+# The only lines this installer writes are blank/comment lines it preserves and ONE
+# `export CLAUDE_MEMORY_REPO=<word>` assignment: the file stays inside the grammar the
+# Python/Rust pin parsers accept (CONFIG.md, "engram.env grammar"). --repo is checked
+# up front (see the storage prompts) so %q below never emits backslashes.
 ENVF="$CLAUDE/engram.env"
 PRESERVED_ENV="$(grep -vE '^[[:space:]]*export[[:space:]]+CLAUDE_MEMORY_REPO=' "$ENVF" 2>/dev/null || true)"
 if [[ "$STORAGE" == github && -n "$REPO_REMOTE" ]]; then
@@ -747,21 +1616,17 @@ if ! python3 -c "import yaml" 2>/dev/null; then
   say "installing pyyaml (engine dep)..."; python3 -m pip install --user -q pyyaml || warn "pip install pyyaml failed"
 fi
 
-# ---- retire the old engram-graph MCP (Graphiti, Python venv) ----
-# The graph is a SQLite file read by the Rust recall; the Python MCP server is gone.
-if command -v claude >/dev/null && claude mcp list 2>/dev/null | grep -q '^engram-graph'; then
-  if claude mcp get engram-graph 2>/dev/null | grep -q 'mg_mcp_server'; then
-    claude mcp remove --scope user engram-graph >/dev/null 2>&1 \
-      && say "removed the old engram-graph (Graphiti) MCP server" \
-      || warn "could not remove the old engram-graph MCP server (claude mcp remove engram-graph)"
-  fi
-fi
+# ---- the graph add-on: footprint (graphiti) or retire the Graphiti MCP (everything else) ----
+# graphiti: .env, venv (uv), Neo4j (compose), the engram-graph MCP server. Another known
+# add-on: the Python MCP server is gone (main's behaviour). Unknown selection: nothing.
+graph_addon_apply
 
 # Register Rust hybrid recall.
 # The INSTALLATION paths are pinned into the entry (this install's config, which the
 # server cannot otherwise know); the memory slug deliberately is NOT,
 # because it is per-project and the server resolves it from the session's directory.
 if command -v claude >/dev/null && [[ -x "$CLAUDE/rust/engram-mcp" ]]; then
+  claude_config_note
   if ! claude mcp list 2>/dev/null | grep -q '^engram-rust'; then
     claude mcp add --scope user engram-rust \
       -e "ENGRAM_BIN=$CLAUDE" -e "ENGRAM_CONFIG=$CLAUDE/engram.yaml" \
@@ -859,6 +1724,7 @@ if command -v jq >/dev/null; then
   fi
   say "hooks merged into settings.json"
 fi
+codex_register
 
 # ---- seed synthetic examples (only if store empty) ----
 # SLUG/STORE resolved above, before the vector rebuild that depends on them.
@@ -908,6 +1774,9 @@ PYT
     fi
     { echo "ENGRAM_BIN=$CLAUDE"; echo "ENGRAM_CONFIG=$CLAUDE/engram.yaml"; echo "ENGRAM_LOG_DIR=$CLAUDE/logs"; echo "CLAUDE_MEMORY_SLUG=$SLUG";
       [[ -n "$API_TENANT" ]] && echo "ENGRAM_TENANT=$API_TENANT";
+      if [[ "$GRAPH_SELECTED" == graphiti ]]; then
+        echo "ENGRAM_GRAPH=$CLAUDE/graph"; echo "ENGRAM_GRAPH_PYTHON=$CLAUDE/graph/venv/bin/python"
+      fi
       [[ -x "$CLAUDE/vector/venv/bin/python" ]] && echo "ENGRAM_VECTOR_PYTHON=$CLAUDE/vector/venv/bin/python"; } > "$DAEMON_ENV"
     if [[ -n "$PRESERVED" ]]; then
       printf '%s\n' "$PRESERVED" >> "$DAEMON_ENV"
@@ -928,7 +1797,7 @@ PYT
 DENV
     fi
     chmod 600 "$DAEMON_ENV"
-    sed "s|^ExecStart=.*|ExecStart=$(command -v python3) $CLAUDE/engram-daemon.py --once|" "$REPO/daemon/engram.service" > "$HOME/.config/systemd/user/engram.service"
+    sed "s|^ExecStart=.*|ExecStart=$PY $CLAUDE/engram-daemon.py --once|" "$REPO/daemon/engram.service" > "$HOME/.config/systemd/user/engram.service"
     sed "s|%h/.claude|$CLAUDE|g" "$REPO/daemon/engram-api.service" > "$HOME/.config/systemd/user/engram-api.service"
     cp "$REPO/daemon/engram.timer" "$HOME/.config/systemd/user/engram.timer"
     # Optional nightly Codex-gated curate+fixate APPLY (headless Claude). ExecStart is
@@ -943,9 +1812,21 @@ DENV
     elif [[ "${MEMORY_NIGHTLY_APPLY:-0}" == "1" ]]; then
       warn "MEMORY_NIGHTLY_APPLY=1 but nightly units missing from repo — NOT enabling"
     fi
-    if systemctl --user daemon-reload 2>/dev/null && systemctl --user enable --now engram.timer 2>/dev/null; then
-      say "systemd timer enabled (engram.timer); 'sudo loginctl enable-linger $USER' to run when logged out"
-      if [[ -x "$CLAUDE/rust/engram-app" ]]; then
+    # A host already running engram system-wide (engram-daemon.service --loop, plus
+    # its own engram-api) must not ALSO get the per-user timer and API: the timer's
+    # --once runs only ever lost the singleton lock (log noise every 30 min) and the
+    # user API competed for 127.0.0.1:8787. Leave them off, and switch off any a
+    # previous install enabled.
+    USER_UNITS=1
+    if systemctl is-enabled engram-daemon.service >/dev/null 2>&1; then
+      USER_UNITS=0
+      systemctl --user disable --now engram.timer engram-api.service >/dev/null 2>&1 || true
+      say "system-level engram-daemon.service is enabled — per-user engram.timer + engram-api left off"
+    fi
+    if systemctl --user daemon-reload 2>/dev/null \
+        && { (( USER_UNITS == 0 )) || systemctl --user enable --now engram.timer 2>/dev/null; }; then
+      (( USER_UNITS )) && say "systemd timer enabled (engram.timer); 'sudo loginctl enable-linger $USER' to run when logged out"
+      if (( USER_UNITS )) && [[ -x "$CLAUDE/rust/engram-app" ]]; then
         systemctl --user enable --now engram-api.service 2>/dev/null \
           && say "Rust API enabled on 127.0.0.1:8787" \
           || warn "could not enable engram-api.service"
@@ -983,6 +1864,10 @@ esac
 [[ "$WANT_WEB_AUTH" == "yes" ]] && provision_web_auth
 [[ "$WANT_SILVERBULLET" == "yes" ]] && provision_silverbullet
 
+# The wiki add-on, as the preflight read it (nothing was placed or removed on its account).
+if [[ -z "$WSEL_VIA" ]]; then say "wiki: not read (see the warning above)"
+elif [[ "$WSEL_ON" == 1 ]]; then say "wiki: on for $(wc -w <<<"$WSEL_TENANTS" | tr -d ' ') tenant(s): $WSEL_TENANTS"
+else say "wiki: off ($(wiki_why_off))"; fi
 say "done. Restart Claude Code so it loads the new commands + MCP server."
 say "To run engram AUTONOMOUSLY (unattended harvest/graduate/curate + Telegram approvals),"
 say "see AUTONOMY.md — set the backend, the auto_* flags in engram.yaml, and the Telegram token in $HOME/.config/engram/daemon.env."

@@ -2,9 +2,11 @@
 """engram-tui.py — the engram console. Browse, search, recall, inspect, edit.
 
 Replaces the old FastAPI+React GUI. Same seven views, no browser, no server, no
-dependencies: stdlib `curses`, the Rust `engram-recall` CLI for recall and the SQLite
-graph file (`index/graph.db`) read with stdlib `sqlite3`. Runs on system python3 — a venv is only needed for the things
-that genuinely need one (vector sync), which are subprocessed exactly as before.
+dependencies: stdlib `curses`, the Rust `engram-recall` CLI for recall and the Rust
+`engram-graph-query` binary (through engram_graph_query.py) for the graph views, so they
+show whichever graph add-on the install selects, scoped to this store's owner and slug.
+Runs on system python3 — a venv is only needed for the things that genuinely need one
+(vector sync), which are subprocessed exactly as before.
 
 Mutations are NOT reimplemented here: `s` and `d` shell out to save_memory.sh and
 delete_memory.sh, so the TUI goes through the same gates the CLI does and cannot
@@ -29,23 +31,54 @@ ENGRAM_BIN = Path(os.environ.get("ENGRAM_BIN", Path.home() / ".claude"))
 sys.path.insert(0, str(ENGRAM_BIN))
 try:
     import memory_ai
+    import engram_tenant  # pinned_slug: the one engram.env parser (installed beside this file)
 except Exception as e:                                   # pragma: no cover
     sys.exit(f"engram engine not importable from {ENGRAM_BIN}: {e}")
+# The graph views ask `engram-graph-query`; an install whose bin/ predates the helper
+# still runs every other view, and the graph rows say why they are empty.
+try:
+    import engram_graph_query as _gq
+except Exception as _gq_error:                           # pragma: no cover - the "unavailable" rows
+    _gq = None
+    _GQ_IMPORT_ERROR = str(_gq_error)
 
 TABS = ["Dashboard", "Memories", "Recall", "Vector", "Graph", "Skills", "Queues"]
 
 
+def _pinned_slug():
+    """The operator pin in engram.env, or None when there provably is none.
+
+    An engram_tenant.py that has `pinned_slug` is the one parser. One that predates it
+    (an install whose scripts are older than this TUI) cannot read the pin, and guessing
+    a store would show the wrong memories: with no engram.env, or no mention of the
+    name in it, there is nothing to honour and the TUI carries on; with a pin line it
+    stops with the fix instead of a traceback."""
+    reader = getattr(engram_tenant, "pinned_slug", None)
+    if reader is not None:
+        return reader(ENGRAM_BIN)
+    try:
+        raw = (ENGRAM_BIN / "engram.env").read_bytes()
+    except OSError:
+        return None                                      # no file: provably no pin
+    if b"CLAUDE_MEMORY_SLUG" not in raw:
+        return None                                      # nothing to honour
+    sys.exit("engram-tui: engram.env pins a store, but the engram_tenant.py in %s predates "
+             "this TUI and cannot read it. Re-run install.sh, or set CLAUDE_MEMORY_SLUG "
+             "for this run." % ENGRAM_BIN)
+
+
+_RESOLVED_SLUG = None        # set once by main(), before curses starts
+
+
 def resolve_slug() -> str:
-    """Which store: explicit env, then the operator pin in engram.env, then $HOME slugified."""
+    """Which store: explicit env, then the operator pin in engram.env, then $HOME slugified.
+    main() resolves it once before curses, so a stale engram_tenant exits with a message
+    on the plain terminal and the running TUI never re-reads (or crashes on) the pin."""
+    if _RESOLVED_SLUG:
+        return _RESOLVED_SLUG
     slug = os.environ.get("CLAUDE_MEMORY_SLUG", "")
     if not slug:
-        try:
-            for line in (ENGRAM_BIN / "engram.env").read_text().splitlines():
-                line = line.strip().removeprefix("export ").strip()
-                if line.startswith("CLAUDE_MEMORY_SLUG="):
-                    slug = line.split("=", 1)[1].strip().strip('"').strip("'")
-        except OSError:
-            pass
+        slug = _pinned_slug() or ""
     return slug or str(Path.home()).replace("/", "-")
 
 
@@ -63,14 +96,35 @@ def _recall(query: str, k: int) -> list[dict]:
     return json.loads(r.stdout).get("results", [])
 
 
-def _graph_rows(sql: str, params: tuple = ()) -> list[tuple]:
-    import sqlite3
-    db = Path(os.environ.get("ENGRAM_GRAPH_DB", ENGRAM_BIN / "index" / "graph.db"))
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-    try:
-        return [tuple(r) for r in con.execute(sql, params)]
-    finally:
-        con.close()
+# A hung backend holds the curses loop for this budget plus the helper's 2 s grace.
+GRAPH_TIMEOUT_MS = 3000
+
+
+def _graph_call(call: str, *args, **kwargs):
+    """One engram_graph_query verb for the active store, scoped by its owner and slug.
+    ENGRAM_TENANT, when set, is passed as the binary's cross-check (a one-store caller
+    only). Raises the helper's exceptions; callers turn them into a row."""
+    if _gq is None:
+        raise RuntimeError("engram_graph_query.py is not installed beside the TUI "
+                           f"({_GQ_IMPORT_ERROR}); run install.sh")
+    tenant = (os.environ.get("ENGRAM_TENANT") or "").strip() or None
+    return getattr(_gq, call)(*args, tenant=tenant, config=memory_ai.CONFIG_PATH,
+                              engram_bin=ENGRAM_BIN, timeout_ms=GRAPH_TIMEOUT_MS, **kwargs)
+
+
+def _oneline(message, limit: int = 160) -> str:
+    """One display line: whitespace collapsed, and a long message keeps its head and its
+    tail (the tail is usually the instruction: "re-run install.sh")."""
+    text = " ".join(str(message).split())
+    if len(text) <= limit:
+        return text
+    half = (limit - 1) // 2
+    return text[:half] + "…" + text[-half:]
+
+
+def _row_error(row: dict) -> str:
+    error = row.get("error") if isinstance(row.get("error"), dict) else {}
+    return str(error.get("message") or error.get("kind") or "the graph answered with an error")
 
 
 def _get(url: str, headers: dict | None = None, timeout: float = 3.0) -> dict:
@@ -185,15 +239,28 @@ def rows_vector(query: str = "") -> list[dict]:
              "file": r["file"]} for r in hits] or [{"label": f"(no vector hits: {query})"}]
 
 
+def _count(stats, key):
+    value = stats.get(key) if isinstance(stats, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"malformed counts from engram-graph-query ({key})")
+    return value
+
+
 def graph_stats() -> str:
+    slug = resolve_slug()
     try:
-        mem, facts, triples = _graph_rows(
-            "SELECT (SELECT COUNT(*) FROM memories), "
-            "(SELECT COUNT(*) FROM facts WHERE valid_until IS NULL), "
-            "(SELECT COUNT(*) FROM triples WHERE status = 'active' AND valid_until IS NULL)")[0]
-        return f"{mem} memories, {facts} facts, {triples} triples (SQLite graph)"
+        doc = _graph_call("stats", [slug])
+        row = _gq.rows_by_slug(doc).get(slug)
+        if row is None:
+            raise ValueError(f"engram-graph-query returned no row for '{slug}'")
+        if row.get("ok") is not True:
+            return f"unavailable ({_oneline(_row_error(row))})"
+        st = row.get("stats")
+        wide = ", tenant-wide" if doc.get("granularity") == "tenant" else ""
+        return (f"{_count(st, 'episodes')} memories, {_count(st, 'entities')} entities, "
+                f"{_count(st, 'facts')} facts ({doc.get('addon') or '?'} graph{wide})")
     except Exception as e:
-        return f"unavailable ({str(e)[:40]})"
+        return f"unavailable ({_oneline(e)})"
 
 
 def rows_graph(query: str = "") -> list[dict]:
@@ -201,16 +268,16 @@ def rows_graph(query: str = "") -> list[dict]:
         return [{"label": graph_stats()},
                 {"label": "press / and type an entity name to see its 1-hop facts"}]
     try:
-        e = query.lower()
-        rows = _graph_rows(
-            "SELECT relation, CASE WHEN subject_l = ?1 THEN object ELSE subject END, "
-            "subject || ' ' || relation || ' ' || object FROM triples "
-            "WHERE status = 'active' AND valid_until IS NULL AND (subject_l = ?1 OR object_l = ?1) "
-            "LIMIT 50", (e,))
+        row = _graph_call("neighbors", resolve_slug(), query, 50)
+        if row.get("ok") is not True:
+            return [{"label": f"graph unavailable: {_oneline(_row_error(row))}", "detail": _row_error(row)}]
+        edges = row.get("edges")
+        if not isinstance(edges, list):
+            raise ValueError("engram-graph-query returned no edge list")
     except Exception as err:
-        return [{"label": f"graph unavailable: {str(err)[:60]}"}]
-    return [{"label": f"{rel} -> {other}", "detail": fact or ""}
-            for rel, other, fact in rows] or [{"label": f"(no entity named {query})"}]
+        return [{"label": f"graph unavailable: {_oneline(err)}", "detail": str(err)}]
+    return [{"label": f"{e.get('rel', '')} -> {e.get('other', '')}", "detail": e.get("fact") or ""}
+            for e in edges if isinstance(e, dict)] or [{"label": f"(no entity named {query})"}]
 
 
 def rows_skills() -> list[dict]:
@@ -478,8 +545,10 @@ class App:
 
 
 def main():
+    global _RESOLVED_SLUG
     if "--help" in sys.argv or "-h" in sys.argv:
         sys.exit(__doc__)
+    _RESOLVED_SLUG = resolve_slug()          # before curses: a stale engram_tenant exits cleanly
     def _run(scr):
         curses.curs_set(0)
         App(scr).run()

@@ -2,13 +2,16 @@
 # memory_pipeline.sh — the unattended memory pipeline (stages ①→⑤), all local.
 #
 #   ①  memory_harvest.py        transcripts  -> .staging/ (quarantined candidates)
+#                               (+ --source codex: Codex CLI sessions, per-store)
 #   ②  memory_stage_apply.py    .staging/    -> recall (clean, user-direct only)
 #   ⑤  memory_skill_autoinstall.py  fixated memories -> installed skills
 #
 # Every stage is gated by memory_ai.yaml. `--apply` is passed to stages ②/⑤ but
-# they NO-OP the mutation unless their own `enabled:` switch is true — so while the
-# lights-out switches are off this run harvests + dry-runs the rest (safe to
-# schedule immediately). Gated overall by local_enabled. Appends to the fixation
+# graduation/quarantine (②) and skill install (⑤) NO-OP unless their own `enabled:`
+# switch is true — so while the lights-out switches are off this run harvests +
+# dry-runs the rest (safe to schedule immediately). The exception is TTL expiry in
+# stage ②: stale candidates move into .staging/.expired/ on --apply alone
+# (housekeeping, no `enabled:` needed; --dry never expires). Gated overall by local_enabled. Appends to the fixation
 # log so the SessionStart nudge can surface it.
 #
 # Usage:
@@ -44,6 +47,10 @@ log "pipeline start (apply='${APPLY:-dry}')"
 log "stage ① harvest"
 python3 "${HOME}/.claude/memory_harvest.py" >>"$PIPELOG" 2>&1 \
     || log "stage ① harvest errored (see pipeline.log)"
+# ①b Codex CLI sessions (a no-op unless harvest.codex.enabled). Each session is
+# staged into the store its working directory belongs to, not this one.
+python3 "${HOME}/.claude/memory_harvest.py" --source codex >>"$PIPELOG" 2>&1 \
+    || log "stage ①b codex harvest errored (see pipeline.log)"
 
 if (( HARVEST_ONLY )); then
     log "harvest-only — done"; exit 0
@@ -53,6 +60,22 @@ fi
 log "stage ②/④ graduate"
 python3 "${HOME}/.claude/memory_stage_apply.py" $APPLY >>"$PIPELOG" 2>&1 \
     || log "stage ②/④ graduate errored"
+# ...and every other store Codex harvest has staged into: stage-apply reads one
+# store, chosen by CLAUDE_MEMORY_SLUG (and ENGRAM_FORCE_SLUG, so the save_memory.sh it runs
+# writes into this store rather than the one an engram.env pin names). On a pinned install
+# harvest stages Codex sessions only into the pin, which the plain run above covers only if
+# the pin was EXPORTED: a bare `CLAUDE_MEMORY_SLUG=-pin` in engram.env is an unexported shell
+# variable here, so the stage-apply child never sees it and graduates the $HOME-derived store.
+# PLAIN_SLUG is therefore the store that child actually used (the exported value), not
+# memory_slug(); any Codex store other than it gets its own forced run.
+PLAIN_SLUG="$(bash -c 'printf %s "${CLAUDE_MEMORY_SLUG:-}"' 2>/dev/null)"
+PLAIN_SLUG="${PLAIN_SLUG:-$(printf '%s' "$HOME" | sed 's|/|-|g')}"
+while IFS= read -r codex_store; do
+    [[ -z "$codex_store" || "$codex_store" == "$PLAIN_SLUG" ]] && continue
+    log "stage ②/④ graduate ($codex_store, from codex)"
+    ENGRAM_FORCE_SLUG="$codex_store" CLAUDE_MEMORY_SLUG="$codex_store" python3 "${HOME}/.claude/memory_stage_apply.py" $APPLY \
+        >>"$PIPELOG" 2>&1 || log "stage ②/④ graduate errored ($codex_store)"
+done < <(python3 "${HOME}/.claude/memory_harvest.py" --codex-stores 2>/dev/null)
 
 # ⑤ Guarded skill auto-install (or dry-run if skill_autoinstall.enabled=false).
 log "stage ⑤ skill auto-install"

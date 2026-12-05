@@ -16,8 +16,15 @@ bad()  { printf '  ❌ %s\n' "$1"; fails=$((fails + 1)); }
 
 run_install() {   # run_install <home> <args...>
     local h="$1"; shift
-    HOME="$h" ENGRAM_CLAUDE_HOME="$h/.claude" \
-        "$REPO/install.sh" --no-graph --no-vector --daemon none "$@" >"$h/install.log" 2>&1
+    # --no-codex: install.sh wires the Codex CLI whenever one is on PATH, which
+    # would make this test drive a real `codex` on a developer box. CODEX_HOME is
+    # pinned into the sandbox too, since engram_codex.py prefers it over $HOME and
+    # an exported operator value would otherwise point at their live ~/.codex.
+    # ENGRAM_RUST_BUILD=skip: this test is about the store slug, and a real cargo build
+    # of the workspace here would be minutes of unrelated work (the build itself is
+    # covered by test_install_rust_build.sh).
+    HOME="$h" ENGRAM_CLAUDE_HOME="$h/.claude" CODEX_HOME="$h/.codex" ENGRAM_RUST_BUILD=skip \
+        "$REPO/install.sh" --no-graph --no-vector --no-codex --daemon none "$@" >"$h/install.log" 2>&1
 }
 
 # ── 1. a CLAUDE_MEMORY_SLUG pin survives a --storage github (re)install ────────
@@ -64,6 +71,23 @@ DEFAULT_SLUG="$(printf '%s' "$T3" | sed 's|/|-|g')"
 [[ -f "$T3/.claude/engram.env" ]] \
     && bad "local install with no pins should leave no engram.env" \
     || ok "no pins + local -> no engram.env left behind"
+
+# ── 4. what install.sh writes stays inside the engram.env grammar ─────────────
+# (CONFIG.md "engram.env grammar"): the pin and the repo line must both parse.
+if python3 - "$T/.claude/engram.env" "$REPO/bin" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+import engram_tenant as t
+pin, problem = t.parse_env_pin(open(sys.argv[1]).read())
+sys.exit(0 if (pin, problem) == ("-pinned-store", None) else 1)
+PY
+then ok "written engram.env parses under the pin grammar, pin intact"
+else bad "written engram.env is outside the pin grammar (or lost the pin)"; cat "$T/.claude/engram.env"; fi
+T4="$(mktemp -d)"; trap 'rm -rf "$T" "$T2" "$T3" "$T4"' EXIT
+if run_install "$T4" --backend claude --storage github --repo 'owner/na me' --yes; then
+    bad "--repo with a space should be refused"
+else ok "--repo outside [A-Za-z0-9._/:@+-] is refused (never written to engram.env)"; fi
+[[ -f "$T4/.claude/engram.env" ]] && bad "refused --repo still wrote engram.env" || true
 
 echo "── test_install_store_slug: $([[ $fails -eq 0 ]] && echo PASS || echo "FAIL ($fails)") ──"
 exit $((fails > 0))

@@ -14,16 +14,22 @@ daemon nudges and prepares; a human approves mutations. Apply-gates ship OFF.
 
 Tasks + default intervals (s), override via engram.yaml `daemon.intervals`:
   health      300     backend (ollama|claude) + Qdrant reachability -> log
-  graph       1800    engram-native-graph-sync  (new memories -> the SQLite graph)
+  graph       1800    addons.graph = sqlite:   engram-native-graph-sync (new memories -> the SQLite graph)
+                      addons.graph = graphiti: graph_sync.py --insert in the add-on venv (new memories -> Neo4j)
   maintenance 21600   memory_fixate_cron.sh || memory_pipeline.sh  (light pass + pipeline, gated)
+  logs        79200   rotate ~/.claude/logs/*.log over logs.max_mb (8) into .N.gz, keep logs.keep (3)
+  export      79200   graphiti only: graph_sync.py --export --verify (round-trip drift report); skipped otherwise
+  reconcile   79200   graphiti only: graph_sync.py --reconcile (superseded-fact report); skipped otherwise
 
 Paths are resolved from env (the installer / container set these):
   ENGRAM_BIN   engine dir (default ~/.claude)        ENGRAM_GRAPH_DB  graph file (default $ENGRAM_BIN/index/graph.db)
+  ENGRAM_GRAPH graphiti add-on dir (default $ENGRAM_BIN/graph)   ENGRAM_GRAPH_PYTHON  its interpreter (default venv/bin/python)
   ENGRAM_LOG_DIR (default ~/.claude/logs)
 """
 import fcntl
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -35,10 +41,15 @@ HERE = Path(__file__).resolve().parent
 HOME = Path.home()
 ENGRAM_BIN = Path(os.environ.get("ENGRAM_BIN", HOME / ".claude"))
 ENGRAM_VECTOR = Path(os.environ.get("ENGRAM_VECTOR", ENGRAM_BIN / "vector"))
+ENGRAM_GRAPH = Path(os.environ.get("ENGRAM_GRAPH", ENGRAM_BIN / "graph"))
 LOG_DIR = Path(os.environ.get("ENGRAM_LOG_DIR", HOME / ".claude" / "logs"))
 STATE = Path(os.environ.get("ENGRAM_DAEMON_STATE", LOG_DIR / "daemon_state.json"))
 
 sys.path.insert(0, str(ENGRAM_BIN))
+# engram_tenant sits beside the daemon once installed; from a source checkout it is in ../bin.
+sys.path.append(str(HERE.parent / "bin"))
+import engram_tenant  # noqa: E402  (pinned_slug: the engram.env parser harvest shares)
+import engram_addons  # noqa: E402  (graph selection: env > addons.graph > graph.backend > sqlite)
 try:
     import memory_ai
 except Exception:
@@ -53,9 +64,12 @@ except Exception:
 #   distill (LLM) is gated WEEKLY inside memory_fixate_cron.sh.
 DEFAULT_INTERVALS = {"health": 300, "approvals": 300, "harvest": 3600,
                      "graph": 1800, "vector": 1800, "wiki": 1800, "maintenance": 79200,
-                     "backup": 79200, "curate": 604800}
+                     "backup": 79200, "curate": 604800, "export": 79200, "reconcile": 79200,
+                     "logs": 79200}
 ORDER = ["health", "approvals", "harvest", "graph", "vector", "wiki", "maintenance",
-         "backup", "curate"]
+         "backup", "curate", "export", "reconcile", "logs"]
+# engram-wiki-index's exit code for "the wiki is off for this tenant" (Tenant::wiki_gate).
+WIKI_REFUSED = 4
 
 
 def cfg():
@@ -71,15 +85,9 @@ def memory_slug() -> str:
     s = (os.environ.get("CLAUDE_MEMORY_SLUG") or "").strip()
     if s:
         return s
-    try:
-        for line in (ENGRAM_BIN / "engram.env").read_text().splitlines():
-            line = line.strip().removeprefix("export ").strip()
-            if line.startswith("CLAUDE_MEMORY_SLUG="):
-                v = line.split("=", 1)[1].strip().strip('"').strip("'")
-                if v:
-                    return v
-    except Exception:
-        pass
+    pin = engram_tenant.pinned_slug(ENGRAM_BIN)
+    if pin:
+        return pin
     return str(HOME).replace("/", "-")
 
 
@@ -127,15 +135,23 @@ def _scoped(argv: list, tenant, slug: str) -> list:
     return argv
 
 
-def _per_tenant(label: str, run_one) -> bool:
+def _per_tenant(label: str, run_one, once_per_tenant: bool = False) -> bool:
     """Run `run_one(tenant, slug)` for every identity, isolating failures.
+
+    With `once_per_tenant`, a tenant that declares several stores is visited once (its
+    first slug): for work whose scope is the tenant's GROUP, not one store.
 
     One tenant's unreachable backend must not stop the others — the whole point
     of separate identities is that they are independent, and a shared failure
     mode would undo that at the orchestration layer.
     """
     results = []
+    seen = set()
     for tenant, slug in tenants():
+        if once_per_tenant and tenant is not None:
+            if tenant in seen:
+                continue
+            seen.add(tenant)
         try:
             results.append(bool(run_one(tenant, slug)))
         except Exception as error:
@@ -150,11 +166,13 @@ def graph_backend() -> str:
     ENGRAM_GRAPH_BACKEND was honoured only on the read side, so exporting it moved
     recall to one index while this daemon kept writing to the other. And a config
     with no `graph:` block defaults to sqlite here, matching engram-config.
+
+    Precedence is ENGRAM_GRAPH_BACKEND, then `addons.graph`, then `graph.backend`
+    (engram_addons.graph_raw, pinned to the Rust resolver by a shared fixture). The
+    RAW value comes back, aliases unresolved: no alias maps to sqlite, so comparing
+    it with "sqlite" is exact.
     """
-    env = (os.environ.get("ENGRAM_GRAPH_BACKEND") or "").strip()
-    if env:
-        return env
-    return ((cfg().get("graph", {}) or {}).get("backend") or "sqlite").strip()
+    return engram_addons.graph_raw(cfg(), os.environ)
 
 
 def rust_embedding_supported() -> bool:
@@ -252,7 +270,11 @@ def _task_timeout():
     return t if t > 0 else None
 
 
-def _run(cmd, timeout="task") -> int:
+def _run(cmd, timeout="task", output=None, errors=None) -> int:
+    """Run a child, logging its stdout. A caller that acts on what the child printed
+    passes a list as `output` and gets the stdout appended to it, and one that needs
+    the reason for a refusal passes `errors` for the stderr. Kept on this one
+    primitive so a test that fakes `_run` fakes every child process."""
     if timeout == "task":
         timeout = _task_timeout()
     log("run: " + " ".join(str(c) for c in cmd))
@@ -262,6 +284,10 @@ def _run(cmd, timeout="task") -> int:
             log(r.stdout.strip()[-2000:])
         if r.returncode:
             log(f"  exit {r.returncode}: {(r.stderr or '')[-500:]}")
+        if output is not None:
+            output.append(r.stdout or "")
+        if errors is not None:
+            errors.append(r.stderr or "")
         return r.returncode
     except Exception as e:
         log(f"  ERROR: {e}")
@@ -273,6 +299,25 @@ def _neo4j_uri() -> str:
     return (os.environ.get("NEO4J_URI")
             or (cfg().get("graph", {}) or {}).get("neo4j_uri")
             or "bolt://127.0.0.1:7687")
+
+def _neo4j_up() -> bool:
+    """TCP reachability of the Neo4j the graphiti add-on uses (see _neo4j_uri)."""
+    p = urlparse(_neo4j_uri())
+    try:
+        with socket.create_connection((p.hostname or "127.0.0.1", p.port or 7687), timeout=3):
+            return True
+    except Exception:
+        return False
+
+def _graph_python():
+    """The graphiti add-on's interpreter, or None when it is not there.
+
+    ENGRAM_GRAPH_PYTHON when set, else <ENGRAM_GRAPH>/venv/bin/python. There is no
+    fallback: sys.executable has no graphiti, so using it only moves the failure into
+    an ImportError inside the child, after the extraction has been paid for.
+    """
+    py = os.environ.get("ENGRAM_GRAPH_PYTHON") or str(ENGRAM_GRAPH / "venv" / "bin" / "python")
+    return py if Path(py).is_file() and os.access(py, os.X_OK) else None
 
 def _vector_enabled() -> bool:
     return bool(memory_ai and memory_ai.vector_enabled(cfg()))
@@ -310,6 +355,18 @@ def task_health():
     except Exception as e:
         h = {"error": str(e)}
     h["graph"] = graph_backend()
+    graph_error = engram_addons.config_error(cfg())
+    if graph_error:
+        h["graph_error"] = graph_error
+    if _graphiti_selected():
+        h["neo4j"] = _neo4j_up()
+    # The wiki's state is reported here, so a permanent-off problem (task_wiki returns
+    # None for it) stays visible every 300 s without failing a task.
+    h["wiki"] = {"mode": engram_addons.wiki_raw(cfg()),
+                 "tenants": len(engram_addons.wiki_tenants(cfg()))}
+    wiki_problem = engram_addons.wiki_problem(cfg())
+    if wiki_problem:
+        h["wiki_problem"] = wiki_problem
     if _vector_enabled():
         h["qdrant"] = _qdrant_up()
     log(f"health: {json.dumps(h)}")
@@ -319,11 +376,58 @@ def _graph_sync_limit() -> int:
     return n if n > 0 else 1_000_000
 
 
+def _graphiti_selected() -> bool:
+    """True when the config (as Rust would load it) selects the graphiti add-on."""
+    return (engram_addons.config_error(cfg()) is None
+            and engram_addons.graph_addon(cfg(), os.environ) == "graphiti")
+
+
+def _neo4j_selected() -> bool:
+    """True when the config (as Rust would load it) selects the native neo4j add-on."""
+    return (engram_addons.config_error(cfg()) is None
+            and engram_addons.graph_addon(cfg(), os.environ) == "neo4j")
+
+
+def _graphiti_sync_limit() -> int:
+    """daemon.graph_sync_limit when positive, else 25 (unlike the SQLite sync, which
+    takes every pending memory when it is unset).
+
+    graph_sync extracts EVERY pending memory before its insert child writes anything,
+    so a run killed by daemon.task_timeout_seconds during extraction commits nothing.
+    Seven consecutive nights were lost that way with the graph frozen at its bootstrap
+    size. The insert commits per memory, so a bounded batch costs at most the memory
+    in flight, and the backlog drains a batch per run.
+    """
+    n = int(((cfg().get("daemon") or {}).get("graph_sync_limit")) or 0)
+    return n if n > 0 else 25
+
+
+def _graphiti_footprint():
+    """The add-on interpreter when graph_sync.py and the venv are both installed, else
+    None after one log line. The daemon's own text: this path does not depend on the Rust
+    `graphiti` feature, and it never falls back to sqlite or sys.executable."""
+    py = _graph_python()
+    if py is not None and (ENGRAM_GRAPH / "graph_sync.py").is_file():
+        return py
+    log("graph: addons.graph selects graphiti, but its Python footprint is not installed "
+        "here (%s, %s); run install.sh"
+        % (ENGRAM_GRAPH / "venv", ENGRAM_GRAPH / "graph_sync.py"))
+    return None
+
+
 def task_graph():
-    backend = graph_backend()
-    if backend != "sqlite":
-        log("graph: graph.backend: %s was removed in 1.5.0. Copy the graph once with "
-            "engram-graph-to-sqlite, then set graph.backend: sqlite" % backend)
+    # Source-aware, the same wording as the Rust graph leg (engram_addons.graph_refusal):
+    # `native` keeps the copy-tool advice. A malformed `addons:` block (which Rust refuses
+    # to load) is refused the same way instead of reading as "unset" and running the
+    # sqlite sync: graph_addon is only asked once config_error is clear.
+    if _graphiti_selected():
+        return _task_graph_graphiti()
+    # neo4j is written by the same Rust sync as sqlite. Whether this engram was built with
+    # the add-on only the binary knows: a build without it refuses with the not-built
+    # hint (GraphClient::connect_selected), which the run logs.
+    refusal = None if _neo4j_selected() else engram_addons.graph_refusal(cfg(), os.environ)
+    if refusal:
+        log("graph: %s" % refusal)
         return False
     # --limit: daemon.graph_sync_limit, 0 (the default since 1.9.0) = every pending memory. The
     # native sync commits per memory, so a run cut short costs only the memory in flight. A
@@ -336,6 +440,103 @@ def task_graph():
     log("graph: the Rust sync cannot serve this config (embeddings: %s, reasoning: %s) — "
         "SKIPPING" % (rust_embedding_supported(), rust_reasoning_supported()))
     return False
+
+
+def _task_graph_graphiti():
+    """addons.graph = graphiti: the Python writer (graph/graph_sync.py) in the add-on venv.
+
+    engram-native-graph-sync is never run here: it writes the SQLite graph, which nothing
+    reads under this selection.
+    """
+    if _graphiti_footprint() is None:
+        return False
+    if not _neo4j_up():
+        log("graph: Neo4j down — skipping insert")
+        return False
+    # Per tenant, like the vector task: graph_sync reads ONE store and inserts into ONE
+    # Graphiti group, so a single pass would index whichever store the environment
+    # happened to name and leave the others unsynced.
+    return _per_tenant("graph", _graph_sync_store)
+
+
+# graph_sync only inserts NEW memories; an edited one is reported and left alone, so the
+# graph would keep serving its old content indefinitely (the banner repeating every
+# cycle with nobody to act on it).
+GRAPH_CHANGED_RE = re.compile(r"^\[sync\] \d+ changed memory", re.MULTILINE)
+
+
+def _graph_sync_store(tenant, slug) -> bool:
+    """Insert new memories for one store, and refresh the ones edited since they were
+    inserted: graph_maint drops their stale episodes (and backfills sync state for any
+    that are byte-identical, which silences a false banner), then a second insert
+    re-adds them with current content."""
+    py = _graph_python()
+    if py is None:
+        log("graph: the graph interpreter disappeared mid-run — skipping %s" % slug)
+        return False
+    sync = _scoped([py, str(ENGRAM_GRAPH / "graph_sync.py"), "--insert"],
+                   tenant, slug) + ["--limit", str(_graphiti_sync_limit())]
+    out = []
+    rc = _run(sync, output=out)
+    if rc == 0 and GRAPH_CHANGED_RE.search("".join(out)):
+        refresh = _scoped([py, str(ENGRAM_GRAPH / "graph_maint.py"),
+                           "--refresh-changed", "--apply"], tenant, slug)
+        if _run(refresh) == 0:
+            rc = _run(sync)
+    return rc == 0
+
+
+def _graphiti_maintenance(label: str, *graph_sync_args: str):
+    """Run one `graph_sync.py` maintenance pass per tenant, or skip it.
+
+    Only meaningful when the add-on is graphiti: under any other selection there is
+    nothing to export from or reconcile against, so the task is a PERMANENT skip (None,
+    stamped, silent), not a failure to retry every tick. Under graphiti a missing
+    footprint or a down Neo4j defers (False), exactly like task_graph.
+    """
+    if not _graphiti_selected():
+        return None
+    py = _graphiti_footprint()
+    if py is None:
+        return False
+    if not _neo4j_up():
+        log("%s: Neo4j down — skipping" % label)
+        return False
+    # Once per TENANT, not per store: both children operate on the tenant's whole
+    # Graphiti group (export writes every episode of the group into a per-tenant dir,
+    # reconcile reads the group), so one pass per slug would repeat the same work.
+    # The pass carries the tenant's first slug; export's --verify compares the group
+    # with the union of all the tenant's stores (graph_maint.group_store_dirs), so the
+    # slug does not narrow it. An unscoped pass would operate on whichever store the
+    # environment names and report success for the rest.
+    return _per_tenant(label, lambda tenant, slug: _run(_scoped(
+        [py, str(ENGRAM_GRAPH / "graph_sync.py")], tenant, slug)
+        + list(graph_sync_args)) == 0, once_per_tenant=True)
+
+
+def _graphiti_export_enabled() -> bool:
+    """daemon.graphiti_export, off unless the operator wrote a literal `true`.
+
+    Export writes a verbatim copy of every memory of the tenant's group into a git repo
+    under <graph>/export/<tenant>/, so only an explicit opt-in turns it on: anything
+    else (unset, false, a quoted "true", a number) stays off."""
+    return (cfg().get("daemon") or {}).get("graphiti_export") is True
+
+
+def task_export():
+    if not _graphiti_selected():
+        return None   # not the graphiti add-on: nothing to export (see _graphiti_maintenance)
+    if not _graphiti_export_enabled():
+        # A PERMANENT skip (None is stamped), never a failure; spawns no child and
+        # creates no directory or git repo.
+        log("export: graphiti export is off; set daemon.graphiti_export: true to enable")
+        return None
+    return _graphiti_maintenance("export", "--export", "--verify")
+
+
+def task_reconcile():
+    return _graphiti_maintenance("reconcile", "--reconcile")
+
 
 def task_vector():
     if not _vector_enabled():
@@ -350,36 +551,68 @@ def task_vector():
     return _run([_vector_python(), str(ENGRAM_VECTOR / "vector_sync.py"), "--insert"]) == 0
 
 def task_wiki():
-    """Index each tenant's Obsidian vault.
+    """Index each wiki-on tenant's Obsidian vault.
 
-    Per TENANT, not per store: a vault belongs to an identity, and several of a
-    tenant's memory stores would otherwise each trigger a full re-walk of the
-    same vault. Tenants with no `vault:` are skipped silently — that is the
-    normal state for an identity that only keeps memories.
+    Follows `addons.wiki` through engram_addons, the Python reader pinned to the Rust
+    resolver by a shared fixture: the task spawns the indexer only for the tenants it
+    says are on (a mode that is not off AND a non-blank `vault:`). Per TENANT, not per
+    store: a vault belongs to an identity, and several of a tenant's memory stores would
+    otherwise each trigger a full re-walk of the same vault.
 
-    Needs the Rust indexer; there is no Python wiki path, so when the binary is
-    absent or the provider is one it cannot serve, this is a no-op rather than a
-    fallback to something that would write a different index.
+    Return values (tick() stamps anything but False):
+      * None is a PERMANENT skip, retried at the next 1800 s interval and never listed
+        as failed: an unrecognised mode, `false`, no tenant with a vault, the vectors
+        off, or an embedding provider the Rust indexer cannot serve. A problem is logged
+        once per run and is also in task_health ("wiki_problem").
+      * False is a deferral or a failure: a config that does not load, a missing
+        indexer, Qdrant down, a child that failed, or a child that refused (exit 4: the
+        two parsers disagree, or the config changed during the pass).
+
+    Needs the Rust indexer; there is no Python wiki path, so a provider it cannot serve
+    is a no-op rather than a fallback to something that would write a different index.
     """
-    if not _vector_enabled():
-        return
+    config = cfg()
+    error = engram_addons.config_error(config)
+    if error:
+        # As task_graph: nothing Rust runs would honour this file.
+        log("wiki: %s" % error)
+        return False
+    mode = engram_addons.wiki_mode(config)
+    if mode is None:
+        log("wiki: %s" % engram_addons.wiki_problem(config))
+        return None
+    if mode == "false":
+        vaults = engram_addons.wiki_vaults(config)
+        if vaults:
+            log("wiki: off by addons.wiki: false; %d vault(s) are not indexed" % len(vaults))
+        return None
+    names = engram_addons.wiki_tenants(config)
+    if not names:
+        if mode == "true":
+            log("wiki: %s" % engram_addons.wiki_problem(config))
+        return None
+    if not _vector_enabled() or not rust_embedding_supported():
+        return None
     rust_wiki = _rust("engram-wiki-index")
-    if not rust_wiki or not rust_embedding_supported():
-        return
+    if not rust_wiki:
+        log("wiki: the wiki is on for %d tenant(s) but engram-wiki-index is not installed "
+            "(%s); run install.sh" % (len(names), ENGRAM_BIN / "rust" / "engram-wiki-index"))
+        return False
     if not _qdrant_up():
         log("wiki: Qdrant down — skipping")
         return False
-    config = cfg()
-    declared = (config.get("tenants") or {}) if isinstance(config, dict) else {}
-    vaulted = [name for name in sorted(declared)
-               if ((declared[name] or {}).get("vault") or "").strip()]
-    if not vaulted:
-        return
     results = []
-    for name in vaulted:
+    for name in names:
         try:
-            results.append(_run([str(rust_wiki), "--config", str(ENGRAM_CONFIG),
-                                 "--tenant", name]) == 0)
+            errors = []
+            code = _run([str(rust_wiki), "--config", str(ENGRAM_CONFIG),
+                         "--tenant", name], errors=errors)
+            if code == WIKI_REFUSED:
+                # The daemon spawns only tenants it read as on, so a refusal is a
+                # parser disagreement or a config edited mid-pass: a failure, never a skip.
+                log("wiki: engram-wiki-index refused %s, which the daemon read as on: %s"
+                    % (name, "".join(errors).strip() or "no reason given"))
+            results.append(code == 0)
         except Exception as error:
             log("wiki: %s failed: %s" % (name, error))
             results.append(False)
@@ -505,10 +738,47 @@ def task_approvals():
         return
     _run([sys.executable, str(gate), "--poll"], timeout=60)
 
+# Plain-text logs in LOG_DIR (daemon.log, pipeline.log, codex-advisor.log, ...)
+# were append-only forever — daemon.log alone reached 13 MB, and the Telegram
+# gate re-reads all of pipeline.log on every activity check. Every writer opens
+# in append mode per write, so renaming a log away is safe: the next write
+# simply creates a fresh file. (llm_events.jsonl rotates itself.)
+LOG_ROTATE_DEFAULTS = {"max_mb": 8, "keep": 3}
+
+def rotate_log(path: Path, keep: int):
+    """path -> path.1.gz, shifting older generations up and dropping the oldest."""
+    import gzip
+    import shutil
+    path.with_name(f"{path.name}.{keep}.gz").unlink(missing_ok=True)
+    for n in range(keep - 1, 0, -1):
+        older = path.with_name(f"{path.name}.{n}.gz")
+        if older.exists():
+            older.replace(path.with_name(f"{path.name}.{n + 1}.gz"))
+    staged = path.with_name(f"{path.name}.1")
+    path.replace(staged)                      # atomic: writers reopen a new file
+    with open(staged, "rb") as src, gzip.open(f"{staged}.gz", "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    staged.unlink()
+
+def task_logs():
+    conf = {**LOG_ROTATE_DEFAULTS, **((cfg().get("logs") or {}))}
+    limit = float(conf["max_mb"]) * 1024 * 1024
+    keep = max(1, int(conf["keep"]))
+    for path in sorted(LOG_DIR.glob("*.log")):
+        try:
+            size = path.stat().st_size
+            if size > limit:
+                rotate_log(path, keep)
+                log(f"logs: rotated {path.name} ({size / 1048576:.1f} MB, keeping {keep})")
+        except OSError as error:
+            log(f"logs: could not rotate {path.name}: {error}")
+    return True
+
 TASKS = {"health": task_health, "approvals": task_approvals, "harvest": task_harvest,
          "graph": task_graph, "vector": task_vector, "wiki": task_wiki,
          "backup": task_backup, "maintenance": task_maintenance,
-         "curate": task_curate}
+         "curate": task_curate, "export": task_export, "reconcile": task_reconcile,
+         "logs": task_logs}
 
 
 def tick(force=None):
