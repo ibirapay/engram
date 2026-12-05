@@ -26,7 +26,7 @@ FAILURES = []
 # The fields AddonsPage / AddonCard read, per row and in the config block.
 ROW_FIELDS = {"kind", "name", "summary", "contract_version", "capabilities", "services",
               "install_deps", "feature", "compiled", "aliases", "selected"}
-CONFIG_FIELDS = {"path", "loaded", "error", "graph", "wiki", "unknown_keys"}
+CONFIG_FIELDS = {"path", "loaded", "error", "graph", "wiki", "unknown_keys", "sync"}
 
 REPORT = {
     "registry_version": 1,

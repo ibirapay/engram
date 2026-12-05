@@ -10,6 +10,8 @@ Covers:
   * fixture parity of graph_raw / graph_addon / graph_source;
   * fixture parity of the wiki mode (`wiki_modes`, `wiki_cases`): the word table, the
     canonical `raw`, the source, the tenants the wiki is on for and the problem text;
+  * fixture parity of the store-sync mode (`sync_modes`, `sync_cases`): the word table, the
+    canonical `raw`, the source and the problem text;
   * the operator hint for a selection this install cannot run (graph_refusal), which
     is source-aware and never recommends engram-graph-to-sqlite for a Graphiti graph;
   * the daemon: graph_backend() honours addons.graph, task_graph() refuses a non-sqlite
@@ -211,6 +213,49 @@ def test_wiki_degenerate_configs():
     check("bool false", addons.wiki_raw({"addons": {"wiki": False}}), "false")
     check("mapping", addons.wiki_raw({"addons": {"wiki": {"a": 1}}}), "(a mapping)")
     check("list", addons.wiki_raw({"addons": {"wiki": [1]}}), "(a list)")
+
+
+def test_sync_word_table_matches_the_fixture():
+    modes = FIXTURE["sync_modes"]
+    check("sync modes", list(addons.SYNC_MODES), modes["names"])
+    check("sync default", addons.SYNC_DEFAULT, modes["default"])
+    table = {}
+    for canonical, words in modes["words"].items():
+        for word in words:
+            table[word] = canonical
+    check("sync words", addons.SYNC_WORDS, table)
+    for word, canonical in table.items():
+        for spelled in (word, "  " + word + "\t"):
+            cfg = {"addons": {"sync": spelled}}
+            check(f"sync word {spelled!r}", addons.sync_mode(cfg), canonical)
+            check(f"sync word {spelled!r} raw", addons.sync_raw(cfg), canonical)
+            check(f"sync word {spelled!r} enabled", addons.sync_enabled(cfg), canonical == "git")
+    for word in modes["rejected"]:
+        cfg = {"addons": {"sync": word}}
+        if word.strip():
+            check(f"sync rejected {word!r}", addons.sync_mode(cfg), None)
+            check(f"sync rejected {word!r} enabled", addons.sync_enabled(cfg), False)
+        else:
+            check(f"sync blank {word!r}", addons.sync_mode(cfg), "none")
+
+
+def test_sync_cases_match_the_fixture():
+    cases = FIXTURE["sync_cases"]
+    assert len(cases) >= 15, len(cases)
+    for case in cases:
+        name = case["name"]
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        check(f"{name}: loads", addons.config_error(cfg), None)
+        check(f"{name}: raw", addons.sync_raw(cfg), case["expected_raw"])
+        check(f"{name}: mode", addons.sync_mode(cfg), case["expected_mode"])
+        check(f"{name}: source", addons.sync_source(cfg), case["expected_source"])
+        check(f"{name}: problem", addons.sync_problem(cfg), case["expected_problem"])
+        check(f"{name}: enabled", addons.sync_enabled(cfg), case["expected_mode"] == "git")
+    # Nothing here raises, and nothing is on.
+    for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"sync": None}}):
+        check(f"sync degenerate {cfg!r}", (addons.sync_mode(cfg), addons.sync_enabled(cfg)), ("none", False))
+    # a config Rust would refuse is never "on"
+    check("sync on an unloadable config", addons.sync_enabled({"addons": {"graph": 3, "sync": "git"}}), False)
 
 
 def test_degenerate_configs_resolve_to_the_default():
@@ -599,6 +644,8 @@ def main():
     test_wiki_word_table_matches_the_fixture()
     test_wiki_cases_match_the_fixture()
     test_wiki_degenerate_configs()
+    test_sync_word_table_matches_the_fixture()
+    test_sync_cases_match_the_fixture()
     test_degenerate_configs_resolve_to_the_default()
     test_shipped_example_selects_sqlite()
     test_refusal_wording_is_source_aware()
@@ -617,7 +664,7 @@ def main():
         for line in FAILURES:
             print("  " + line)
         sys.exit(1)
-    print("ok — engram_addons parity with the shared fixture (graph and wiki); the daemon and Atlas honour addons.graph")
+    print("ok — engram_addons parity with the shared fixture (graph, wiki and sync); the daemon and Atlas honour addons.graph")
 
 
 if __name__ == "__main__":

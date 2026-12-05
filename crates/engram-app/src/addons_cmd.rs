@@ -6,7 +6,7 @@
 //! invalid (the failure is part of the report, not an error of the command).
 
 use engram_addons::{ADDONS, AddonDescriptor, AddonKind, GraphAddon, REGISTRY_VERSION};
-use engram_config::{Config, GraphSelection, GraphSource, WikiSource};
+use engram_config::{Config, GraphSelection, GraphSource, SyncSource, WikiSource};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -25,7 +25,8 @@ pub struct AddonRow {
     pub descriptor: &'static AddonDescriptor,
     /// When a config loaded: `true`/`false` on graph rows, on the wiki row (the wiki
     /// is on for at least one tenant), on llm rows (the top-level `backend:` names it)
-    /// and on the vector row (`vector_store.enabled`). `null` otherwise, and on the
+    /// and on the vector row (`vector_store.enabled`), and on the sync row (`addons.sync`
+    /// is `git`). `null` otherwise, and on the
     /// kinds with no selection key (embed, agent).
     pub selected: Option<bool>,
 }
@@ -41,6 +42,21 @@ pub struct ConfigReport {
     pub wiki: Option<WikiReport>,
     /// Keys under `addons:` this binary does not know.
     pub unknown_keys: Vec<String>,
+    /// `null` when no config loaded.
+    pub sync: Option<SyncReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyncReport {
+    /// `none` or `git`; `null` for a value that is not a mode (sync is then off and
+    /// `problem` says why).
+    pub mode: Option<&'static str>,
+    /// The canonical word whenever the value is recognised, else the trimmed text.
+    pub raw: String,
+    /// `addons` (a value was written) or `default`.
+    pub source: &'static str,
+    /// Why sync cannot do what `addons.sync` asks; `null` when nothing is wrong.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,18 +117,20 @@ pub fn addons_report(config_path: &Path) -> AddonsReport {
 /// environment.
 pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport {
     let loaded = Config::load(config_path);
-    let (graph, wiki, unknown_keys, error) = match &loaded {
+    let (graph, wiki, sync, unknown_keys, error) = match &loaded {
         Ok(config) => {
             let selection = config.graph_selection_from(env);
             (
                 Some(graph_report(config, &selection)),
                 Some(wiki_report(config)),
+                Some(sync_report(config)),
                 config.addons.unknown.clone(),
                 None,
             )
         }
-        Err(error) => (None, None, Vec::new(), Some(error.to_string())),
+        Err(error) => (None, None, None, Vec::new(), Some(error.to_string())),
     };
+    let sync_on = sync.as_ref().map(|report| report.mode == Some("git"));
     let selected_graph = graph
         .as_ref()
         .map(|report| report.addon.clone().unwrap_or_default());
@@ -134,6 +152,7 @@ pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport
                 (AddonKind::Wiki, _) => wiki_effective,
                 (AddonKind::Llm, _) => backend.as_deref().map(|name| descriptor.name == name),
                 (AddonKind::Vector, _) => vector_enabled,
+                (AddonKind::Sync, _) => sync_on.map(|on| on && descriptor.name == "git"),
                 _ => None,
             },
         })
@@ -148,6 +167,7 @@ pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport
             graph,
             wiki,
             unknown_keys,
+            sync,
         },
     }
 }
@@ -188,6 +208,19 @@ fn wiki_report(config: &Config) -> WikiReport {
         effective: !on.is_empty(),
         tenants,
         problem: config.wiki_problem(),
+    }
+}
+
+fn sync_report(config: &Config) -> SyncReport {
+    let selection = config.sync_selection();
+    SyncReport {
+        mode: selection.mode.as_ref().ok().map(|mode| mode.name()),
+        raw: selection.raw,
+        source: match selection.source {
+            SyncSource::Addons => "addons",
+            SyncSource::Default => "default",
+        },
+        problem: config.sync_problem(),
     }
 }
 
@@ -296,6 +329,14 @@ pub fn render_human(report: &AddonsReport) -> String {
         out.push_str(&wiki_line(wiki));
         out.push('\n');
         if let Some(problem) = &wiki.problem {
+            out.push_str(&format!("{problem}\n"));
+        }
+    }
+    // Said only when `addons.sync` says something, so a default install's table is
+    // exactly what it was.
+    if let Some(sync) = config.sync.as_ref().filter(|sync| sync.source != "default") {
+        out.push_str(&format!("sync: {} ({})\n", sync.raw, sync.source));
+        if let Some(problem) = &sync.problem {
             out.push_str(&format!("{problem}\n"));
         }
     }
@@ -561,6 +602,58 @@ mod tests {
         );
         assert!(render_human(&report).contains("unknown graph add-on 'kuzu'"));
         for p in [path, legacy, unknown] {
+            fs::remove_dir_all(p.parent().unwrap()).ok();
+        }
+    }
+
+    /// The sync row follows `addons.sync`: off by default, on for `git`, and a value
+    /// that is not a mode is reported without failing the load.
+    #[test]
+    fn the_sync_row_follows_addons_sync() {
+        let off = config("sync-off", "backend: ollama\n");
+        let report = addons_report_with(&off, None);
+        let json = json_of(&report);
+        assert_eq!(row(&json, "sync", "git")["selected"], false);
+        assert_eq!(row(&json, "sync", "git")["compiled"], true);
+        assert_eq!(
+            json["config"]["sync"],
+            serde_json::json!({"mode": "none", "raw": "none", "source": "default", "problem": null})
+        );
+        // a default install's table is unchanged: no sync line
+        assert!(!render_human(&report).contains("sync:"));
+
+        let on = config("sync-on", "backend: ollama\naddons: {sync: git}\n");
+        let report = addons_report_with(&on, None);
+        let json = json_of(&report);
+        assert_eq!(row(&json, "sync", "git")["selected"], true);
+        assert_eq!(json["config"]["sync"]["mode"], "git");
+        assert_eq!(json["config"]["unknown_keys"], serde_json::json!([]));
+        assert!(render_human(&report).contains("sync: git (addons)\n"));
+        let human_row = render_human(&report);
+        assert!(
+            human_row.lines().any(|line| line.starts_with("sync")
+                && line.contains("git")
+                && line.contains("yes")),
+            "{human_row}"
+        );
+
+        let bad = config("sync-bad", "backend: ollama\naddons: {sync: rsync}\n");
+        let report = addons_report_with(&bad, None);
+        let json = json_of(&report);
+        assert!(json["config"]["sync"]["mode"].is_null());
+        assert_eq!(row(&json, "sync", "git")["selected"], false);
+        assert!(json["config"]["loaded"].as_bool().unwrap());
+        let human = render_human(&report);
+        assert!(
+            human.contains("addons.sync: unrecognised value 'rsync' (use none or git)"),
+            "{human}"
+        );
+
+        let missing = std::env::temp_dir().join("engram-addons-cmd-absent/engram.yaml");
+        let json = json_of(&addons_report_with(&missing, None));
+        assert!(json["config"]["sync"].is_null());
+        assert!(row(&json, "sync", "git")["selected"].is_null());
+        for p in [off, on, bad] {
             fs::remove_dir_all(p.parent().unwrap()).ok();
         }
     }

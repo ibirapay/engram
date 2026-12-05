@@ -732,6 +732,7 @@ const ADDON_KINDS = [
   ["embed", "Embeddings", "A Cargo feature; the embedding provider itself is chosen by embed.provider."],
   ["llm", "Model backend", "Selected by the top-level backend: key."],
   ["agent", "Agent clients", "The agents engram wires its hooks and MCP into; there is no selection key."],
+  ["sync", "Store sync", "Off unless addons.sync: git (plus a sync: block with a remote)."],
 ];
 
 function addonState(addon) {
@@ -784,6 +785,7 @@ function AddonsPage() {
     {cfg && !cfg.loaded && <Notice>engram.yaml does not load ({cfg.path}): {cfg.error}. Nothing is marked as in use.</Notice>}
     {cfg?.graph && <Notice tone="info">Graph: {cfg.graph.addon || `unknown add-on "${cfg.graph.raw}"`} (set by {cfg.graph.source === "graph_backend" ? "graph.backend" : cfg.graph.source === "addons" ? "addons.graph" : cfg.graph.source === "env" ? "ENGRAM_GRAPH_BACKEND" : "the default"}){cfg.graph.ignored_graph_backend ? `; graph.backend: ${cfg.graph.ignored_graph_backend} is ignored` : ""}. Wiki: addons.wiki is {cfg.wiki?.raw ?? "unknown"}, {cfg.wiki?.effective ? `on for ${Object.values(cfg.wiki.tenants || {}).filter(Boolean).length} of ${Object.keys(cfg.wiki.tenants || {}).length} tenants` : "off"}{cfg.wiki?.problem ? `. ${cfg.wiki.problem}` : ""}.</Notice>}
     {cfg?.unknown_keys?.length > 0 && <Notice>Unknown keys under addons: {cfg.unknown_keys.join(", ")} (this build ignores them).</Notice>}
+    {cfg?.sync?.problem && <Notice>{cfg.sync.problem}</Notice>}
     {kinds.map(([kind, title, detail]) => {
       const rows = addons.filter(a => a.kind === kind);
       if (!rows.length) return null;
