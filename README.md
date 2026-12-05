@@ -377,7 +377,7 @@ See **[ARCHITECTURE.md](ARCHITECTURE.md)** for the full data flow and **[CONFIG.
 
 ## Requirements
 - `cargo` is required for the Rust API, hook, MCP, and indexer. `python3`, `jq`, `git`/`gh` remain required for the legacy lifecycle pipeline and optional sync.
-- Vector index (optional): Docker (Qdrant) + a Python venv (qdrant-client, mcp, fastembed) — `./install.sh --vector` builds it.
+- Vector index (optional): Docker (Qdrant) + a Python venv (qdrant-client, mcp, fastembed) — `./install.sh --vector` builds it. Or no Docker at all: `addons.vector: sqlite` keeps the index in a local SQLite file (`./install.sh --vector --vector-addon sqlite`; see CONFIG.md, "Vector add-ons").
 - A backend: a reachable Ollama, **or** the `claude` CLI + an Anthropic API key.
 
 ## Status

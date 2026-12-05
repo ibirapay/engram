@@ -137,12 +137,15 @@ What the daemon tasks do beyond the obvious:
   with `daemon.graphiti_export: true`, and writes a verbatim copy of the memories (see below). See
   "The graphiti add-on".
 
-## Vector store (Qdrant) — optional
-A semantic index over the `.md` store for dense recall + fast (ANN) dedup. **Off by
-default**; with it disabled or Qdrant unreachable, engram falls back to pure markdown.
-Enable with `./install.sh --vector` (which also flips `enabled: true` and registers the
-`engram-vector` MCP server). Embeddings reuse `engram_llm.embed()` (768-dim), so the
-vector space matches the graph.
+## Vector store — optional
+A semantic index over the `.md` store for dense recall (and, on Qdrant, fast ANN dedup).
+**Off by default**; with it disabled or its store unreachable, engram falls back to pure
+markdown. `vector_store.enabled` decides whether there is a vector leg at all, and
+`addons.vector` decides which store serves it: **Qdrant** (the default, a server) or the
+**embedded SQLite store** (a file, no service; see "Vector add-ons" below). Enable with
+`./install.sh --vector` (which also flips `enabled: true`; with Qdrant it registers the
+`engram-vector` MCP server and builds its venv). Embeddings reuse `engram_llm.embed()`
+(768-dim), so the vector space matches the graph.
 
 ```yaml
 vector_store:
@@ -164,6 +167,116 @@ The vector venv lives at `~/.claude/vector/venv`. Start the service with
 The vector recall/search MCP tools accept a `type` filter
 (`user|feedback|project|reference`) and, by default, scope results to the current
 store's `slug` (toggle below).
+
+`url`, `api_key`, `on_disk` and `timeout_seconds` (and the three environment overrides) are
+Qdrant's; `enabled`, `collection` / `wiki_collection` (they name the SQLite files too) and
+`recall.threshold` apply to both stores.
+
+### Vector add-ons
+
+```yaml
+addons:
+  vector: qdrant                 # qdrant (the default) | sqlite
+```
+
+| | `qdrant` | `sqlite` |
+|---|---|---|
+| What it is | a Qdrant server over HTTP (`vector_store.url`) | one SQLite file per tenant and corpus under `<engram home>/index/` |
+| Runs | `docker compose up -d` in `~/.claude/vector` (or a Qdrant you already have) | nothing: no service, no venv, no container |
+| Search | Qdrant's cosine index | brute-force cosine over f32 BLOBs, in the process |
+| Right for | a shared index, or many tens of thousands of points | what engram stores are: hundreds of memories per store, a wiki vault of a few thousand chunks |
+| Written by | the Rust indexers, or the Python `vector_sync.py` | the Rust indexers only (`engram-index`, `engram-wiki-index`; the daemon and the save hook run them) |
+| Needs | any embedding provider | an OpenAI-compatible embedding endpoint (`embed.url`), as the wiki always did |
+
+Absent, null or blank means `qdrant`: **an install that never writes the key changes nothing**.
+Names match exactly after trimming (no case folding), and there is no environment override. An
+unknown name loads, selects nothing, turns the vector leg off with a hint
+(`unknown vector add-on 'pgvector' (known: qdrant, sqlite); set addons.vector: sqlite or
+addons.vector: qdrant. The vector leg is off until then`) and is reported by `addons list`
+(`config.vector`); a non-string does not load, like `addons.graph`. `addons list` marks the
+selected vector row only while `vector_store.enabled` is on (with the leg off, nothing serves it,
+so both rows read `no`), and `config.vector` carries `addon`, `raw`, `source` (`addons` or
+`default`) and `enabled`.
+
+**Where the SQLite store lives.** `<engram home>/index/vector-<collection>.db`, where the
+collection is what Qdrant would call it: `engram_memory__<tenant>` / `engram_wiki__<tenant>` on a
+tenanted install, `engram_memory` / `engram_wiki` on an untenanted one, percent-encoded byte by
+byte (everything but `A-Z a-z 0-9 _ . ~ -` becomes `%XX`, so two collections never share a file).
+One file per tenant and corpus, not one for the install, because the collection name *is* the
+tenant boundary: reaching another identity's vectors means naming its file, never forgetting a
+filter, and each tenant keeps its own embedding dimension. The two corpora have different shapes
+and must not share a store, and forgetting a tenant's index is one `rm`. Nothing creates the file
+by reading it: a recall on a never-indexed install finds nothing and touches nothing; the first
+write makes the directory, the file, WAL mode and the schema.
+
+**What is in the file.** A `schema_version` table (a file written by a *newer* engram is refused,
+and never touched), a `meta` table (`corpus`, and `dim`, the vector dimension), and one table:
+`memory_points` (one row per `(slug, file)`, the same uuid5 id as Qdrant) or `wiki_chunks` (one row
+per chunk, keyed by `wiki_point_id`). Vectors are stored L2-normalised as little-endian f32 BLOBs,
+so a cosine is a dot product, with the row's `dim`, its embedding `space`, its freshness `sha` and
+the payload a hit is shown by. A `CHECK` makes a BLOB that is not whole f32s of its row's
+dimension impossible.
+
+**The guards are Qdrant's.** *Dimension*: `ensure` of another dimension is refused ("Rebuild the
+index before changing embedding spaces") unless `--rebuild`, and a vector or a query of the wrong
+length is refused. *Embedding space*: every row remembers the `embedding_space_id` that produced
+it, and every search filters on the active one, so after a same-dimension model change the two
+spaces are never ranked together (a search returns fewer hits until the reindex reaches the rest);
+the space is part of the freshness `sha`, so the next index pass replaces the old rows. *Scope*:
+slug and tenant behave as on Qdrant (`recall.scope_to_slug: false` widens a search across the
+tenant's own stores and no further), `recall.threshold` is a cosine floor that keeps scores *at or
+above* it, and the recall's 64-hit score window is the caller's, unchanged. A wiki document whose
+chunks carry more than one freshness key (an index pass cut off half way) is never reported fresh.
+
+**Speed.** The cost is linear in the points in scope. On this build's reference run, 1 000 vectors
+of 1 024 dimensions answer a top-64 search in about a millisecond (release build, warm page cache;
+`cargo test -p engram-vector --release -- latency --nocapture` prints the number on your machine
+and asserts under 20 ms). Past a few tens of thousands of points use Qdrant.
+
+**Python.** The Python vector tooling (`vector/vector_store.py`, `vector_sync.py`, the
+`engram-vector` MCP server, the near-duplicate finder behind `memory_auto_curate.py`, and the
+dashboard's `/api/vector/*` endpoints) is **Qdrant-only**. It has no reader for the SQLite file:
+searching it from Python would re-embed the query through an embedder that can differ from the
+Rust one and would duplicate the file layout. Under `addons.vector: sqlite` each of them reports
+"Qdrant-only" and skips instead of failing or probing a Qdrant nobody selected (`vector_sync.py
+--status` says so; `/api/vector/stats` answers `reachable: null`, `addon: sqlite`; the Atlas
+system page shows "Vector · sqlite, Embedded", not a red Qdrant card; the daemon's health line
+carries `vector: sqlite` instead of `qdrant: false`; the weekly `curate` task logs why it skips,
+because its near-duplicate finder is Qdrant's ANN search; `memory_light_curate.py` falls back to
+its cosine finder as it does when Qdrant is down). Recall, the prompt hook, `engram-mcp`
+(`memory_recall`, `wiki_search`) and both indexers work on either store. Since `vector_sync.py` is
+Qdrant-only, the daemon's `vector` task under `sqlite` runs `engram-index` and nothing else (no
+Python fallback: with no `engram-index` installed, or an embedding provider the Rust indexer
+cannot serve, it says so and does not run), and its `wiki` task does not probe Qdrant.
+
+**Installing.** `./install.sh --vector --vector-addon sqlite` on a fresh install writes
+`addons.vector: sqlite` and `vector_store.enabled: true`, builds **no** vector venv, registers no
+`engram-vector` MCP server, starts no Qdrant, and seeds the store with `engram-index --rebuild`
+(best-effort: it needs the embedding endpoint). `--vector-addon` (or `ENGRAM_VECTOR_ADDON`) is for
+fresh installs, like `--graph-addon`: an existing `engram.yaml` is never edited, a flag that
+disagrees with it exits 2 with nothing changed, and an existing config that says `sqlite` is
+honoured as written. `--no-vector` means the same for both stores: no vector step.
+
+#### Switching vector add-ons
+
+Switching copies nothing: **it is a re-index**. The store is rebuildable from the markdown and the
+embedder, which is also why there is no copier.
+
+```bash
+# 1. set addons.vector: sqlite (or qdrant) in engram.yaml, vector_store.enabled: true
+# 2. fill the new store, per memory store (and per tenant on a tenanted install):
+engram-index --config ~/.claude/engram.yaml --slug <store> --rebuild     # [--tenant <name>]
+engram-wiki-index --config ~/.claude/engram.yaml --tenant <name> --rebuild    # per wiki tenant
+# or just wait: the daemon's vector and wiki tasks refill it incrementally.
+```
+
+Until it is filled, recall answers from its other legs (the vector leg reports `ok` with no
+hits). The old store is **left alone**: the Qdrant collections stay in Qdrant, and the SQLite
+files stay under `index/`, so switching back is switching the key (the old store is as fresh as
+it was left; `engram-index` then catches up what changed). Delete the unused one yourself when
+you are sure: `rm ~/.claude/index/vector-*.db`, or drop the `engram_memory__*` / `engram_wiki__*`
+collections. Going from `qdrant` to `sqlite` also gives up what is Qdrant-only above, and
+`provider`, `url` and `api_key` stop mattering.
 
 ## Hybrid recall (Reciprocal Rank Fusion)
 `memory_recall` / `memory_recall_hybrid` (on `engram-rust`) fuse graph + vector +
@@ -195,7 +308,14 @@ always built in. `onnx` is built with the `embed-onnx` Cargo feature, and `neo4j
 with Cargo features of the same names (off by default; `install.sh` turns each on when the config
 selects it, see "The neo4j add-on" and "The graphiti add-on" below).
 
-Three more kinds are **descriptors only**: rows that `addons list` shows so the whole build is in
+The `vector` kind has two rows, `qdrant` (service `vector_store.url`, compose
+`vector/docker-compose.yml`) and `sqlite` (no service, no install step), and a real seam: a
+trait pair in `engram-vector`, implemented by both stores, and `addons.vector` to pick one (see
+"Vector add-ons" above). Both are always built (no Cargo feature) and claim no capabilities. A
+vector row is `selected` when it is the one `addons.vector` names *and* `vector_store.enabled`
+is on.
+
+Two more kinds are **descriptors only**: rows that `addons list` shows so the whole build is in
 one table, with no trait, no Cargo feature and no capabilities, because each has a single
 implementation (or, for agents, no engram-side code to swap). They are always built, and their
 `selected` column follows the key that already picks them; nothing about them is configured
@@ -203,7 +323,6 @@ under `addons:`.
 
 | kind | rows | `selected` |
 |---|---|---|
-| `vector` | `qdrant` (service `vector_store.url`, compose `vector/docker-compose.yml`) | `vector_store.enabled` |
 | `llm` | `ollama` (`ollama.host`), `llama_cpp` (`llama_cpp.url`), `claude`, `ccg` | the top-level `backend:` names it |
 | `agent` | `claude_code`, `codex`, `hermes`, `opencode` | `-` (the installer wires each client it finds) |
 
@@ -241,7 +360,9 @@ does everywhere is under "The wiki add-on switch" in the wiki chapter below.
 
 ```json
 "config": { "loaded": true, "graph": { "addon": "sqlite", "raw": "sqlite",
-            "source": "addons", "ignored_graph_backend": null }, "unknown_keys": [] }
+            "source": "addons", "ignored_graph_backend": null },
+            "vector": { "addon": "qdrant", "raw": "qdrant", "source": "default", "enabled": false },
+            "unknown_keys": [] }
 ```
 
 `source` is `env`, `addons`, `graph_backend` or `default`; `addon` is `null` for a name this
@@ -880,6 +1001,7 @@ appears.
 | Layer | Mechanism |
 |---|---|
 | Qdrant | A collection per tenant (`engram_memory__<name>`, `engram_wiki__<name>`). The name comes from the resolved tenant, so reaching another identity's vectors means *naming* its collection rather than forgetting a filter. |
+| SQLite vectors | The same, as a file per tenant and corpus (`index/vector-engram_memory__<name>.db`, `index/vector-engram_wiki__<name>.db`) when `addons.vector: sqlite`. |
 | SQLite graph | A `tenant` and a `slug` column on every table, and in every query. |
 | Markdown store | A slug belongs to exactly one tenant. An explicit `--slug` naming another identity's store is refused, not filtered — the store is read straight off disk, where no database filter would help. |
 | Vault | Every path is canonicalized and verified to resolve inside the tenant's vault, so a symlink pointing at another vault is refused. Agent writes are confined again, to `agent_subtree`. |
@@ -896,7 +1018,7 @@ validation, because that is exactly the leak the model exists to prevent.
 
 A tenant's `vault:` points at an Obsidian vault, indexed **read-only** apart from
 one agent-writable subtree. It is a separate corpus from memories: its own Qdrant
-collection, its own payload shape, its own MCP tools.
+collection (or SQLite file under `addons.vector: sqlite`), its own payload shape, its own MCP tools.
 
 Separate on purpose. A memory is one atomic fact; a wiki chunk is a fragment of a
 long document. Fusing them into one ranking would let a 40-chunk page outvote every
@@ -978,7 +1100,8 @@ a tenant has a vault), when no tenant is on (one log line under `true`, none und
 when the vectors are off or the embedding provider is one the Rust indexer cannot serve. It
 returns failure (retried at the next tick) when `engram.yaml` does not load, when the wiki is on
 and `engram-wiki-index` is not installed (the log says to run `install.sh`; this used to be a
-silent skip), when Qdrant is down, when a child fails, and when a child exits 4: the daemon
+silent skip), when Qdrant is down (only when `addons.vector` is `qdrant`: the embedded store is a file, so there
+is nothing to probe), when a child fails, and when a child exits 4: the daemon
 only starts tenants it read as on, so a refusal means the two parsers disagree or the config
 changed during the pass, and the log line is `wiki: engram-wiki-index refused <tenant>, which
 the daemon read as on: <reason>`. The health line carries `wiki` (`mode` and the count of
@@ -1081,8 +1204,8 @@ not edit; that guarantee does **not** extend to widening the subtree.
 
 A daily [restic](https://restic.net) backup of the **authoritative** data — the
 `.md` memory stores and the Obsidian vaults, plus `engram.yaml`
-so a restore stands the system back up. The Qdrant index and the SQLite graph are **not**
-backed up: they are rebuildable from the `.md` store (`--rebuild`, and a graph sync that
+so a restore stands the system back up. The vector index (Qdrant, or the `vector-*.db` files)
+and the SQLite graph are **not** backed up: they are rebuildable from the `.md` store (`--rebuild`, and a graph sync that
 re-runs the LLM per memory), so backing them up would be redundant weight.
 
 Off by default. The daemon's `backup` task no-ops until you enable it and supply
