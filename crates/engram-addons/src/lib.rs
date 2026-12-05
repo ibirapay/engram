@@ -750,7 +750,10 @@ mod tests {
         );
         for name in &names {
             assert_eq!(VectorAddon::parse(name).unwrap().name(), *name);
-            assert_eq!(VectorAddon::parse(&format!(" {name}\t")), VectorAddon::parse(name));
+            assert_eq!(
+                VectorAddon::parse(&format!(" {name}\t")),
+                VectorAddon::parse(name)
+            );
         }
         for rejected in table["vector_rejected_spellings"].as_array().unwrap() {
             let rejected = rejected.as_str().unwrap();

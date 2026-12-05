@@ -228,10 +228,12 @@ tenant's own stores and no further), `recall.threshold` is a cosine floor that k
 above* it, and the recall's 64-hit score window is the caller's, unchanged. A wiki document whose
 chunks carry more than one freshness key (an index pass cut off half way) is never reported fresh.
 
-**Speed.** The cost is linear in the points in scope. On this build's reference run, 1 000 vectors
-of 1 024 dimensions answer a top-64 search in about a millisecond (release build, warm page cache;
-`cargo test -p engram-vector --release -- latency --nocapture` prints the number on your machine
-and asserts under 20 ms). Past a few tens of thousands of points use Qdrant.
+**Speed.** The cost is linear in the points in scope, and mostly SQLite handing the BLOBs
+over, not the arithmetic. Measured on the build box (release build, warm page cache, a top-64
+search with the slug scope on): **1 000 vectors of 1 024 dimensions in 4.6 ms** (median of 15;
+min 4.5, max 4.7). `cargo test -p engram-vector --release --test conformance -- thousand
+--nocapture` prints the number on your machine and asserts under 20 ms (a debug build asserts a
+loose 1.5 s bound, since it is unoptimised). Past a few tens of thousands of points use Qdrant.
 
 **Python.** The Python vector tooling (`vector/vector_store.py`, `vector_sync.py`, the
 `engram-vector` MCP server, the near-duplicate finder behind `memory_auto_curate.py`, and the

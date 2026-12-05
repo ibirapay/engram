@@ -475,10 +475,9 @@ mod tests {
     /// The vector store's file name is the fixture's, which the Python twin reads too.
     #[test]
     fn the_vector_db_name_matches_the_shared_fixture() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/addon_aliases.json"
-        ))
-        .unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/addon_aliases.json"))
+                .unwrap();
         let cases = fixture["vector_db_names"]["cases"].as_array().unwrap();
         assert!(cases.len() >= 6);
         for case in cases {

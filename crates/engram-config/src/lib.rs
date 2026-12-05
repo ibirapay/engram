@@ -814,7 +814,10 @@ impl Config {
             .filter(|raw| !raw.is_empty());
         let (raw, source) = match written {
             Some(raw) => (raw.to_string(), VectorSource::Addons),
-            None => (VectorAddon::DEFAULT.name().to_string(), VectorSource::Default),
+            None => (
+                VectorAddon::DEFAULT.name().to_string(),
+                VectorSource::Default,
+            ),
         };
         VectorSelection {
             addon: VectorAddon::parse(&raw).ok_or_else(|| raw.clone()),
@@ -1880,7 +1883,11 @@ mod tests {
             let name = case["name"].as_str().unwrap();
             let config = from_yaml(case["yaml"].as_str().unwrap());
             let selection = config.vector_selection();
-            assert_eq!(selection.raw, case["expected_raw"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
             assert_eq!(
                 selection.addon.as_ref().ok().map(|addon| addon.name()),
                 case["expected_addon"].as_str(),
@@ -1891,7 +1898,11 @@ mod tests {
                 VectorSource::Default => "default",
             };
             assert_eq!(source, case["expected_source"].as_str().unwrap(), "{name}");
-            assert_eq!(selection.refusal().is_some(), selection.addon.is_err(), "{name}");
+            assert_eq!(
+                selection.refusal().is_some(),
+                selection.addon.is_err(),
+                "{name}"
+            );
         }
         for case in fixture["vector_unloadable_cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
@@ -1931,7 +1942,10 @@ mod tests {
         assert!(hint.contains("known: qdrant, sqlite"), "{hint}");
         assert!(hint.contains("addons.vector: sqlite"), "{hint}");
         // byte for byte the text the Python twin prints (tests/test_addons_config.py)
-        let template = alias_fixture()["vector_unknown_hint"].as_str().unwrap().to_string();
+        let template = alias_fixture()["vector_unknown_hint"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(hint, template.replace("{raw}", "pgvector"));
     }
 
