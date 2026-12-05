@@ -205,6 +205,10 @@ rerank:
 | `rerank.min_score` | unset | A candidate scoring strictly below it is dropped. The scale is the server's own (see below). |
 | `rerank.doc_chars` | `1800` | The text of a candidate is what the vector indexer embeds (name, description and the first 1500 bytes of the body, secrets redacted), cut to this many characters. The prompt is cut to its first 1000 characters. |
 
+The registry row (`addons list`: kind `rerank`, name `llama_cpp`, contract version 1, service
+`rerank.url`) offers the capabilities `rerank` (reorder by score) and `score_threshold`
+(`rerank.min_score`).
+
 The query and the candidates' text go to `rerank.url`, both with secret-shaped strings redacted:
 use a server you would send the embedding requests to. Reranking adds the call's latency
 (up to `timeout_ms`) to every prompt it runs on, is advisory and never fails a recall.

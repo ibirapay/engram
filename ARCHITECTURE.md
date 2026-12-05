@@ -82,11 +82,11 @@ Every LLM/embedding call routes through one module so the same engine runs on an
 ## 4a. Add-ons and the graph seam
 An **add-on** is an optional piece of a build, named in one const registry
 (`crates/engram-addons`, a leaf crate with no engram dependencies). A row says what it is
-(`kind`: `graph`, `embed` or `wiki`), its canonical config name and legacy aliases, which Cargo
+(`kind`: `graph`, `embed`, `wiki` or `rerank`), its canonical config name and legacy aliases, which Cargo
 `feature` builds it, whether it is `compiled` in this binary, the `capabilities` it offers
 (`scope:slug`, `scope:tenant`, `fact_lookup`, `file_recall`, `native_write`, `writer_status`,
 `stats`, `neighbors`, `evidence`, and for graphiti `fact_search`, `entity_resolution`, `multi_hop`,
-`temporal`; for the wiki add-on `wiki_search`, `wiki_fetch`, `wiki_write`), its `services` and `install_deps`, and the `contract_version` of its
+`temporal`; for the wiki add-on `wiki_search`, `wiki_fetch`, `wiki_write`; for the rerank add-on `rerank`, `score_threshold`), its `services` and `install_deps`, and the `contract_version` of its
 out-of-process JSON contract (0 = none).
 Rows are always present, so an add-on that is not built in can still be listed and named in a
 hint. Two kinds of field depend on the build differently: `feature`, `services` and
