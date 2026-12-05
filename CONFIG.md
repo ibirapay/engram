@@ -389,9 +389,21 @@ recall:
     min_cosine: 0                # relevance floor; 0 = off (0.45 measured on bge-m3)
     floor_mode: shadow           # shadow = log only | enforce = drop under the floor
   graphiti_fuse: false           # graphiti add-on: fuse Graphiti with keyword + vector
+  graphiti_file_rank: count      # graphiti add-on: order files by fact count | best edge rank
   vector:
     max_query_chars: 0           # cap on the query text sent to the embedder; 0 = no cap
 ```
+
+**File order in Graphiti mode.** `recall.graphiti_file_rank` decides how the add-on orders the
+files of a recall. `count` (the default, and the order before 2.1) ranks a file by how many of
+the returned facts name it, so a file named by three weak facts outranks a file named by the one
+fact Graphiti ranked first. `best` ranks a file by its best (lowest) edge rank, the position of
+its best fact in Graphiti's own result list, and breaks a tie by fact count. The facts listed
+under each file, the `k` cut and the fused mode (`graphiti_fuse`, where this order is one RRF
+voter) work the same either way. The ordering runs in `graph/memory_graph_recall.py`, which reads
+the key from the `engram.yaml` the recall passes it (`ENGRAM_CONFIG`); an unknown word is
+`count`, never a load error. Re-run `install.sh` (or `update.sh`) so the installed script is the
+one that knows the key; an older script ignores it and keeps ordering by count.
 
 **Capping the embedded query.** The hook's vector leg has 2/5 of `inject.timeout_ms` to embed the
 prompt and search Qdrant. On a CPU embedder (bge-m3 on a CPU llama-server runs at about 110

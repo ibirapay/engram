@@ -468,6 +468,9 @@ recall:
   # graphiti add-on only: fuse Graphiti's ranking with the keyword and vector legs,
   # so memories Graphiti has not extracted yet are still recalled (CONFIG.md).
   graphiti_fuse: false
+  # graphiti add-on: how files are ordered. count = by how many facts name the file (the
+  # default); best = by the file's best (lowest) edge rank, ties by count (CONFIG.md).
+  graphiti_file_rank: count
   # wiki_search: at most this many chunks of one page in an answer, backfilled from deeper
   # candidates so k hits still come back. 0 = no cap.
   wiki_max_chunks_per_page: 0
