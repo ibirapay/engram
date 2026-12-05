@@ -173,6 +173,164 @@ once; they degrade to vector+keyword on no-graph installs. `engram-graph` and
 recall through one plus `engram-rust` hit the embedding model twice). Each ranker
 degrades independently.
 
+## Reranking (`addons.rerank`)
+
+RRF fuses the keyword, vector and graph legs by **rank only**, so the hook injects `k`
+memories on nearly every prompt, related or not. A cross-encoder reads the prompt together
+with each candidate and returns a real relevance score; the rerank add-on asks one for the
+top fused candidates and reorders them, and can drop the ones scoring too low. It is **off by
+default** and with it off recall is byte for byte what it was.
+
+```yaml
+addons:
+  rerank: llama_cpp              # none (default) | llama_cpp
+rerank:
+  url: http://127.0.0.1:8082     # the rerank server (a base URL, .../v1, or the full .../v1/rerank)
+  model: bge-reranker-v2-m3      # sent as `model`; llama-server ignores it, hosted servers need it. Omitted when empty
+  api_key: ""                    # sent as `Authorization: Bearer`; never written back by the editor
+  candidates: 12                 # how many fused results are reranked (1-50)
+  timeout_ms: 800                # the rerank call's own deadline; in the hook also capped by what is left of inject.timeout_ms
+  min_score: null                # drop reranked candidates scoring below this; unset = drop nothing
+  doc_chars: 1800                # cap on each candidate's text, in characters (at least 200)
+```
+
+| key | default | meaning |
+| --- | --- | --- |
+| `addons.rerank` | `none` | `none` or `llama_cpp`. Matching trims and is case-sensitive. YAML `false` is `none`. Any other value loads, leaves reranking off and is reported (below). |
+| `rerank.url` | empty | The server. Required when `addons.rerank: llama_cpp`; must be an absolute http(s) URL without credentials. `http://h:8082`, `http://h:8082/v1` and `http://h:8082/v1/rerank` all post to `/v1/rerank`; a URL ending in `/rerank` is used as written. |
+| `rerank.model` | empty | The `model` field of the request. |
+| `rerank.api_key` | empty | Bearer token. Redacted in every API view, like the other `api_key`s. |
+| `rerank.candidates` | `12` | The fused results sent to the reranker. `0` means the default, more than 50 is 50. |
+| `rerank.timeout_ms` | `800` | The call's deadline. `0` means the default. |
+| `rerank.min_score` | unset | A candidate scoring strictly below it is dropped. The scale is the server's own (see below). |
+| `rerank.doc_chars` | `1800` | The text of a candidate is what the vector indexer embeds (name, description and the first 1500 bytes of the body, secrets redacted), cut to this many characters. The prompt is cut to its first 1000 characters. |
+
+The query and the candidates' (redacted) text go to `rerank.url`: use a server you would
+send the embedding requests to. Reranking is advisory and never fails a recall.
+
+### Where it sits
+
+`fuse -> rerank the top candidates -> min_score drop -> cosine floor -> take k`
+
+* The legs and the fusion are sized for `max(k, rerank.candidates)` when reranking is on;
+  nothing changes in their size when it is off.
+* The first `candidates` fused results are scored and sorted best first (ties keep their
+  fused order). Results beyond them, which exist only when `k` is larger than `candidates`,
+  follow unscored. `min_score` drops scored candidates below it.
+* **The prompt hook** (`engram-recall-hook`) then applies `recall.inject.min_cosine` to the
+  whole reranked pool and only then takes `recall.inject.k`, so a memory the floor drops is
+  replaced by the next candidate instead of leaving a gap. Without a reranker the pool is
+  exactly `k` results and nothing differs from before.
+* **Full recall** (the MCP `memory_recall`, `engram-recall`, the API) reranks and cuts to the
+  `k` asked for. The unfused Graphiti mode keeps Graphiti's own order and does not rerank
+  (`legs.rerank` says so); with `recall.graphiti_fuse` the fused list is reranked.
+* The graph facts the hook prints (`Graph facts (1-hop)`) are not scored by the reranker and
+  are not touched by `min_score`.
+
+### Fallbacks
+
+Reranking never fails a recall and never makes the hook late. Every problem leaves the fused
+order exactly as it would have been without a reranker and records why in `legs.rerank`:
+
+| `legs.rerank` | cause |
+| --- | --- |
+| `ok` | the candidates were scored |
+| `fallback: timed out after 800ms; the fused order was kept` | no answer within the deadline |
+| `fallback: rerank server returned HTTP 503; ...` | any non-2xx status |
+| `fallback: rerank request failed: ...; ...` | connection refused, reset, DNS (the address is not repeated) |
+| `fallback: malformed rerank reply: ...; ...` | not JSON, no list, a missing/duplicate/out-of-range `index`, a missing or non-numeric score, or not every candidate scored (a partial reply is never used) |
+| `skipped: Nms of the prompt budget left; ...` | the hook's budget had under 160 ms left after the legs (60 ms is reserved for what follows the call) |
+| `skipped: no candidates` | the recall found nothing to score |
+| `off: addons.rerank: unknown rerank add-on 'x' (known: none, llama_cpp); ...` | an unknown value, reported the way an unknown graph add-on is; reranking is off |
+| `off: addons.rerank is llama_cpp but rerank.url is not set; ...` | selected with no URL |
+
+In the hook the call's deadline is `min(rerank.timeout_ms, inject.timeout_ms - elapsed - 60ms)`:
+the legs run first (at most 3/5 of the budget), the rerank gets what is left, so the hook never
+outlasts `inject.timeout_ms` because of it. `engram-app addons list` shows the add-on
+(`rerank/llama_cpp`, selected or not), the state, and the same problem text. Nothing is printed
+there while it is left at the default.
+
+### What a result carries
+
+`results[].rerank_score` (the server's score; absent when the memory was not scored),
+`rerank_ms` (the call's wall time) and, when `min_score` removed something,
+`rerank_dropped: [{file, rerank_score}]`. These fields appear only when `addons.rerank` is on.
+
+### The shadow log
+
+With a reranker on, every hook run appends a line to `logs/rust-recall-inject/floor.jsonl`
+even when `min_cosine` is unset (then `floor` is `null`, `mode` is `off` and every `decision`
+is `null`), so a reranker can be evaluated with nothing enforced. Each item gains
+`rerank_score` and `injected` (whether it is among the `k` the hook injects, before the
+per-session dedup), and the line gains a `rerank` object:
+
+```json
+{"ts": 1764500000, "session": "...", "slug": "-root", "prompt": "...", "floor": null, "mode": "off",
+ "elapsed_ms": 410, "legs": {"keyword": "ok", "vector": "ok", "graph": "fast facts", "rerank": "ok"},
+ "facts": 2, "rerank": {"ms": 138, "k": 4, "dropped": []},
+ "items": [{"file": "a.md", "sources": ["keyword", "vector"], "cosine": 0.61, "cosine_at_most": null,
+            "decision": null, "rerank_score": 4.2, "injected": true}]}
+```
+
+To pick `min_score`, leave it unset, collect `rerank_score` for on-topic and off-topic prompts
+from this log and choose a value between them. A server's scale is its own: llama-server
+returns the model's raw logit (not a probability, and negative for an unrelated pair), Jina
+and Cohere style servers return 0 to 1; do not copy a threshold from another server.
+
+### The server contract (`rerank` contract version 1)
+
+```
+POST <url>/v1/rerank                     Authorization: Bearer <api_key>  (when set)
+{"model": "...", "query": "...", "documents": ["...", ...], "top_n": N, "return_documents": false}
+```
+
+Accepted replies (any order, extra fields ignored, `relevance_score` or `score` as the number):
+
+```
+{"results": [{"index": 0, "relevance_score": 3.2}, ...]}      llama-server, Jina, Cohere
+{"results": [{"index": 0, "score": 3.2}, ...]}
+{"data": [{"index": 0, "relevance_score": 3.2}, ...]}
+[{"index": 0, "score": 3.2}, ...]                               a bare list
+```
+
+Every candidate must be scored exactly once. The request uses `documents`, the Jina/Cohere
+and llama-server field; a server that wants `texts` (Hugging Face text-embeddings-inference's
+native `/rerank`) is not covered without a shim.
+
+### Example: bge-reranker-v2-m3 with llama-server
+
+Get a GGUF of `BAAI/bge-reranker-v2-m3` (convert it with llama.cpp's `convert_hf_to_gguf.py`
+or use a community conversion), then run a second llama-server beside the embedding one:
+
+```bash
+llama-server -m bge-reranker-v2-m3-Q8_0.gguf --reranking --pooling rank \
+  --host 127.0.0.1 --port 8082 -c 8192 -ub 2048 -ngl 99
+curl -s http://127.0.0.1:8082/v1/rerank -H 'Content-Type: application/json' \
+  -d '{"query": "gpu driver", "documents": ["nvidia cuda notes", "pasta recipe"], "top_n": 2}'
+```
+
+`--reranking` enables the endpoint and `--pooling rank` selects the classifier head. The
+context and `-ub` (physical batch) must hold the prompt plus one candidate (up to roughly
+1000 + 1800 characters); a pair that does not fit is refused by the server and shows up as
+a `fallback: ... HTTP 500` (lower `rerank.doc_chars` or raise `-ub`). Then:
+
+```yaml
+addons:
+  rerank: llama_cpp
+rerank:
+  url: http://127.0.0.1:8082
+  model: bge-reranker-v2-m3
+```
+
+### Evaluating it offline
+
+`tests/recall_eval/rerank_sim.py BIN_DIR` runs the real `engram-recall --fast` over a bundled
+synthetic corpus (or `--store` / `--cases` of your own, always on a copy) against a fake rerank
+server on loopback, and prints hit@4, MRR@4 and how many memories a prompt injects for the
+fused order, the reranker and a sweep of `min_score` values. Its default scorer is a lexical
+stand-in, so it checks the pipeline, not the model; `--scores FILE` replays scores recorded
+from a real reranker. `tests/test_recall_rerank_sim.py` runs it in CI when a binary is built.
+
 ## The graph
 
 ```yaml
