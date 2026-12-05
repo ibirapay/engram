@@ -387,3 +387,88 @@ def rerank_problem(cfg):
         return ("addons.rerank is llama_cpp but rerank.url is not set; reranking is off "
                 "until it is")
     return None
+
+
+# ---- the observe add-ons ----------------------------------------------------
+# `addons.observe` is a SET of add-on names (a list, or one comma-separated string);
+# the default is the empty set. Twin of crates/engram-config `Config::observe_selection`
+# and `observe_problem`, pinned by tests/fixtures/observe_cases.json.
+OBSERVE_ADDONS = ("log", "prometheus")
+OBSERVE_NONE_WORD = "none"
+OBSERVE_SOURCE_ADDONS = "addons"
+OBSERVE_SOURCE_DEFAULT = "default"
+# PyYAML reads these as booleans and serde_yaml as strings; both sides map them alike.
+_YAML11_TRUE = ("true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON")
+_YAML11_FALSE = ("false", "False", "FALSE", "no", "No", "NO", "off", "Off", "OFF")
+
+
+def _observe_describe(value) -> str:
+    """One `addons.observe` entry as the text a problem names it by."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        text = value.strip()
+        if text in _YAML11_TRUE:
+            return "true"
+        if text in _YAML11_FALSE:
+            return "false"
+        return text
+    if value is None:
+        return "null"
+    if isinstance(value, (list, tuple)):
+        return "(a list)"
+    if isinstance(value, dict):
+        return "(a mapping)"
+    return str(value)
+
+
+def observe_selection(cfg):
+    """(enabled, unknown, source): the observe add-ons that are on (registry order, no
+    duplicates), the entries that are not observe add-ons (ignored), and where the answer
+    came from (`addons` | `default`). Never raises."""
+    value = _section(cfg, "addons").get("observe")
+    entries = []
+    if value is None:
+        return [], [], OBSERVE_SOURCE_DEFAULT
+    if isinstance(value, bool):
+        if value:
+            entries = ["true"]
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return [], [], OBSERVE_SOURCE_DEFAULT
+        if text != OBSERVE_NONE_WORD and text not in _YAML11_FALSE:
+            entries = [_observe_describe(part) for part in text.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        entries = [_observe_describe(item) for item in value]
+    else:
+        entries = [_observe_describe(value)]
+    enabled, unknown = set(), []
+    for entry in entries:
+        if entry in OBSERVE_ADDONS:
+            enabled.add(entry)
+        elif entry not in unknown:
+            unknown.append(entry)
+    return [name for name in OBSERVE_ADDONS if name in enabled], unknown, OBSERVE_SOURCE_ADDONS
+
+
+def observe_enabled(cfg, name: str) -> bool:
+    """Whether one observe add-on (`log`, `prometheus`) is on."""
+    return name in observe_selection(cfg)[0]
+
+
+def observe_problem(cfg):
+    """Why `addons.observe` does not do what it asks, or None. Byte-identical to
+    crates/engram-config `Config::observe_problem`. None as well for a config that does
+    not load: that is reported by config_error."""
+    if config_error(cfg):
+        return None
+    enabled, unknown, _ = observe_selection(cfg)
+    if unknown:
+        names = ", ".join("'%s'" % name for name in unknown)
+        return ("addons.observe: unrecognised %s (use log, prometheus, or none); %s ignored"
+                % (names, "it is" if len(unknown) == 1 else "they are"))
+    if "prometheus" in enabled and "log" not in enabled:
+        return ("addons.observe has prometheus without log: /metrics is derived from the "
+                "recall log, so it has nothing to report")
+    return None

@@ -268,10 +268,19 @@ embed:
 # `rerank:` block below. Any other value loads with reranking off and `addons list`
 # reports it. A slow, down or malformed server never fails a recall: it falls back to the
 # fused order and says why in `legs.rerank`. See CONFIG.md "Reranking".
+#
+# addons.observe is a SET of observability add-ons, off unless listed (default: none):
+#   log         one JSON line per recall (hook, MCP, API) in <log dir>/observe/recall.jsonl:
+#               per-leg status/latency/hits, floor counts, injected counts; never the prompt
+#               or any memory text. Atlas shows it as "Recall health".
+#   prometheus  GET /metrics on engram-app (bearer token required), derived from that log.
+# A list, one name, or "log, prometheus"; none/false/[] mean none. A name that is not an
+# observe add-on is ignored and reported by `addons list`. See CONFIG.md, "Recall health".
 addons:
   graph: sqlite
   wiki: auto
   # rerank: llama_cpp           # none (default) | llama_cpp; needs the rerank: block below
+  # observe: [log, prometheus]
 
 # The reranker's server and limits. Read only when addons.rerank selects llama_cpp.
 # rerank:

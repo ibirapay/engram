@@ -4,7 +4,7 @@ import cytoscape from "cytoscape";
 import fcose from "cytoscape-fcose";
 import {
   Activity, AlertTriangle, BookOpen, Boxes, BrainCircuit, ChevronLeft,
-  ChevronRight, CircleDot, Database, ExternalLink, Filter, Focus, GitBranch,
+  ChevronRight, CircleDot, Database, ExternalLink, Filter, Focus, Gauge, GitBranch,
   HeartPulse, HelpCircle, Info, Layers3, List, LocateFixed, Menu, Network,
   Network as GraphIcon, PanelLeftClose, Puzzle, PanelRightClose, RefreshCw, ScrollText,
   Search, Server, Settings2, Sparkles, X, ZoomIn, ZoomOut,
@@ -37,6 +37,9 @@ const HINTS = {
   unassigned: "A memory store (a directory under ~/.claude/projects) whose slug is in no tenant's slugs: list. On a tenanted install it is refused, never adopted, so nothing recalls, indexes or graphs it.",
   addonConnected: "Read-only check of the client's own config files for the entries install.sh writes: the MCP server and the recall hook (or plugin). Connected means every piece is present; Not detected means the client has no config here (not installed, or Atlas runs under another HOME).",
   addonContract: "The version of the interface the add-on implements. 0 means a registry entry only, with no versioned interface yet.",
+  recallRuns: "Recalls where the leg actually ran: answered, timed out or failed. A leg that is switched off or had nothing to do is counted separately and has no latency.",
+  recallUnknown: "Floor decisions with no cosine to judge by, because the vector leg failed or timed out, or the memory is not indexed yet. A high share means the relevance floor cannot work and the vector leg is not.",
+  recallTimeout: "Share of the leg's runs that hit its own deadline (2/5 of the hook's budget for the vector and graph legs, 3/5 for keyword).",
   scope: "Scope filters Atlas and Memories. Pending jobs covers all stores; Recall searches the -root store.",
 };
 const NAV = [
@@ -47,6 +50,7 @@ const NAV = [
   ["llm", "LLM Calls", ScrollText],
   ["tenants", "Tenants", Boxes],
   ["addons", "Add-ons", Puzzle],
+  ["recall-health", "Recall health", Gauge],
   ["wiki", "Wiki", ExternalLink],
   ["system", "System", Server],
   ["models", "Models", BrainCircuit],
@@ -832,6 +836,85 @@ function AddonsPage() {
   </div>;
 }
 
+// ---- Recall health: what the `log` observe add-on records about every recall. ----
+const RECALL_WINDOWS = [["1h", "Last hour"], ["6h", "Last 6 hours"], ["24h", "Last 24 hours"], ["7d", "Last 7 days"]];
+const LEG_LABELS = {keyword: "Keyword", vector: "Vector", graph: "Graph"};
+const pct = value => value == null ? "—" : `${(value * 100).toFixed(value > 0 && value < 0.1 ? 1 : 0)}%`;
+const ms = value => value == null ? "—" : value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${Math.round(value)} ms`;
+
+function RecallSeries({series, bucket}) {
+  const top = Math.max(1, ...series.map(point => point.recalls));
+  const label = point => new Date(point.ts * 1000).toLocaleString([], bucket >= 86400 ? {month: "short", day: "numeric"} : {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+  return <div className="recall-series" role="img" aria-label={`Recalls per ${bucket >= 3600 ? `${bucket / 3600} h` : `${bucket / 60} min`}, degraded ones highlighted`}>
+    {series.map(point => <div className="recall-bar" key={point.ts} title={`${label(point)}: ${point.recalls} recalls, ${point.degraded} with a timeout or error`}>
+      <span className="recall-bar-ok" style={{height: `${((point.recalls - point.degraded) / top) * 100}%`}}/>
+      <span className="recall-bar-bad" style={{height: `${(point.degraded / top) * 100}%`}}/>
+    </div>)}
+  </div>;
+}
+
+function RecallHealthPage() {
+  const [range, setRange] = useState("24h");
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const load = useCallback(() => {setData(null); setError(""); api(`/api/atlas/recall-health?window=${encodeURIComponent(range)}`).then(setData).catch(error => setError(error.message));}, [range]);
+  useEffect(load, [load]);
+  const picker = <label className="filter-control"><Gauge size={15}/><select value={range} onChange={event => setRange(event.target.value)} aria-label="Time window">{RECALL_WINDOWS.map(([id, text]) => <option key={id} value={id}>{text}</option>)}</select></label>;
+  if (error) return <div className="page-content"><InlineError message={error} onRetry={load}/></div>;
+  if (!data) return <Spinner label="Loading recall health…"/>;
+  if (!data.available) return <div className="page-content tenant-page">
+    <div className="section-heading"><div><span className="eyebrow">Recall health</span><h3>No recall telemetry</h3></div>{picker}</div>
+    <Notice tone="info">{data.hint}</Notice>
+    {data.skipped_lines > 0 && <Notice>{data.skipped_lines} lines in the log were not readable records.</Notice>}
+    <button className="action-button" onClick={load}><RefreshCw size={15}/>Retry</button>
+  </div>;
+  const vector = data.legs.vector;
+  const slow = vector.timeout_rate != null && vector.timeout_rate >= 0.2;
+  const unknownBad = data.floor.unknown_rate != null && data.floor.unknown_rate >= 0.3;
+  const cards = [
+    {label: "Recalls", value: data.recalls, tone: "indexed"},
+    {label: "Per hour", value: data.per_hour, tone: "indexed"},
+    {label: "Vector timeouts", value: pct(vector.timeout_rate), tone: slow ? "stale" : "indexed", hint: HINTS.recallTimeout},
+    {label: "Floor unknown", value: pct(data.floor.unknown_rate), tone: unknownBad ? "stale" : "indexed", hint: HINTS.recallUnknown},
+    {label: "Total p95", value: ms(data.total_ms.p95), tone: "indexed"},
+    {label: "Hook budget hit", value: data.outcomes.timeout, tone: data.outcomes.timeout ? "stale" : "indexed"},
+  ];
+  const top = data.top_failure;
+  return <div className="page-content tenant-page">
+    <div className="section-heading"><div><span className="eyebrow">Recall health · {data.window}</span><h3>{data.recalls} recalls, {data.per_hour} per hour</h3></div>
+      <div className="llm-refresh-bar">{picker}<button className="action-button" onClick={load}><RefreshCw size={15}/>Refresh</button></div></div>
+    <div className="metric-grid recall-cards">{cards.map(card => <div className="metric-card" key={card.label}><i className={`dot ${card.tone}`}/><span>{card.label}{card.hint && <Hint text={card.hint} label={card.label}/>}</span><strong>{card.value}</strong></div>)}</div>
+    {slow && <Notice>The vector leg timed out on {pct(vector.timeout_rate)} of the recalls where it ran. Those recalls were answered by the keyword and graph legs alone, with no cosine for the relevance floor.</Notice>}
+    {top && <Notice tone={top.status === "timeout" || top.status === "error" ? "warning" : "info"}>Most common failure: {top.leg === "recall" ? "the whole recall" : `the ${top.leg} leg`} — {top.status}{top.reason && top.reason !== top.status ? ` (${top.reason})` : ""}, {top.count} time{top.count === 1 ? "" : "s"} ({pct(top.share)} of recalls).</Notice>}
+    <section className="panel recall-panel">
+      <div className="sub-heading"><h4>Recalls over time</h4><span className="recall-legend"><i className="dot indexed"/>clean<i className="dot stale"/>a leg timed out or failed</span></div>
+      <RecallSeries series={data.series} bucket={data.bucket_seconds}/>
+    </section>
+    <div className="sub-heading"><h4>Per leg<Hint text={HINTS.recallRuns} label="Per leg"/></h4></div>
+    <div className="llm-table-wrap"><table className="llm-table">
+      <thead><tr><th>Leg</th><th className="num">Runs</th><th className="num">p50</th><th className="num">p95</th><th className="num">Timeouts</th><th className="num">Errors</th><th className="num">Skipped</th><th className="num">Disabled</th><th className="num">Avg hits</th></tr></thead>
+      <tbody>{Object.entries(data.legs).map(([name, leg]) => <tr key={name}>
+        <td>{LEG_LABELS[name] || name}</td><td className="num">{leg.runs}</td><td className="num">{ms(leg.p50_ms)}</td><td className="num">{ms(leg.p95_ms)}</td>
+        <td className="num">{leg.status.timeout ? <Badge tone="stale">{leg.status.timeout} · {pct(leg.timeout_rate)}</Badge> : 0}</td>
+        <td className="num">{leg.status.error ? <Badge tone="danger">{leg.status.error} · {pct(leg.error_rate)}</Badge> : 0}</td>
+        <td className="num">{leg.status.skipped}</td><td className="num">{leg.status.disabled}</td><td className="num">{leg.avg_hits ?? "—"}</td>
+      </tr>)}</tbody>
+    </table></div>
+    <div className="sub-heading"><h4>Failures</h4></div>
+    {data.failures.length ? <div className="llm-table-wrap"><table className="llm-table">
+      <thead><tr><th>Where</th><th>Status</th><th>Reason</th><th className="num">Count</th><th className="num">Share of recalls</th></tr></thead>
+      <tbody>{data.failures.map(f => <tr key={`${f.leg}/${f.status}/${f.reason}`}><td>{f.leg === "recall" ? "whole recall" : LEG_LABELS[f.leg] || f.leg}</td><td>{f.status}</td><td className="llm-mono">{f.reason}</td><td className="num">{f.count}</td><td className="num">{pct(f.share)}</td></tr>)}</tbody>
+    </table></div> : <Notice tone="info">No leg timed out or failed in this window.</Notice>}
+    <dl className="metadata recall-meta">
+      <div><dt>By source</dt><dd>{Object.entries(data.sources).map(([source, count]) => `${source} ${count}`).join(" · ")}</dd></div>
+      <div><dt>Floor decisions<Hint text={HINTS.recallUnknown} label="Floor decisions"/></dt><dd>{data.floor.recalls ? `${data.floor.kept} kept · ${data.floor.dropped} dropped · ${data.floor.unknown} unknown (${pct(data.floor.unknown_rate)}) over ${data.floor.recalls} recalls` : "the relevance floor is not configured (recall.inject.min_cosine)"}</dd></div>
+      <div><dt>Results without a cosine</dt><dd>{pct(data.unscored_rate)}</dd></div>
+      <div><dt>Covers</dt><dd>{Math.round(data.span_seconds / 60)} min of log{data.skipped_lines > 0 ? ` · ${data.skipped_lines} unreadable lines skipped` : ""}</dd></div>
+      <div><dt>Log</dt><dd className="llm-mono">{data.path}</dd></div>
+    </dl>
+  </div>;
+}
+
 function App() {
   const url = useUrlState();
   const [snapshot, setSnapshot] = useState(null);
@@ -872,6 +955,7 @@ function App() {
       {snapshot && url.view === "llm" && <LlmPage/>}
       {snapshot && url.view === "tenants" && <TenantsPage/>}
       {snapshot && url.view === "addons" && <AddonsPage/>}
+      {snapshot && url.view === "recall-health" && <RecallHealthPage/>}
       {snapshot && url.view === "system" && <SystemPage/>}
       {snapshot && url.view === "models" && <ModelsPage/>}
       {snapshot && url.view === "config" && <ConfigPage/>}

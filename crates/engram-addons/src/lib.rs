@@ -22,11 +22,13 @@ pub mod agent;
 pub mod embed;
 pub mod graph;
 pub mod llm;
+pub mod observe;
 pub mod rerank;
 pub mod vector;
 pub mod wiki;
 
 pub use graph::{GRAPH_CONTRACT_VERSION, GraphAddon};
+pub use observe::ObserveAddon;
 pub use rerank::{RERANK_CONTRACT_VERSION, RerankAddon};
 pub use wiki::WikiMode;
 
@@ -37,6 +39,7 @@ pub const REGISTRY_VERSION: u32 = 1;
 /// features, a config switch); `vector`, `llm` and `agent` are descriptors only, listed
 /// so `addons list` shows the whole build, until a kind has a second implementation.
 /// `rerank` is a selection kind with an off state (`addons.rerank: none`).
+/// `observe` is a set kind (`addons.observe` lists the ones that are on).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AddonKind {
@@ -47,6 +50,7 @@ pub enum AddonKind {
     Llm,
     Agent,
     Rerank,
+    Observe,
 }
 
 impl AddonKind {
@@ -59,6 +63,7 @@ impl AddonKind {
             AddonKind::Llm => "llm",
             AddonKind::Agent => "agent",
             AddonKind::Rerank => "rerank",
+            AddonKind::Observe => "observe",
         }
     }
 }
@@ -210,6 +215,8 @@ pub static ADDONS: &[AddonDescriptor] = &[
     embed::OLLAMA,
     embed::FASTEMBED,
     rerank::LLAMA_CPP,
+    observe::LOG,
+    observe::PROMETHEUS,
 ];
 
 #[cfg(test)]
@@ -835,8 +842,17 @@ mod tests {
         assert!(row.aliases.is_empty() && row.install_deps.is_empty());
         assert_eq!(row.services.len(), 1);
         assert_eq!(row.services[0].config_key, "rerank.url");
-        // appended last, so no earlier row moved
-        assert_eq!(ADDONS.last().unwrap().kind, AddonKind::Rerank);
+        // appended after the 2.0 rows, so no earlier row moved
+        let at = ADDONS
+            .iter()
+            .position(|r| r.kind == AddonKind::Rerank)
+            .unwrap();
+        assert!(
+            at > ADDONS
+                .iter()
+                .rposition(|r| r.kind == AddonKind::Agent)
+                .unwrap()
+        );
         assert_eq!(
             serde_json::to_value(row).unwrap()["capabilities"],
             serde_json::json!(["rerank", "score_threshold"])
@@ -861,6 +877,34 @@ mod tests {
         assert_eq!(
             serde_json::to_value(InstallDep::Compose { file: "c.yml" }).unwrap(),
             serde_json::json!({"type": "compose", "file": "c.yml"})
+        );
+    }
+
+    #[test]
+    fn the_observe_rows_are_always_built_and_off_by_default() {
+        let rows: Vec<(&str, &str)> = ADDONS
+            .iter()
+            .filter(|row| row.kind == AddonKind::Observe)
+            .map(|row| (row.kind.name(), row.name))
+            .collect();
+        assert_eq!(rows, [("observe", "log"), ("observe", "prometheus")]);
+        for addon in ObserveAddon::ALL {
+            let row = addon.descriptor();
+            assert_eq!(row.name, addon.name());
+            assert!(row.compiled && row.feature.is_none() && row.capabilities.is_empty());
+            assert_eq!(ObserveAddon::parse(addon.name()), Some(addon));
+            assert_eq!(
+                ObserveAddon::parse(&format!(" {}\t", addon.name())),
+                Some(addon)
+            );
+        }
+        // exact: no case folding, no near-misses, no alias for a legacy name
+        for rejected in ["Log", "PROMETHEUS", "logs", "metrics", "", "none"] {
+            assert_eq!(ObserveAddon::parse(rejected), None, "{rejected:?}");
+        }
+        assert_eq!(
+            serde_json::to_value(AddonKind::Observe).unwrap(),
+            serde_json::json!("observe")
         );
     }
 }

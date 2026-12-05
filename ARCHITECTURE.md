@@ -375,6 +375,20 @@ them into one ranking with **RRF** (`bin/memory_fusion.py`): each memory scores
   item's `rerank_score` and whether it was injected, so the effect can be measured offline
   (`tests/recall_eval/rerank_sim.py`).
 
+## 4c-bis. Recall telemetry (the `observe` add-ons)
+A recall that silently degrades (a vector leg timing out, a graph that was never built) still
+returns something, so it needs its own trace. The `observe` add-on kind (`addons.observe`, a set,
+default empty) adds two pieces. `log` has each recall measure itself (`Output::trace`: per-leg
+latency and hit counts; `observe::classify_leg` turns the free-text leg statuses into
+`ok|timeout|error|skipped|disabled` plus a closed reason) and the caller (the hook, `engram-mcp`,
+`GET /api/v1/recall`) append one content-free JSON line to `<log dir>/observe/recall.jsonl`:
+counts and closed words, never prompt or memory text, best effort and never failing the recall.
+`prometheus` serves `GET /metrics` on `engram-app` by reading that file back, because the hook
+and the MCP server are separate short-lived processes that no in-process counter could see.
+Atlas's **Recall health** page summarises the same file. Code: `crates/engram-hybrid/src/observe.rs`
+and `observe/metrics.rs`; selection: `Config::observe_selection`, mirrored by `bin/engram_addons.py`
+and pinned by `tests/fixtures/observe_cases.json`.
+
 ## 4d. The wiki corpus (Obsidian) — OPTIONAL
 
 The wiki is an **add-on** (`wiki/vault` in the registry, §4a), always built and switched by

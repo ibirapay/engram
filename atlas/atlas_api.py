@@ -787,6 +787,221 @@ def atlas_addons():
     return listing
 
 
+# ---- recall health (the `log` observe add-on) -----------------------------------------
+# One JSON line per recall in <log dir>/observe/recall.jsonl (crates/engram-hybrid
+# src/observe.rs owns the schema: counts, durations and closed words, never prompt or
+# memory text). This summarises it; it never writes it.
+_recall_health_cache: dict[str, tuple[float, dict]] = {}
+_RECALL_HEALTH_TTL = 10.0
+_RECALL_LOG_READ_MAX = 24 << 20      # bytes read per file: far above the 8 MiB rotation cap
+_RECALL_WINDOW_MAX_S = 30 * 86400
+_RECALL_LEGS = ("keyword", "vector", "graph")
+_RECALL_BUCKETS = (300, 900, 1800, 3600, 7200, 21600, 43200, 86400)
+_WINDOW_UNITS = {"m": 60, "h": 3600, "d": 86400}
+
+
+def _observe_dir() -> Path:
+    """Where the Rust side writes telemetry: ENGRAM_LOG_DIR, else <engram home>/logs."""
+    base = (os.environ.get("ENGRAM_LOG_DIR") or "").strip()
+    return (Path(base) if base else ENGRAM_BIN / "logs") / "observe"
+
+
+def _parse_window(text: str) -> tuple[str, int]:
+    """'24h' | '90m' | '7d' (or bare seconds) -> (canonical text, seconds); anything else,
+    or a window over 30 days, is the 24 h default."""
+    raw = (text or "").strip().lower()
+    match = re.fullmatch(r"(\d{1,5})([mhd]?)", raw)
+    if match:
+        seconds = int(match.group(1)) * _WINDOW_UNITS.get(match.group(2) or "", 1)
+        if 60 <= seconds <= _RECALL_WINDOW_MAX_S:
+            return raw, seconds
+    return "24h", 86400
+
+
+def _percentile(sorted_values: list, fraction: float):
+    """Nearest-rank percentile of an ascending list; None when empty."""
+    if not sorted_values:
+        return None
+    rank = max(1, int(-(-fraction * len(sorted_values) // 1)))
+    return sorted_values[min(rank, len(sorted_values)) - 1]
+
+
+def _recall_log_lines(directory: Path, since: float):
+    """Parsed records at or after `since` from recall.jsonl.1 then recall.jsonl, plus the
+    count of lines that were not records. Each file is read through a size cap, from its
+    tail, so a runaway file cannot cost unbounded memory."""
+    records, skipped = [], 0
+    for name in ("recall.jsonl.1", "recall.jsonl"):
+        path = directory / name
+        try:
+            with open(path, "rb") as handle:
+                size = path.stat().st_size
+                if size > _RECALL_LOG_READ_MAX:
+                    handle.seek(size - _RECALL_LOG_READ_MAX)
+                    handle.readline()          # a partial line
+                data = handle.read()
+        except OSError:
+            continue
+        for raw in data.splitlines():
+            if not raw.strip():
+                continue
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                skipped += 1
+                continue
+            if not isinstance(record, dict) or not isinstance(record.get("v"), int) \
+                    or not isinstance(record.get("ts"), (int, float)):
+                skipped += 1
+                continue
+            if record["ts"] >= since:
+                records.append(record)
+    return records, skipped
+
+
+def _observe_hint(directory: Path) -> tuple[bool | None, str]:
+    """(is the log add-on on?, what to tell the operator) for a log that is absent or
+    holds nothing in the window. None = the installed helper cannot say."""
+    enabled = None
+    try:
+        cfg = base.memory_ai.load()
+        if _addons is not None and hasattr(_addons, "observe_enabled"):
+            enabled = bool(_addons.observe_enabled(cfg, "log"))
+    except Exception:
+        enabled = None
+    path = directory / "recall.jsonl"
+    if enabled is False:
+        return enabled, ("Recall telemetry is off. Set `addons: {observe: [log]}` in engram.yaml "
+                         "(add `prometheus` for GET /metrics); each recall then appends one "
+                         "content-free line to %s." % path)
+    if enabled is None:
+        return enabled, ("No recall telemetry found at %s. It is written when `addons.observe` "
+                         "lists `log` (this install's engram_addons.py cannot say whether it does)."
+                         % path)
+    return enabled, ("The log add-on is on, but %s has no recalls in this window yet. A recall "
+                     "from the prompt hook, the MCP server or the API writes the first line." % path)
+
+
+def _recall_summary(records: list, now: float, window_s: int, skipped: int) -> dict:
+    first = min((r["ts"] for r in records), default=now)
+    span = max(60.0, min(float(window_s), now - first))
+    sources: dict[str, int] = {}
+    outcomes = {"ok": 0, "timeout": 0, "error": 0}
+    totals: list = []
+    legs = {name: {"status": {k: 0 for k in ("ok", "timeout", "error", "skipped", "disabled")},
+                   "ms": [], "hits": 0} for name in _RECALL_LEGS}
+    failures: dict[tuple, int] = {}
+    floor_counts = [0, 0, 0]
+    floor_recalls = results = scored = 0
+    bucket_s = next((b for b in _RECALL_BUCKETS if b * 24 >= window_s), _RECALL_BUCKETS[-1])
+    series: dict[int, dict] = {}
+    for record in records:
+        source = record.get("source") if record.get("source") in ("hook", "mcp", "api") else "other"
+        sources[source] = sources.get(source, 0) + 1
+        outcome = record.get("outcome") if record.get("outcome") in outcomes else "ok"
+        outcomes[outcome] += 1
+        if isinstance(record.get("total_ms"), (int, float)):
+            totals.append(record["total_ms"])
+        degraded = outcome != "ok"
+        if outcome != "ok":
+            key = ("recall", outcome, str(record.get("error") or outcome))
+            failures[key] = failures.get(key, 0) + 1
+        for name in _RECALL_LEGS:
+            leg = (record.get("legs") or {}).get(name)
+            if not isinstance(leg, dict):
+                continue
+            status = leg.get("status") if leg.get("status") in legs[name]["status"] else None
+            if status is None:
+                continue
+            legs[name]["status"][status] += 1
+            if status in ("ok", "timeout", "error"):
+                if isinstance(leg.get("ms"), (int, float)):
+                    legs[name]["ms"].append(leg["ms"])
+                legs[name]["hits"] += int(leg.get("hits") or 0) if status == "ok" else 0
+            if status in ("timeout", "error"):
+                degraded = True
+                key = (name, status, str(leg.get("reason") or status))
+                failures[key] = failures.get(key, 0) + 1
+        floor = record.get("floor")
+        if isinstance(floor, dict):
+            floor_recalls += 1
+            for slot, key in enumerate(("kept", "dropped", "unknown")):
+                floor_counts[slot] += int(floor.get(key) or 0)
+        if outcome == "ok":
+            results += int(record.get("results") or 0)
+            scored += int(record.get("scored") or 0)
+        bucket = int(record["ts"] // bucket_s) * bucket_s
+        point = series.setdefault(bucket, {"ts": bucket, "recalls": 0, "degraded": 0})
+        point["recalls"] += 1
+        point["degraded"] += 1 if degraded else 0
+    leg_rows = {}
+    for name, data in legs.items():
+        ran = sum(data["status"][k] for k in ("ok", "timeout", "error"))
+        ms = sorted(data["ms"])
+        leg_rows[name] = {
+            "status": data["status"], "runs": ran,
+            "p50_ms": _percentile(ms, 0.5), "p95_ms": _percentile(ms, 0.95),
+            "timeout_rate": round(data["status"]["timeout"] / ran, 4) if ran else None,
+            "error_rate": round(data["status"]["error"] / ran, 4) if ran else None,
+            "avg_hits": round(data["hits"] / data["status"]["ok"], 2) if data["status"]["ok"] else None,
+        }
+    failure_rows = [{"leg": leg, "status": status, "reason": reason, "count": count,
+                     "share": round(count / len(records), 4)}
+                    for (leg, status, reason), count in
+                    sorted(failures.items(), key=lambda item: (-item[1], item[0]))[:6]]
+    judged = sum(floor_counts)
+    totals.sort()
+    return {
+        "recalls": len(records), "span_seconds": int(span),
+        "per_hour": round(len(records) / (span / 3600.0), 2),
+        "sources": sources, "outcomes": outcomes,
+        "total_ms": {"p50": _percentile(totals, 0.5), "p95": _percentile(totals, 0.95)},
+        "legs": leg_rows,
+        "floor": {"recalls": floor_recalls, "kept": floor_counts[0], "dropped": floor_counts[1],
+                  "unknown": floor_counts[2],
+                  "unknown_rate": round(floor_counts[2] / judged, 4) if judged else None},
+        "unscored_rate": round(1 - scored / results, 4) if results else None,
+        "top_failure": failure_rows[0] if failure_rows else None,
+        "failures": failure_rows,
+        "bucket_seconds": bucket_s,
+        "series": [series[key] for key in sorted(series)],
+        "skipped_lines": skipped,
+    }
+
+
+def _recall_health(window: str) -> dict:
+    label, window_s = _parse_window(window)
+    directory = _observe_dir()
+    now = time.time()
+    records, skipped = _recall_log_lines(directory, now - window_s)
+    out = {"available": False, "window": label, "window_seconds": window_s,
+           "path": str(directory / "recall.jsonl"), "generated_at": int(now),
+           "enabled": None, "hint": None}
+    if not records:
+        out["enabled"], out["hint"] = _observe_hint(directory)
+        out["skipped_lines"] = skipped
+        return out
+    out.update({"available": True, "enabled": True, **_recall_summary(records, now, window_s, skipped)})
+    return out
+
+
+@app.get("/api/atlas/recall-health")
+def atlas_recall_health(window: str = Query("24h")):
+    """What the recall telemetry log says about recall health over `window` (30m, 24h,
+    7d; at most 30 days): per-leg p50/p95 latency and timeout/error rates, the share of
+    floor decisions that were "unknown" (no cosine, because the vector leg failed),
+    recalls per hour, the commonest failure and a time series. Read-only and
+    content-free. Without a log (the `log` add-on is off, or nothing was recalled in the
+    window) it answers `available: false` and a `hint`, like /api/atlas/addons."""
+    key = window if isinstance(window, str) else "24h"
+    cached = _recall_health_cache.get(key)
+    if cached and time.monotonic() - cached[0] < _RECALL_HEALTH_TTL:
+        return cached[1]
+    report = _recall_health(key)
+    _recall_health_cache[key] = (time.monotonic(), report)
+    return report
+
+
 @app.get("/api/atlas/tenants")
 def atlas_tenants():
     """The configured tenants and, for each, the memory stores (slugs) it owns,
