@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased — 2.0 integration
+## 2.0.0 — a modular core with add-ons
 
-Local carries merged on top of upstream 1.9.2.
+Built on upstream 1.9.2, with this fork's local carries merged in.
 
 **In short: 2.0 is a modular core with add-ons.** What 1.5.0 and 1.6.0 removed (the Neo4j
 native backend, Graphiti and its tools) and what 53fada3 switched off (the wiki MCP tools)
