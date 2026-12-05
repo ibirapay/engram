@@ -295,6 +295,47 @@ fn no_prompt_or_memory_text_reaches_a_line() {
     }
 }
 
+/// `scored` counts the results the line reports, never a wider pool (a reranker's
+/// candidates): the summary divides it by `results`.
+#[test]
+fn scored_counts_the_reported_results() {
+    let mut out = output(
+        &[("keyword", "ok")],
+        vec![
+            item("a.md", "a", Some(0.7)),
+            item("b.md", "b", None),
+            item("c.md", "c", Some(0.5)),
+        ],
+    );
+    out.trace.scored = 12;
+    let line = build_record(&observation(Some(&out)), 1);
+    assert_eq!(line["results"], 3);
+    assert_eq!(line["scored"], 2);
+}
+
+/// Rotation and the append share one lock: a held lock drops the line instead of
+/// racing another writer's rotation.
+#[test]
+fn a_contended_log_lock_drops_the_line() {
+    let dir = scratch("lock");
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("recall.jsonl.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    append(&dir, &serde_json::json!({"v": 1}));
+    assert!(!log_path(&dir).exists());
+    held.unlock().unwrap();
+    append(&dir, &serde_json::json!({"v": 1}));
+    assert_eq!(
+        std::fs::read_to_string(log_path(&dir)).unwrap(),
+        "{\"v\":1}\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn prompt_length_counts_characters_not_bytes() {
     let prompt = "ação de memória — 日本語";

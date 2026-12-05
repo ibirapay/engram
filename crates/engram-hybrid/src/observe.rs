@@ -360,7 +360,12 @@ pub fn build_record(observation: &Observation<'_>, now_secs: u64) -> Value {
         "legs": legs,
         "fused": trace.map_or(0, |trace| trace.fused),
         "results": observation.output.map_or(0, |output| output.results.len()),
-        "scored": trace.map_or(0, |trace| trace.scored),
+        // Counted over the same results as `results`: with a reranker the trace saw the
+        // whole candidate pool, and a pool-wide count over a k-wide denominator gave the
+        // summary negative unscored rates.
+        "scored": observation.output.map_or(0, |output| {
+            output.results.iter().filter(|item| item.cosine.is_some()).count()
+        }),
         "floor": observation.floor.map(|floor| json!({
             "min_cosine": floor.min_cosine,
             "mode": floor.mode,
@@ -403,7 +408,8 @@ pub fn log_path(dir: &Path) -> PathBuf {
 /// Append one line to the telemetry log in `dir`, rotating once past the cap.
 /// Best effort by construction: it returns nothing, and a failure of any step (no
 /// directory, a full disk, a read-only mount) is dropped, so telemetry can never cost
-/// a recall its answer or add a failure mode to the hook. No fsync, one `write`.
+/// a recall its answer or add a failure mode to the hook. No fsync, one `write`, under
+/// a lock shared with every other writer (see below).
 pub fn append(dir: &Path, record: &Value) {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -414,10 +420,29 @@ pub fn append(dir: &Path, record: &Value) {
             .create(dir);
     }
     let path = log_path(dir);
-    let over = |path: &Path| std::fs::metadata(path).is_ok_and(|meta| meta.len() > LOG_MAX_BYTES);
-    // Checked twice: two recalls finishing together both see the oversized file, and
-    // the second rename would otherwise replace the generation the first just made.
-    if over(&path) && over(&path) {
+    // Rotation and the append run under one interprocess lock, taken without waiting:
+    // two recalls finishing together would otherwise both see the oversized file, and
+    // the second rename would replace the generation the first just kept. A contended
+    // lock is retried for at most ~20 ms (it is held for one rename and one write, but a
+    // concurrent fork can briefly carry the descriptor until its exec), then the line is
+    // dropped (best effort) rather than delay the hook any further.
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join("recall.jsonl.lock"))
+    else {
+        return;
+    };
+    let mut attempts = 0;
+    while lock.try_lock().is_err() {
+        attempts += 1;
+        if attempts > 20 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_MAX_BYTES) {
         let _ = std::fs::rename(&path, dir.join("recall.jsonl.1"));
     }
     let Ok(mut file) = std::fs::OpenOptions::new()
