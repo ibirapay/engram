@@ -11,7 +11,7 @@
 mod secret;
 pub use secret::Secret;
 
-use engram_addons::{GraphAddon, WikiMode};
+use engram_addons::{GraphAddon, RerankAddon, WikiMode};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -68,6 +68,10 @@ pub struct Config {
     pub addons: Addons,
     #[serde(default)]
     pub recall: Recall,
+    /// The `rerank:` block: where the cross-encoder lives and how many candidates it
+    /// scores. Read only when `addons.rerank` selects an add-on; see [`Rerank`].
+    #[serde(default, skip_serializing_if = "Rerank::is_default")]
+    pub rerank: Rerank,
     /// The languages the stores under this config are written in.
     ///
     /// Declared, never detected: no part of recall looks at a prompt's language,
@@ -114,6 +118,12 @@ pub struct Addons {
     /// absent or null. Any YAML value loads; [`Config::wiki_selection`] reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wiki: Option<serde_yaml::Value>,
+    /// `addons.rerank` as written, kept verbatim so a save round-trips it. Like the
+    /// wiki, any YAML value loads and [`Config::rerank_selection`] reads it: a name this
+    /// binary does not know leaves reranking off and is reported, never a failed load
+    /// (an unloadable config turns the whole prompt hook off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank: Option<serde_yaml::Value>,
     /// Keys under `addons:` this binary does not know, sorted. Reported, never fatal.
     #[serde(skip)]
     pub unknown: Vec<String>,
@@ -122,7 +132,10 @@ pub struct Addons {
 impl Addons {
     /// True when the block holds nothing: absent, `{}` or null.
     pub fn is_empty(&self) -> bool {
-        self.graph.is_none() && self.wiki.is_none() && self.unknown.is_empty()
+        self.graph.is_none()
+            && self.wiki.is_none()
+            && self.rerank.is_none()
+            && self.unknown.is_empty()
     }
 }
 
@@ -147,9 +160,14 @@ impl<'de> Deserialize<'de> for Addons {
             None | Some(serde_yaml::Value::Null) => None,
             Some(value) => Some(value),
         };
+        let rerank = match map.remove("rerank") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(value),
+        };
         Ok(Self {
             graph,
             wiki,
+            rerank,
             unknown: map.into_keys().collect(),
         })
     }
@@ -200,6 +218,38 @@ pub struct WikiSelection {
     /// otherwise the trimmed text, a number as text, or `(a list)` / `(a mapping)`.
     pub raw: String,
     pub source: WikiSource,
+}
+
+/// Where [`Config::rerank_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RerankSource {
+    /// `addons.rerank`, with a value.
+    Addons,
+    /// Absent, null or a blank string: nothing was said.
+    Default,
+}
+
+/// What `addons.rerank` says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RerankSelection {
+    /// `Err(raw)` is a value that names no rerank add-on.
+    pub addon: Result<RerankAddon, String>,
+    /// The canonical word whenever the value is recognised (YAML `false` is `none`),
+    /// otherwise the trimmed text, a number as text, or `(a list)` / `(a mapping)`.
+    pub raw: String,
+    pub source: RerankSource,
+}
+
+/// Whether recall reranks, resolved from `addons.rerank` and the `rerank:` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RerankState {
+    /// `none`: recall is exactly what it was.
+    Off,
+    /// An add-on is selected and has a URL.
+    On,
+    /// Selected, but it cannot run; the text says why. Recall is not reranked and
+    /// reports the text in `legs.rerank`.
+    Broken(String),
 }
 
 /// One agent identity: which memory stores it owns, and which vault it reads.
@@ -453,6 +503,112 @@ impl Inject {
             (floor, mode)
         })
     }
+}
+
+/// `rerank:` — the cross-encoder behind `addons.rerank: llama_cpp`.
+///
+/// Every key has a default that keeps today's behaviour (nothing is reranked until
+/// `addons.rerank` selects an add-on), and the numeric ones are read through the
+/// accessors, which turn a nonsense value (`0`, a NaN) into the default rather than a
+/// reranker that scores nothing.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Rerank {
+    /// The rerank server: its base URL (`http://host:8082`, `.../v1`) or the full
+    /// `.../v1/rerank` endpoint. Empty (the default) means none.
+    #[serde(default)]
+    pub url: String,
+    /// The model name sent in the request (`bge-reranker-v2-m3`). Servers that serve
+    /// one model ignore it (llama-server); hosted ones need it. Omitted when empty.
+    #[serde(default)]
+    pub model: String,
+    /// Sent as `Authorization: Bearer` when set.
+    #[serde(default)]
+    pub api_key: Secret,
+    /// How many of the fused results are reranked. Default 12.
+    #[serde(default = "default_rerank_candidates")]
+    pub candidates: usize,
+    /// The rerank call's own deadline, in milliseconds. In the prompt hook it is also
+    /// capped by what is left of `recall.inject.timeout_ms`. Default 800.
+    #[serde(default = "default_rerank_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Drop reranked candidates scoring below this. Unset (the default) drops
+    /// nothing. The scale is the server's own: llama-server returns raw logits
+    /// (negative for an unrelated pair), Jina-style servers 0..1.
+    #[serde(default)]
+    pub min_score: Option<f64>,
+    /// The cap on each candidate's text, in characters. The text is what the vector
+    /// indexer embeds (name, description and the start of the body). Default 1800.
+    #[serde(default = "default_rerank_doc_chars")]
+    pub doc_chars: usize,
+}
+
+impl Default for Rerank {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            model: String::new(),
+            api_key: Secret::default(),
+            candidates: default_rerank_candidates(),
+            timeout_ms: default_rerank_timeout_ms(),
+            min_score: None,
+            doc_chars: default_rerank_doc_chars(),
+        }
+    }
+}
+
+/// Most candidates one call may carry: more costs latency the hook cannot afford.
+pub const RERANK_MAX_CANDIDATES: usize = 50;
+/// The shortest candidate text worth scoring.
+pub const RERANK_MIN_DOC_CHARS: usize = 200;
+
+impl Rerank {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `candidates`, 1 to [`RERANK_MAX_CANDIDATES`]; `0` is the default.
+    pub fn candidates(&self) -> usize {
+        match self.candidates {
+            0 => default_rerank_candidates(),
+            count => count.min(RERANK_MAX_CANDIDATES),
+        }
+    }
+
+    /// `timeout_ms` as a duration; `0` is the default.
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(match self.timeout_ms {
+            0 => default_rerank_timeout_ms(),
+            ms => ms,
+        })
+    }
+
+    /// `doc_chars`, at least [`RERANK_MIN_DOC_CHARS`]; `0` is the default.
+    pub fn doc_chars(&self) -> usize {
+        match self.doc_chars {
+            0 => default_rerank_doc_chars(),
+            chars => chars.max(RERANK_MIN_DOC_CHARS),
+        }
+    }
+
+    /// `min_score` when it is a number (a YAML `.nan` is no threshold).
+    pub fn min_score(&self) -> Option<f64> {
+        self.min_score.filter(|score| score.is_finite())
+    }
+
+    /// The configured URL, trimmed.
+    pub fn endpoint_url(&self) -> &str {
+        self.url.trim()
+    }
+}
+
+fn default_rerank_candidates() -> usize {
+    12
+}
+fn default_rerank_timeout_ms() -> u64 {
+    800
+}
+fn default_rerank_doc_chars() -> usize {
+    1800
 }
 
 fn default_true() -> bool {
@@ -835,6 +991,72 @@ impl Config {
         }
     }
 
+    /// What `addons.rerank` selects. Pure and never fails: a value that names no add-on
+    /// comes back as `addon: Err(raw)` and reranking is off.
+    ///
+    /// A string is trimmed and read exactly (`none`, `llama_cpp`); YAML `false` is
+    /// `none`; absent, null and a blank string are the default, `none`.
+    pub fn rerank_selection(&self) -> RerankSelection {
+        use serde_yaml::Value;
+        let known = |addon: RerankAddon| RerankSelection {
+            addon: Ok(addon),
+            raw: addon.name().to_string(),
+            source: RerankSource::Addons,
+        };
+        let unknown = |raw: String| RerankSelection {
+            addon: Err(raw.clone()),
+            raw,
+            source: RerankSource::Addons,
+        };
+        let default = || RerankSelection {
+            addon: Ok(RerankAddon::DEFAULT),
+            raw: RerankAddon::DEFAULT.name().to_string(),
+            source: RerankSource::Default,
+        };
+        match &self.addons.rerank {
+            None | Some(Value::Null) => default(),
+            Some(Value::Bool(false)) => known(RerankAddon::None),
+            Some(Value::Bool(true)) => unknown("true".to_string()),
+            Some(Value::String(text)) if text.trim().is_empty() => default(),
+            Some(Value::String(text)) => match RerankAddon::parse(text) {
+                Some(addon) => known(addon),
+                None => unknown(text.trim().to_string()),
+            },
+            Some(Value::Number(number)) => unknown(number.to_string()),
+            Some(Value::Sequence(_)) => unknown("(a list)".to_string()),
+            Some(Value::Mapping(_)) => unknown("(a mapping)".to_string()),
+            Some(Value::Tagged(_)) => unknown("(a tagged value)".to_string()),
+        }
+    }
+
+    /// Why `addons.rerank` cannot do what it asks, or `None`: a name no add-on has, or
+    /// `llama_cpp` with no `rerank.url`. The texts are pinned by the shared fixture
+    /// (`tests/fixtures/addon_rerank.json`) and are the Python twin's, byte for byte.
+    pub fn rerank_problem(&self) -> Option<String> {
+        match self.rerank_selection().addon {
+            Err(raw) => Some(format!(
+                "addons.rerank: unknown rerank add-on '{raw}' (known: {}); \
+                 reranking is off until it is fixed",
+                RerankAddon::ALL.map(RerankAddon::name).join(", ")
+            )),
+            Ok(RerankAddon::LlamaCpp) if self.rerank.endpoint_url().is_empty() => Some(
+                "addons.rerank is llama_cpp but rerank.url is not set; reranking is off \
+                 until it is"
+                    .to_string(),
+            ),
+            Ok(_) => None,
+        }
+    }
+
+    /// Whether recall reranks: [`RerankState::On`] only for a selected add-on with a URL.
+    pub fn rerank_state(&self) -> RerankState {
+        match (self.rerank_selection().addon, self.rerank_problem()) {
+            (_, Some(problem)) => RerankState::Broken(problem),
+            (Ok(RerankAddon::LlamaCpp), None) => RerankState::On,
+            _ => RerankState::Off,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.embed.dim == 0 {
             return Err(ConfigError::Invalid(
@@ -849,6 +1071,9 @@ impl Config {
         }
         if !self.vector_store.url.is_empty() {
             endpoint(&self.vector_store.url, "vector_store.url")?;
+        }
+        if !self.rerank.endpoint_url().is_empty() {
+            endpoint(self.rerank.endpoint_url(), "rerank.url")?;
         }
         // `embed_endpoint()` documents a fallback to `llama_cpp.url`, so require
         // the *effective* endpoint rather than `embed.url` specifically —
@@ -1674,6 +1899,141 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    fn rerank_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../tests/fixtures/addon_rerank.json")).unwrap()
+    }
+
+    #[test]
+    fn rerank_cases_match_the_shared_fixture() {
+        let fixture = rerank_fixture();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 15, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.rerank_selection();
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                selection.addon.as_ref().ok().map(|addon| addon.name()),
+                case["expected_addon"].as_str(),
+                "{name}"
+            );
+            if let Err(raw) = &selection.addon {
+                assert_eq!(raw, &selection.raw, "{name}");
+            }
+            assert_eq!(
+                match selection.source {
+                    RerankSource::Addons => "addons",
+                    RerankSource::Default => "default",
+                },
+                case["expected_source"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                config.rerank_problem().as_deref(),
+                case["expected_problem"].as_str(),
+                "{name}"
+            );
+            // the state is the problem or the selection, nothing else
+            match (config.rerank_problem(), selection.addon) {
+                (Some(problem), _) => {
+                    assert_eq!(
+                        config.rerank_state(),
+                        RerankState::Broken(problem),
+                        "{name}"
+                    )
+                }
+                (None, Ok(RerankAddon::LlamaCpp)) => {
+                    assert_eq!(config.rerank_state(), RerankState::On, "{name}")
+                }
+                (None, _) => assert_eq!(config.rerank_state(), RerankState::Off, "{name}"),
+            }
+        }
+    }
+
+    /// Nothing changes for a config that never mentions reranking, and an `addons:`
+    /// block that does is kept as written when the config is saved.
+    #[test]
+    fn rerank_defaults_keep_todays_behaviour_and_round_trip() {
+        let config = from_yaml("backend: ollama\n");
+        assert_eq!(config.rerank_state(), RerankState::Off);
+        assert!(config.rerank.is_default());
+        assert_eq!(config.rerank.candidates(), 12);
+        assert_eq!(
+            config.rerank.timeout(),
+            std::time::Duration::from_millis(800)
+        );
+        assert_eq!(config.rerank.doc_chars(), 1800);
+        assert_eq!(config.rerank.min_score(), None);
+        // defaults are not written back out: a save leaves the file as it was
+        let saved = serde_yaml::to_string(&config).unwrap();
+        assert!(!saved.contains("rerank"), "{saved}");
+        assert!(config.addons.is_empty());
+
+        let config = from_yaml(
+            "backend: ollama\naddons: {rerank: llama_cpp}\n\
+             rerank: {url: 'http://127.0.0.1:8082', model: m, candidates: 8, timeout_ms: 300, \
+             min_score: -2.5, doc_chars: 900, api_key: sekrit}\n",
+        );
+        assert_eq!(config.rerank_state(), RerankState::On);
+        assert_eq!(config.rerank.candidates(), 8);
+        assert_eq!(
+            config.rerank.timeout(),
+            std::time::Duration::from_millis(300)
+        );
+        assert_eq!(config.rerank.doc_chars(), 900);
+        assert_eq!(config.rerank.min_score(), Some(-2.5));
+        let saved = serde_yaml::to_string(&config).unwrap();
+        assert!(saved.contains("rerank: llama_cpp"), "{saved}");
+        assert!(saved.contains("min_score: -2.5"), "{saved}");
+        assert!(!saved.contains("sekrit"), "the api key never serialises");
+        assert!(!format!("{:?}", config.rerank).contains("sekrit"));
+    }
+
+    /// A nonsense number is the default or the nearest sane value, never a reranker
+    /// that scores nothing; a bad URL is a load error like every other endpoint.
+    #[test]
+    fn rerank_numbers_are_clamped_and_the_url_is_validated() {
+        let config =
+            from_yaml("rerank: {candidates: 0, timeout_ms: 0, doc_chars: 0, min_score: .nan}\n");
+        assert_eq!(config.rerank.candidates(), 12);
+        assert_eq!(
+            config.rerank.timeout(),
+            std::time::Duration::from_millis(800)
+        );
+        assert_eq!(config.rerank.doc_chars(), 1800);
+        assert_eq!(config.rerank.min_score(), None);
+        let config = from_yaml("rerank: {candidates: 5000, doc_chars: 5}\n");
+        assert_eq!(config.rerank.candidates(), RERANK_MAX_CANDIDATES);
+        assert_eq!(config.rerank.doc_chars(), RERANK_MIN_DOC_CHARS);
+
+        for bad in ["not a url", "ftp://host/x", "http://user:pw@host:1"] {
+            let config: Config =
+                serde_yaml::from_str(&format!("rerank: {{url: '{bad}'}}\n")).unwrap();
+            assert!(config.validate().is_err(), "{bad}");
+        }
+        // the reranker's own url may be a bare host:port: no /v1 is required here
+        from_yaml("rerank: {url: 'http://127.0.0.1:8082'}\n");
+    }
+
+    /// An `addons.rerank` of any shape loads: the config is never unloadable for it.
+    #[test]
+    fn any_addons_rerank_value_loads() {
+        for value in ["3", "[a, b]", "{a: b}", "1.5", "true", "''", "~", "bogus"] {
+            let config = from_yaml(&format!("addons: {{rerank: {value}}}\n"));
+            assert!(matches!(
+                config.rerank_state(),
+                RerankState::Off | RerankState::Broken(_)
+            ));
+        }
+        let config = from_yaml("addons: {rerank: bogus, future_key: 1}\n");
+        assert_eq!(config.addons.unknown, ["future_key"]);
     }
 
     /// Unknown never fails the load: the config loads, the wiki is off everywhere
