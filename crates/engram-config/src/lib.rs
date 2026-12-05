@@ -11,7 +11,7 @@
 mod secret;
 pub use secret::Secret;
 
-use engram_addons::{GraphAddon, WikiMode};
+use engram_addons::{GraphAddon, VectorAddon, WikiMode};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -102,14 +102,18 @@ pub struct Config {
 /// [`Addons::unknown`]. That is what lets a config written by a later 2.x still load
 /// here, and is why this type has a hand-written `Deserialize` (a derive would drop
 /// the unknown names, and `deny_unknown_fields` would turn them into a failed load
-/// for recall, the hook and the MCP server). `addons.graph` stays strictly typed (a
-/// non-string does not load); `addons.wiki` is deliberately not.
+/// for recall, the hook and the MCP server). `addons.graph` and `addons.vector` stay
+/// strictly typed (a non-string does not load); `addons.wiki` is deliberately not.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Addons {
     /// `sqlite`, `neo4j` or `graphiti`; the legacy spellings `native` and
     /// `graphiti_compat` are accepted as aliases. Not checked at load time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<String>,
+    /// `qdrant` or `sqlite`: which store serves the vector leg when
+    /// `vector_store.enabled` is on. Absent means `qdrant`. Not checked at load time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<String>,
     /// `addons.wiki` as written, kept verbatim so a save round-trips it. `None` is
     /// absent or null. Any YAML value loads; [`Config::wiki_selection`] reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,7 +126,10 @@ pub struct Addons {
 impl Addons {
     /// True when the block holds nothing: absent, `{}` or null.
     pub fn is_empty(&self) -> bool {
-        self.graph.is_none() && self.wiki.is_none() && self.unknown.is_empty()
+        self.graph.is_none()
+            && self.vector.is_none()
+            && self.wiki.is_none()
+            && self.unknown.is_empty()
     }
 }
 
@@ -142,6 +149,13 @@ impl<'de> Deserialize<'de> for Addons {
             Some(serde_yaml::Value::String(value)) => Some(value),
             Some(_) => return Err(D::Error::custom("addons.graph must be a string")),
         };
+        // `vector` is typed like `graph`: null is unset, a non-string is a type error,
+        // and an unknown name loads and is reported by `vector_selection`.
+        let vector = match map.remove("vector") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(serde_yaml::Value::String(value)) => Some(value),
+            Some(_) => return Err(D::Error::custom("addons.vector must be a string")),
+        };
         // `wiki` takes any value: an unrecognised one is reported, never a load error.
         let wiki = match map.remove("wiki") {
             None | Some(serde_yaml::Value::Null) => None,
@@ -149,6 +163,7 @@ impl<'de> Deserialize<'de> for Addons {
         };
         Ok(Self {
             graph,
+            vector,
             wiki,
             unknown: map.into_keys().collect(),
         })
@@ -178,6 +193,38 @@ pub struct GraphSelection {
     /// resolves to `neo4j`, so a refusal can repeat the operator's own spelling.
     pub raw: String,
     pub source: GraphSource,
+}
+
+/// Where [`Config::vector_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorSource {
+    /// `addons.vector`, with a value.
+    Addons,
+    /// Absent, null or blank: nothing was said, so the store is Qdrant as before 2.1.
+    Default,
+}
+
+/// The vector add-on a config selects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorSelection {
+    /// `Err(raw)` is a name this binary does not know.
+    pub addon: Result<VectorAddon, String>,
+    /// The value as written, trimmed.
+    pub raw: String,
+    pub source: VectorSource,
+}
+
+impl VectorSelection {
+    /// Why this selection cannot be opened, or `None` when it can: the operator hint for
+    /// an unknown name, shared by recall, the indexers and `engram-app addons list`.
+    pub fn refusal(&self) -> Option<String> {
+        let Err(raw) = &self.addon else { return None };
+        Some(format!(
+            "unknown vector add-on '{raw}' (known: {}); set addons.vector: sqlite or \
+             addons.vector: qdrant. The vector leg is off until then",
+            VectorAddon::ALL.map(VectorAddon::name).join(", ")
+        ))
+    }
 }
 
 /// Where [`Config::wiki_selection`] found its answer.
@@ -747,6 +794,30 @@ impl Config {
         };
         GraphSelection {
             addon: GraphAddon::parse(&raw).ok_or_else(|| raw.clone()),
+            raw,
+            source,
+        }
+    }
+
+    /// The vector add-on this install selects: `addons.vector` (non-empty after
+    /// trimming), else `qdrant`. Pure and never fails: an unknown name comes back as
+    /// `addon: Err(raw)`, with the hint in [`VectorSelection::refusal`].
+    ///
+    /// This picks the STORE; whether there is a vector leg at all is still
+    /// `vector_store.enabled`. There is no environment override.
+    pub fn vector_selection(&self) -> VectorSelection {
+        let written = self
+            .addons
+            .vector
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty());
+        let (raw, source) = match written {
+            Some(raw) => (raw.to_string(), VectorSource::Addons),
+            None => (VectorAddon::DEFAULT.name().to_string(), VectorSource::Default),
+        };
+        VectorSelection {
+            addon: VectorAddon::parse(&raw).ok_or_else(|| raw.clone()),
             raw,
             source,
         }
@@ -1797,6 +1868,68 @@ mod tests {
                 .and_then(|config| config.validate().map_err(|e| e.to_string()));
             assert!(loaded.is_err(), "{name}: {yaml:?} must not load");
         }
+    }
+
+    /// `addons.vector` is typed like `addons.graph`, and an unknown name loads.
+    #[test]
+    fn the_shared_vector_cases_select_and_the_unloadable_ones_do_not_load() {
+        let fixture = alias_fixture();
+        let cases = fixture["vector_selection_cases"].as_array().unwrap();
+        assert!(cases.len() >= 8);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.vector_selection();
+            assert_eq!(selection.raw, case["expected_raw"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                selection.addon.as_ref().ok().map(|addon| addon.name()),
+                case["expected_addon"].as_str(),
+                "{name}"
+            );
+            let source = match selection.source {
+                VectorSource::Addons => "addons",
+                VectorSource::Default => "default",
+            };
+            assert_eq!(source, case["expected_source"].as_str().unwrap(), "{name}");
+            assert_eq!(selection.refusal().is_some(), selection.addon.is_err(), "{name}");
+        }
+        for case in fixture["vector_unloadable_cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let yaml = case["yaml"].as_str().unwrap();
+            assert!(
+                serde_yaml::from_str::<Config>(yaml).is_err(),
+                "{name}: {yaml:?} must not load"
+            );
+        }
+    }
+
+    /// Nothing says anything about the vector store: it is Qdrant, as before 2.1, and the
+    /// config file is not rewritten with a vector key.
+    #[test]
+    fn the_vector_store_defaults_to_qdrant_and_round_trips() {
+        let config = from_yaml("backend: ollama\n");
+        let selection = config.vector_selection();
+        assert_eq!(selection.addon, Ok(VectorAddon::Qdrant));
+        assert_eq!(selection.source, VectorSource::Default);
+        assert!(!serde_yaml::to_string(&config).unwrap().contains("addons"));
+
+        let config = from_yaml("backend: ollama\naddons: {graph: neo4j, vector: sqlite}\n");
+        let again: Config = serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(again.addons, config.addons);
+        assert_eq!(again.vector_selection().addon, Ok(VectorAddon::Sqlite));
+        assert!(config.addons.unknown.is_empty());
+    }
+
+    /// The hint names the value as written and the two that work.
+    #[test]
+    fn an_unknown_vector_add_on_loads_and_says_what_to_write() {
+        let config = from_yaml("backend: ollama\naddons: {vector: pgvector}\n");
+        let selection = config.vector_selection();
+        assert_eq!(selection.addon, Err("pgvector".to_string()));
+        let hint = selection.refusal().unwrap();
+        assert!(hint.contains("unknown vector add-on 'pgvector'"), "{hint}");
+        assert!(hint.contains("known: qdrant, sqlite"), "{hint}");
+        assert!(hint.contains("addons.vector: sqlite"), "{hint}");
     }
 
     #[test]
