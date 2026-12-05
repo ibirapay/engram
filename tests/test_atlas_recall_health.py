@@ -271,6 +271,14 @@ def test_the_cache(claude, atlas, logs):
     check("refreshed", atlas.atlas_recall_health("24h")["recalls"], 2)
     # keyed by window
     check("another window", atlas.atlas_recall_health("1h")["window"], "1h")
+    # invalid windows share the default's entry, and the cache stays bounded
+    atlas._recall_health_cache.clear()
+    for i in range(200):
+        atlas.atlas_recall_health("junk-%d" % i)
+    check("invalid windows share one entry", list(atlas._recall_health_cache), ["24h"])
+    for i in range(1, 60):
+        atlas.atlas_recall_health("%dm" % (i + 60))
+    check("bounded", len(atlas._recall_health_cache) <= atlas._RECALL_HEALTH_KEYS, True)
 
 
 def test_the_log_dir(claude, atlas, logs):

@@ -793,6 +793,7 @@ def atlas_addons():
 # memory text). This summarises it; it never writes it.
 _recall_health_cache: dict[str, tuple[float, dict]] = {}
 _RECALL_HEALTH_TTL = 10.0
+_RECALL_HEALTH_KEYS = 16
 _RECALL_LOG_READ_MAX = 24 << 20      # bytes read per file: far above the 8 MiB rotation cap
 _RECALL_WINDOW_MAX_S = 30 * 86400
 _RECALL_LEGS = ("keyword", "vector", "graph")
@@ -993,12 +994,20 @@ def atlas_recall_health(window: str = Query("24h")):
     recalls per hour, the commonest failure and a time series. Read-only and
     content-free. Without a log (the `log` add-on is off, or nothing was recalled in the
     window) it answers `available: false` and a `hint`, like /api/atlas/addons."""
-    key = window if isinstance(window, str) else "24h"
-    cached = _recall_health_cache.get(key)
-    if cached and time.monotonic() - cached[0] < _RECALL_HEALTH_TTL:
+    # Keyed by the window as parsed (every invalid spelling is the one 24 h default), and
+    # bounded: expired entries are dropped and at most _RECALL_HEALTH_KEYS are kept, so
+    # arbitrary query strings can neither grow the cache nor bypass it.
+    label, _ = _parse_window(window if isinstance(window, str) else "24h")
+    now = time.monotonic()
+    cached = _recall_health_cache.get(label)
+    if cached and now - cached[0] < _RECALL_HEALTH_TTL:
         return cached[1]
-    report = _recall_health(key)
-    _recall_health_cache[key] = (time.monotonic(), report)
+    report = _recall_health(label)
+    for key in [k for k, (at, _) in _recall_health_cache.items() if now - at >= _RECALL_HEALTH_TTL]:
+        _recall_health_cache.pop(key, None)
+    while len(_recall_health_cache) >= _RECALL_HEALTH_KEYS:
+        _recall_health_cache.pop(min(_recall_health_cache, key=lambda k: _recall_health_cache[k][0]))
+    _recall_health_cache[label] = (now, report)
     return report
 
 
