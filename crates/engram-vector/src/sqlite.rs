@@ -135,6 +135,17 @@ fn immediate(conn: &mut Connection) -> VectorResult<Transaction<'_>> {
     Transaction::new(conn, TransactionBehavior::Immediate).map_err(db)
 }
 
+/// Run blocking SQLite work on tokio's blocking pool. A search can wait on a lock (the
+/// busy timeout is seconds); on the runtime thread that wait would stall the prompt
+/// hook past its own deadline, which no async timeout can interrupt.
+async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> VectorResult<T> + Send + 'static,
+) -> VectorResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| db(format!("the vector search task failed: {error}")))?
+}
+
 fn corpus_name(corpus: Corpus) -> &'static str {
     match corpus {
         Corpus::Memory => "memory",
@@ -590,6 +601,49 @@ impl SqliteStore {
         normalise(&mut vector);
         Ok(Some(vector))
     }
+    /// [`MemoryVectors::search`] on the calling thread. Ranking and the payload lookups
+    /// run in ONE read transaction, so a concurrent upsert cannot pair a score from one
+    /// embedding with another's payload.
+    fn search_blocking(
+        &self,
+        vector: Vec<f32>,
+        limit: usize,
+        scope: Scope<'_>,
+    ) -> VectorResult<Vec<Hit>> {
+        self.read(|conn| {
+            let conn = &conn.unchecked_transaction().map_err(db)?;
+            let Some(query) = self.prepare_query(conn, vector)? else {
+                return Ok(Vec::new());
+            };
+            // Like Qdrant, no `score_threshold` at all unless a floor is set: a
+            // floor of 0.0 means "none", and must not hide negative cosines.
+            let floor = if self.min_score > 0.0 {
+                self.min_score
+            } else {
+                f64::NEG_INFINITY
+            };
+            let ranked = self.rank(conn, &query, limit, floor, scope)?;
+            let mut statement = conn
+                .prepare_cached("SELECT file, name, description FROM memory_points WHERE id = ?1")
+                .map_err(db)?;
+            let mut hits = Vec::with_capacity(ranked.len());
+            for (score, id) in ranked {
+                let hit = statement
+                    .query_row([&id], |row| {
+                        Ok(Hit {
+                            file: row.get(0)?,
+                            name: row.get(1)?,
+                            description: row.get(2)?,
+                            score,
+                        })
+                    })
+                    .optional()
+                    .map_err(db)?;
+                hits.extend(hit);
+            }
+            Ok(hits)
+        })
+    }
 }
 
 // ---- the contract --------------------------------------------------------------------
@@ -642,40 +696,20 @@ impl MemoryVectors for SqliteStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        self.read(|conn| {
-            let Some(query) = self.prepare_query(conn, vector)? else {
-                return Ok(Vec::new());
+        let (store, space, slug) = (
+            self.clone(),
+            scope.space.to_string(),
+            scope.slug.map(str::to_string),
+        );
+        off_thread(move || {
+            let scope = Scope {
+                space: &space,
+                slug: slug.as_deref(),
             };
-            // Like Qdrant, no `score_threshold` at all unless a floor is set: a
-            // floor of 0.0 means "none", and must not hide negative cosines.
-            let floor = if self.min_score > 0.0 {
-                self.min_score
-            } else {
-                f64::NEG_INFINITY
-            };
-            let ranked = self.rank(conn, &query, limit, floor, scope)?;
-            let mut statement = conn
-                .prepare_cached("SELECT file, name, description FROM memory_points WHERE id = ?1")
-                .map_err(db)?;
-            let mut hits = Vec::with_capacity(ranked.len());
-            for (score, id) in ranked {
-                let hit = statement
-                    .query_row([&id], |row| {
-                        Ok(Hit {
-                            file: row.get(0)?,
-                            name: row.get(1)?,
-                            description: row.get(2)?,
-                            score,
-                        })
-                    })
-                    .optional()
-                    .map_err(db)?;
-                hits.extend(hit);
-            }
-            Ok(hits)
+            store.search_blocking(vector, limit, scope)
         })
+        .await
     }
-
     async fn upsert(&self, point: IndexPoint<'_>) -> VectorResult<()> {
         self.require(Corpus::Memory)?;
         let mut vector = point.vector;
@@ -683,7 +717,10 @@ impl MemoryVectors for SqliteStore {
         normalise(&mut vector);
         let id = memory_point_id(point.slug, point.file).to_string();
         self.write(|conn| {
-            let stored = stored_dimension(conn)?.ok_or_else(|| {
+            // The dimension is read inside the write transaction, so a concurrent
+            // `ensure(.., recreate)` cannot change it between the check and the insert.
+            let tx = immediate(conn)?;
+            let stored = stored_dimension(&tx)?.ok_or_else(|| {
                 VectorError::Invalid(format!(
                     "collection '{}' has no dimension yet; ensure() it before writing",
                     self.inner.collection
@@ -692,7 +729,7 @@ impl MemoryVectors for SqliteStore {
             if vector.len() as i64 != stored {
                 return Err(self.dimension_error(vector.len(), stored));
             }
-            conn.execute(
+            tx.execute(
                 "INSERT INTO memory_points
                      (id, slug, file, name, description, memory_type, tenant, sha, space,
                       dim, vector, updated_at)
@@ -719,7 +756,7 @@ impl MemoryVectors for SqliteStore {
                 ],
             )
             .map_err(db)?;
-            Ok(())
+            tx.commit().map_err(db)
         })
     }
 
@@ -795,7 +832,11 @@ impl WikiVectors for SqliteStore {
             prepared.push(vector);
         }
         self.write(|conn| {
-            let stored = stored_dimension(conn)?.ok_or_else(|| {
+            // One transaction, opened before the dimension is read: a document's chunks
+            // land together or not at all, and a concurrent `ensure(.., recreate)` cannot
+            // change the dimension between the check and the inserts.
+            let tx = immediate(conn)?;
+            let stored = stored_dimension(&tx)?.ok_or_else(|| {
                 VectorError::Invalid(format!(
                     "collection '{}' has no dimension yet; ensure() it before writing",
                     self.inner.collection
@@ -804,8 +845,6 @@ impl WikiVectors for SqliteStore {
             if let Some(bad) = prepared.iter().find(|vector| vector.len() as i64 != stored) {
                 return Err(self.dimension_error(bad.len(), stored));
             }
-            // One transaction: a document's chunks land together or not at all.
-            let tx = immediate(conn)?;
             {
                 let mut statement = tx
                     .prepare_cached(
@@ -902,7 +941,33 @@ impl WikiVectors for SqliteStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let (store, space, slug) = (
+            self.clone(),
+            scope.space.to_string(),
+            scope.slug.map(str::to_string),
+        );
+        off_thread(move || {
+            let scope = Scope {
+                space: &space,
+                slug: slug.as_deref(),
+            };
+            store.search_chunks_blocking(vector, limit, scope)
+        })
+        .await
+    }
+}
+
+impl SqliteStore {
+    /// [`WikiVectors::search_chunks`] on the calling thread, in one read transaction
+    /// (see [`SqliteStore::search_blocking`]).
+    fn search_chunks_blocking(
+        &self,
+        vector: Vec<f32>,
+        limit: usize,
+        scope: Scope<'_>,
+    ) -> VectorResult<Vec<ChunkHit>> {
         self.read(|conn| {
+            let conn = &conn.unchecked_transaction().map_err(db)?;
             let Some(query) = self.prepare_query(conn, vector)? else {
                 return Ok(Vec::new());
             };
