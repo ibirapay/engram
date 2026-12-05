@@ -16,6 +16,9 @@ pub struct QdrantClient {
     /// memory corpus — the Python side honoured that key; the Rust side parsed
     /// it nowhere and injected every weak hit RRF could rank.
     min_score: f64,
+    /// `vector_store.recall.wiki_threshold`, for [`QdrantClient::search_chunks`]
+    /// only: `None` sends no `score_threshold` (the pre-2.1 behaviour).
+    chunk_score_threshold: Option<f64>,
 }
 
 #[derive(Debug, Error)]
@@ -224,6 +227,12 @@ impl QdrantClient {
         );
         if corpus == Corpus::Memory {
             client.min_score = config.vector_store.recall.threshold.max(0.0);
+        } else {
+            client.chunk_score_threshold = config
+                .vector_store
+                .recall
+                .wiki_threshold
+                .filter(|value| value.is_finite());
         }
         client
     }
@@ -255,6 +264,7 @@ impl QdrantClient {
             collection: collection.into(),
             client: builder.build().unwrap_or_else(|_| Client::new()),
             min_score: 0.0,
+            chunk_score_threshold: None,
         }
     }
     /// `scope.space` is the active [`engram_config::Config::embedding_space_id`].
@@ -514,12 +524,7 @@ impl QdrantClient {
         limit: usize,
         scope: Scope<'_>,
     ) -> Result<Vec<ChunkHit>, VectorError> {
-        let body = serde_json::json!({
-            "query": vector,
-            "limit": limit,
-            "with_payload": true,
-            "filter": search_filter(scope),
-        });
+        let body = chunk_search_body(&vector, limit, scope, self.chunk_score_threshold);
         let raw = self
             .client
             .post(format!(
@@ -751,6 +756,26 @@ impl QdrantClient {
     }
 }
 
+/// The body of a wiki chunk search. `score_threshold` is present only when one is set,
+/// so an unset `vector_store.recall.wiki_threshold` sends exactly what 2.0 did.
+fn chunk_search_body(
+    vector: &[f32],
+    limit: usize,
+    scope: Scope<'_>,
+    score_threshold: Option<f64>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "query": vector,
+        "limit": limit,
+        "with_payload": true,
+        "filter": search_filter(scope),
+    });
+    if let Some(threshold) = score_threshold {
+        body["score_threshold"] = serde_json::json!(threshold);
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +843,41 @@ mod tests {
                 "a named tenant must not address the shared pre-tenancy collection"
             );
         }
+    }
+
+    #[test]
+    fn a_wiki_chunk_search_sends_score_threshold_only_when_configured() {
+        let scope = || Scope::space("b941b4f74fc6de19");
+        let unset = chunk_search_body(&[0.5, 0.25], 6, scope(), None);
+        assert!(unset.get("score_threshold").is_none(), "{unset}");
+        assert_eq!(unset["limit"], 6);
+        let set = chunk_search_body(&[0.5, 0.25], 6, scope(), Some(0.4));
+        assert_eq!(set["score_threshold"], 0.4);
+        // an explicit zero is honoured, not read as unset
+        let zero = chunk_search_body(&[0.5, 0.25], 6, scope(), Some(0.0));
+        assert_eq!(zero["score_threshold"], 0.0);
+    }
+
+    /// `wiki_threshold` reaches the wiki client and never the memory one (that has
+    /// `threshold`); unset or not finite is no threshold.
+    #[test]
+    fn wiki_threshold_applies_to_the_wiki_corpus_only() {
+        let build = |yaml: &str, corpus| {
+            let config: engram_config::Config =
+                serde_yaml::from_str(&format!("{yaml}\ntenants:\n  work:\n    slugs: ['-a']\n"))
+                    .unwrap();
+            config.validate().unwrap();
+            let tenant = engram_tenant::Tenant::resolve(&config, Some("work")).unwrap();
+            QdrantClient::for_tenant(&config, &tenant, corpus)
+        };
+        let set = "vector_store: {recall: {threshold: 0.3, wiki_threshold: 0.55}}";
+        assert_eq!(build(set, Corpus::Wiki).chunk_score_threshold, Some(0.55));
+        assert_eq!(build(set, Corpus::Wiki).min_score, 0.0);
+        assert_eq!(build(set, Corpus::Memory).chunk_score_threshold, None);
+        assert_eq!(build(set, Corpus::Memory).min_score, 0.3);
+        let unset = "vector_store: {recall: {threshold: 0.3}}";
+        assert_eq!(build(unset, Corpus::Wiki).chunk_score_threshold, None);
+        let nan = "vector_store: {recall: {wiki_threshold: .nan}}";
+        assert_eq!(build(nan, Corpus::Wiki).chunk_score_threshold, None);
     }
 }

@@ -664,8 +664,10 @@ async fn vector_leg(
             .with_timeout(config.embed_timeout_seconds());
         // Query prefix, not the document prefix: an asymmetric model indexed with
         // one and queried with neither searches a different part of the space.
+        // `recall.vector.max_query_chars` caps only this text. The keyword leg and
+        // the output's `query` keep the whole prompt.
         let vector = embeddings
-            .embedding(&config.embed.model, &config.query_text(query))
+            .embedding(&config.embed.model, &config.embed_query_text(query))
             .await?;
         // Scope to the active embedding space always, and to the slug when
         // configured: a reindex after a model change leaves both spaces in the
@@ -983,7 +985,7 @@ async fn embed_query(config: &Config, query: &str) -> Result<Vec<f32>, String> {
         .map_err(|error| error.to_string())?
         .with_api_key(config.embed.api_key.present())
         .with_timeout(config.embed_timeout_seconds())
-        .embedding(&config.embed.model, &config.query_text(query))
+        .embedding(&config.embed.model, &config.embed_query_text(query))
         .await
         .map_err(|error| error.to_string())
 }
@@ -1534,6 +1536,180 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A loopback server that answers every request with a 4-dimension embedding and
+    /// records each request body. It also answers Qdrant's paths (with an empty hit
+    /// list), so a recall's vector leg runs end to end.
+    async fn capturing_embedder() -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let body_at = loop {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..body_at]).to_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    while raw.len() < body_at + length {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    let request = String::from_utf8_lossy(&raw[body_at..]).to_string();
+                    let reply = if head.contains("/embeddings") {
+                        seen.lock().unwrap().push(request);
+                        r#"{"data":[{"embedding":[0.1,0.2,0.3,0.4]}]}"#
+                    } else {
+                        r#"{"result":{"points":[]}}"#
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (port, bodies)
+    }
+
+    async fn run_recall(
+        fast: bool,
+        config_path: &Path,
+        tenant: &Tenant,
+        prompt: &str,
+    ) -> Result<Output, String> {
+        if fast {
+            recall_fast(config_path, tenant, "-test", prompt, 4).await
+        } else {
+            recall(config_path, tenant, "-test", prompt, 4).await
+        }
+    }
+
+    fn embed_inputs(bodies: &Mutex<Vec<String>>) -> Vec<String> {
+        bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| {
+                serde_json::from_str::<serde_json::Value>(body).unwrap()["input"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// `recall.vector.max_query_chars` caps what the embedder is sent, in the hook's fast
+    /// recall and in the full recall alike, while the keyword leg still reads the whole
+    /// prompt (a word past the cut is still found by BM25).
+    #[tokio::test]
+    async fn max_query_chars_caps_the_embedded_query_only() {
+        for (mode_name, fast) in [("fast", true), ("full", false)] {
+            let dir = scratch_root().join(format!(
+                "engram-hybrid-qcap-{mode_name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            let store = dir.join("projects/-test/memory");
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(
+                store.join("reference_tail.md"),
+                "---\nname: tail-memory\ndescription: the zymurgy notes\n---\n\
+                 zymurgy is the study of fermentation.\n",
+            )
+            .unwrap();
+            let (port, bodies) = capturing_embedder().await;
+            let config_path = dir.join("engram.yaml");
+            let write_config = |cap: usize| {
+                std::fs::write(
+                    &config_path,
+                    format!(
+                        "graph: {{backend: sqlite}}\n\
+                         vector_store: {{enabled: true, url: 'http://127.0.0.1:{port}'}}\n\
+                         embed: {{provider: llama_cpp, url: 'http://127.0.0.1:{port}/v1', model: m, dim: 4, query_prefix: 'q: '}}\n\
+                         recall: {{vector: {{max_query_chars: {cap}}}, inject: {{timeout_ms: 4000}}}}\n"
+                    ),
+                )
+                .unwrap();
+            };
+            // 13 words of padding, then the one word only the keyword leg needs.
+            let prompt = format!("{} zymurgy", "alpha beta gamma delta ".repeat(13));
+            let tenant = legacy_tenant();
+
+            // no cap: the whole prompt reaches the embedder
+            write_config(0);
+            let uncapped = run_recall(fast, &config_path, &tenant, &prompt)
+                .await
+                .unwrap();
+            assert_eq!(
+                embed_inputs(&bodies).last().map(String::as_str),
+                Some(format!("q: {prompt}").as_str()),
+                "{mode_name}"
+            );
+
+            // capped: the prefix, then the head cut on a word boundary
+            bodies.lock().unwrap().clear();
+            write_config(50);
+            let capped = run_recall(fast, &config_path, &tenant, &prompt)
+                .await
+                .unwrap();
+            let inputs = embed_inputs(&bodies);
+            let last = inputs.last().expect("the vector leg embedded the query");
+            let text = last.strip_prefix("q: ").expect("the query prefix stays");
+            assert!(
+                text.chars().count() <= 50 && text.len() >= 30,
+                "{mode_name}: {text:?}"
+            );
+            assert!(prompt.starts_with(text), "{mode_name}: {text:?}");
+            assert!(
+                text.ends_with("delta")
+                    || text.ends_with("gamma")
+                    || text.ends_with("beta")
+                    || text.ends_with("alpha"),
+                "{mode_name}: cut mid-word: {text:?}"
+            );
+            assert!(!text.contains("zymurgy"), "{mode_name}");
+            assert_eq!(
+                capped.legs["vector"], "ok",
+                "{mode_name}: {:?}",
+                capped.legs
+            );
+            // the prompt is untouched in the answer, and the keyword leg still found
+            // the memory through the word the embedder never saw
+            assert_eq!(capped.query, prompt, "{mode_name}");
+            for output in [&uncapped, &capped] {
+                assert_eq!(
+                    output.results.first().map(|hit| hit.file.as_str()),
+                    Some("reference_tail.md"),
+                    "{mode_name}: {:?}",
+                    output.legs
+                );
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// The hook never makes a prompt wait for an index build: a stale index answers
     /// from a scan, the index is synced after the answer, and the next prompt reads it.
     #[tokio::test]
@@ -1881,6 +2057,118 @@ mod tests {
         let config_path = dir.join("engram.yaml");
         std::fs::write(&config_path, &yaml).unwrap();
         (dir, config_path, tenant)
+    }
+
+    fn ranked(ids: &[&str]) -> Vec<engram_retrieval::Hit> {
+        ids.iter()
+            .enumerate()
+            .map(|(position, id)| engram_retrieval::Hit {
+                file: (*id).into(),
+                score: 1.0 / (position as f64 + 1.0),
+            })
+            .collect()
+    }
+
+    fn capped(ids: &[&str], cap: usize, k: usize) -> Vec<String> {
+        cap_chunks_per_page(
+            ranked(ids),
+            |id| id.rsplit_once('#').map(|(page, _)| page.to_string()),
+            cap,
+            k,
+        )
+        .into_iter()
+        .map(|hit| hit.file)
+        .collect()
+    }
+
+    #[test]
+    fn the_page_cap_keeps_rank_order_and_backfills_to_k() {
+        let ids = ["a#0", "a#1", "a#2", "b#0", "a#3", "c#0", "b#1", "d#0"];
+        // cap 1: the best chunk of each page, in rank order, then backfilled to k
+        assert_eq!(capped(&ids, 1, 3), ["a#0", "b#0", "c#0"]);
+        assert_eq!(capped(&ids, 1, 10), ["a#0", "b#0", "c#0", "d#0"]);
+        // cap 2
+        assert_eq!(capped(&ids, 2, 5), ["a#0", "a#1", "b#0", "c#0", "b#1"]);
+        // a cap that never bites changes nothing
+        assert_eq!(capped(&ids, 9, 4), ["a#0", "a#1", "a#2", "b#0"]);
+        // fewer candidates than k: what there is
+        assert_eq!(capped(&["a#0", "a#1"], 1, 5), ["a#0"]);
+        // a chunk with no page cannot be answered and does not take a slot
+        let skipped = cap_chunks_per_page(
+            ranked(&["ghost", "a#0"]),
+            |id| (id != "ghost").then(|| "a".to_string()),
+            2,
+            1,
+        );
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].file, "a#0");
+    }
+
+    /// One page with four sections that all match, one page with a single match: with no
+    /// cap the long page takes the answer, with `wiki_max_chunks_per_page: 1` each page
+    /// appears once, and `k` is still met from deeper candidates when pages allow.
+    #[tokio::test]
+    async fn wiki_search_honours_the_per_page_chunk_cap() {
+        let section = |name: &str| {
+            format!(
+                "## {name}\n\nzebrafish notes for {name}: the zebrafish colony needs the \
+                 {name} protocol written down, with enough prose to stand alone as a chunk.\n\n"
+            )
+        };
+        let long: String = ["Alpha", "Beta", "Gamma", "Delta"]
+            .iter()
+            .map(|name| section(name))
+            .collect();
+        let pages = [
+            ("Long.md", format!("# Long\n\n{long}")),
+            ("Short.md", format!("# Short\n\n{}", section("Epsilon"))),
+            ("Other.md", format!("# Other\n\n{}", section("Zeta"))),
+        ];
+        let borrowed: Vec<(&str, &str)> = pages.iter().map(|(p, b)| (*p, b.as_str())).collect();
+        let (dir, config_path, tenant) = wiki_fixture("page-cap", &borrowed);
+        let pages_of = |out: &WikiOutput| -> Vec<String> {
+            out.results.iter().map(|hit| hit.path.clone()).collect()
+        };
+
+        let off = wiki_search(&config_path, &tenant, "zebrafish", 3)
+            .await
+            .unwrap();
+        assert_eq!(off.results.len(), 3);
+
+        let yaml = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            format!("{yaml}recall:\n  wiki_max_chunks_per_page: 1\n"),
+        )
+        .unwrap();
+        let on = wiki_search(&config_path, &tenant, "zebrafish", 3)
+            .await
+            .unwrap();
+        let mut distinct = pages_of(&on);
+        assert_eq!(distinct.len(), 3, "k is still met: {distinct:?}");
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 3, "one chunk per page: {:?}", pages_of(&on));
+
+        // k above the page count: every page once, nothing invented
+        let wide = wiki_search(&config_path, &tenant, "zebrafish", 8)
+            .await
+            .unwrap();
+        assert_eq!(wide.results.len(), 3, "{:?}", pages_of(&wide));
+
+        // cap 2 lets the long page back in, twice at most
+        std::fs::write(
+            &config_path,
+            yaml + "recall:\n  wiki_max_chunks_per_page: 2\n",
+        )
+        .unwrap();
+        let two = wiki_search(&config_path, &tenant, "zebrafish", 8)
+            .await
+            .unwrap();
+        let long_hits = pages_of(&two).iter().filter(|p| *p == "Long.md").count();
+        assert_eq!(long_hits, 2, "{:?}", pages_of(&two));
+        assert_eq!(two.results.len(), 4, "{:?}", pages_of(&two));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     const TEST_SECRET: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -2772,7 +3060,11 @@ pub async fn wiki_search(
     let mut legs = HashMap::new();
 
     let local = local_chunks(tenant, &mut legs);
-    let keyword: Vec<String> = engram_retrieval::rank(&local, query, k * 3)
+    // With a per-page cap the candidate lists are deeper, so dropping a page's surplus
+    // chunks still leaves `k` hits to backfill from.
+    let page_cap = config.recall.wiki_max_chunks_per_page;
+    let depth = if page_cap > 0 { k * 6 } else { k * 3 };
+    let keyword: Vec<String> = engram_retrieval::rank(&local, query, depth)
         .into_iter()
         .map(|hit| hit.file)
         .collect();
@@ -2797,13 +3089,23 @@ pub async fn wiki_search(
         })
         .collect();
 
-    let vector = wiki_vector_leg(&config, tenant, query, k * 3, &mut by_id, &mut legs).await;
+    let vector = wiki_vector_leg(&config, tenant, query, depth, &mut by_id, &mut legs).await;
 
     let ranked = rrf(
         &[keyword.clone(), vector.clone()],
-        k,
+        if page_cap > 0 { usize::MAX } else { k },
         config.recall.hybrid.k_rrf,
     );
+    let ranked = if page_cap > 0 {
+        cap_chunks_per_page(
+            ranked,
+            |id| by_id.get(id).map(|hit| hit.path.clone()),
+            page_cap,
+            k,
+        )
+    } else {
+        ranked
+    };
     let results = ranked
         .into_iter()
         .filter_map(|hit| {
@@ -2830,6 +3132,36 @@ pub async fn wiki_search(
         results,
         legs,
     })
+}
+
+/// The first `k` of `ranked` with at most `cap` chunks of any one page: a chunk whose
+/// page already has `cap` is skipped and the next candidate takes its place, so the
+/// answer still has `k` hits whenever the candidates hold that many. A chunk with no
+/// page (`page_of` returns `None`) cannot be answered and is skipped too. `ranked`
+/// keeps its order.
+fn cap_chunks_per_page(
+    ranked: Vec<engram_retrieval::Hit>,
+    page_of: impl Fn(&str) -> Option<String>,
+    cap: usize,
+    k: usize,
+) -> Vec<engram_retrieval::Hit> {
+    let mut per_page: HashMap<String, usize> = HashMap::new();
+    let mut kept = Vec::with_capacity(k.min(ranked.len()));
+    for hit in ranked {
+        if kept.len() >= k {
+            break;
+        }
+        let Some(page) = page_of(&hit.file) else {
+            continue;
+        };
+        let taken = per_page.entry(page).or_default();
+        if *taken >= cap {
+            continue;
+        }
+        *taken += 1;
+        kept.push(hit);
+    }
+    kept
 }
 
 /// Walk the vault and return its chunks for the keyword leg, re-reading and

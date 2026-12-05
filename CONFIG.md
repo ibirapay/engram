@@ -389,7 +389,24 @@ recall:
     min_cosine: 0                # relevance floor; 0 = off (0.45 measured on bge-m3)
     floor_mode: shadow           # shadow = log only | enforce = drop under the floor
   graphiti_fuse: false           # graphiti add-on: fuse Graphiti with keyword + vector
+  vector:
+    max_query_chars: 0           # cap on the query text sent to the embedder; 0 = no cap
 ```
+
+**Capping the embedded query.** The hook's vector leg has 2/5 of `inject.timeout_ms` to embed the
+prompt and search Qdrant. On a CPU embedder (bge-m3 on a CPU llama-server runs at about 110
+tokens/s) a prompt over roughly 350 characters misses that deadline, the leg reads
+`timed out after ...ms`, and the relevance floor logs those memories as `unknown`.
+`recall.vector.max_query_chars` truncates **only the text sent to the embedder**: the head of the
+prompt, cut on a word boundary (or at the limit when the first `max_query_chars` characters hold
+no whitespace), never inside a multi-byte character; the limit counts characters, and
+`embed.query_prefix` is added on top of it. The keyword leg, the graph fact read and the
+`query` echoed in the answer keep the whole prompt. It applies to the vector leg of the hook
+(fast) and of a full `memory_recall`, and to the full recall's native-graph semantic leg, because
+all of them embed the query the same way; `wiki_search` embeds its query untruncated (an explicit
+tool call has no 1 s deadline). `0` (the default) sends the whole prompt, as before; a value of
+about 300 keeps a CPU embedder inside its deadline. A shorter query embeds a little less of the
+prompt, so measure the floor (`inject.min_cosine`) again after turning it on.
 
 The legs of a recall run concurrently, so a recall costs its slowest leg. In the hook, the
 vector leg and the graph fact read each get 2/5 of `inject.timeout_ms` and the keyword leg 3/5,

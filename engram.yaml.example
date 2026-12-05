@@ -465,6 +465,12 @@ recall:
   # graphiti add-on only: fuse Graphiti's ranking with the keyword and vector legs,
   # so memories Graphiti has not extracted yet are still recalled (CONFIG.md).
   graphiti_fuse: false
+  vector:
+    # Longest query (characters) the vector leg sends to the embedder, hook and full
+    # recall alike; the keyword leg keeps the whole prompt. 0 = no cap. On a CPU embedder
+    # (bge-m3 on llama-server, ~110 tok/s) ~300 keeps the hook's vector leg inside its
+    # deadline; longer prompts otherwise time out and the relevance floor sees "unknown".
+    max_query_chars: 0
 
 # Local MCP servers wired into interactive sessions. Recall lives on `engram-rust`
 # (the Rust engram-mcp binary); `engram-graph` (graph/mg_mcp_server.py) and the
