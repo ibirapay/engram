@@ -213,6 +213,50 @@ def test_wiki_degenerate_configs():
     check("list", addons.wiki_raw({"addons": {"wiki": [1]}}), "(a list)")
 
 
+# ---- the vector add-on -------------------------------------------------------
+def test_vector_cases_match_the_fixture():
+    check("vector_addons", list(addons.VECTOR_ADDONS), FIXTURE["vector_addons"])
+    check("vector default", addons.VECTOR_DEFAULT, FIXTURE["vector_default"])
+    cases = FIXTURE["vector_selection_cases"]
+    assert len(cases) >= 8, len(cases)
+    for case in cases:
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        name = case["name"]
+        check(f"{name}: raw", addons.vector_raw(cfg), case["expected_raw"])
+        check(f"{name}: addon", addons.vector_addon(cfg), case["expected_addon"])
+        check(f"{name}: source", addons.vector_source(cfg), case["expected_source"])
+        check(f"{name}: loads", addons.config_error(cfg), None)
+        refusal = addons.vector_refusal(cfg)
+        if case["expected_addon"] is None:
+            want = FIXTURE["vector_unknown_hint"].replace("{raw}", case["expected_raw"])
+            check(f"{name}: hint", refusal, want)
+        else:
+            check(f"{name}: no hint", refusal, None)
+    for spelling in FIXTURE["vector_rejected_spellings"]:
+        stripped = spelling.strip()
+        if stripped:
+            check(f"rejected {spelling!r}", addons.vector_addon({"addons": {"vector": spelling}}), None)
+        else:
+            # blank means "not written": the default
+            check(f"blank {spelling!r}", addons.vector_addon({"addons": {"vector": spelling}}), "qdrant")
+    for case in FIXTURE["vector_unloadable_cases"]:
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        error = addons.config_error(cfg)
+        check(f"{case['name']}: config_error", bool(error) and "addons.vector must be a string" in error, True)
+    for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"vector": 7}}):
+        check(f"degenerate {cfg!r}", addons.vector_raw(cfg), "qdrant")
+        check(f"degenerate {cfg!r} source", addons.vector_source(cfg), "default")
+
+
+def test_vector_db_names_match_the_fixture():
+    cases = FIXTURE["vector_db_names"]["cases"]
+    assert len(cases) >= 6, len(cases)
+    for collection, filename in cases:
+        check(f"vector_db_name({collection!r})", addons.vector_db_name(collection), filename)
+    # injective: an encoded name never equals a raw one
+    check("injective", addons.vector_db_name("a b") != addons.vector_db_name("a%20b"), True)
+
+
 def test_degenerate_configs_resolve_to_the_default():
     for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"graph": 7}},
                 {"graph": None}, {"graph": "x"}, {"graph": {}}, {"graph": {"backend": None}}):
@@ -599,6 +643,8 @@ def main():
     test_wiki_word_table_matches_the_fixture()
     test_wiki_cases_match_the_fixture()
     test_wiki_degenerate_configs()
+    test_vector_cases_match_the_fixture()
+    test_vector_db_names_match_the_fixture()
     test_degenerate_configs_resolve_to_the_default()
     test_shipped_example_selects_sqlite()
     test_refusal_wording_is_source_aware()

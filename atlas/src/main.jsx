@@ -629,8 +629,8 @@ function SystemPage() {
   useEffect(() => {load();}, [load]);
   if (err) return <div className="page-content"><InlineError message={err} onRetry={load}/></div>;
   if (!health) return <Spinner label="Checking Engram services…"/>;
-  const services = [["Generation", health.generate, health.backend], ["Embeddings", health.embed, health.embed_dim ? `${health.embed_dim} dimensions` : "Unavailable"], [`Graph · ${stats?.data?.addon || health.graph || "unknown"}`, stats ? stats.ok : null, !stats ? "Checking…" : stats.ok ? `${stats.data.totals.entities} entities · ${stats.data.totals.facts} facts · ${stats.data.totals.episodes} episodes` : stats.reason], ["Qdrant", vector?.reachable, vector?.reachable ? `${vector.points} points` : "Unavailable"]];
-  return <div className="page-content"><div className="service-grid">{services.map(([name, ok, detail]) => <div className="service-card" key={name}><div className="card-head"><span className="card-title"><HeartPulse size={18}/>{name}</span><Badge tone={ok === null ? "neutral" : ok ? "ok" : "danger"}>{ok === null ? "Checking" : ok ? "Healthy" : "Down"}</Badge></div><p>{detail}</p></div>)}</div><section className="panel"><div className="section-heading"><h3>Installed skills</h3><span>{skills?.installed?.length || 0} available</span></div><div className="skills-grid">{skills ? skills.installed.map(skill => <div key={skill.name}><strong>/{skill.name}</strong><p>{skill.description}</p></div>) : <Spinner/>}</div></section></div>;
+  const services = [["Generation", health.generate, health.backend], ["Embeddings", health.embed, health.embed_dim ? `${health.embed_dim} dimensions` : "Unavailable"], [`Graph · ${stats?.data?.addon || health.graph || "unknown"}`, stats ? stats.ok : null, !stats ? "Checking…" : stats.ok ? `${stats.data.totals.entities} entities · ${stats.data.totals.facts} facts · ${stats.data.totals.episodes} episodes` : stats.reason], vector?.addon && vector.addon !== "qdrant" ? [`Vector · ${vector.addon}`, null, "Served by the Rust indexers and recall; no service to probe.", "Embedded"] : ["Qdrant", vector?.reachable, vector?.reachable ? `${vector.points} points` : "Unavailable"]];
+  return <div className="page-content"><div className="service-grid">{services.map(([name, ok, detail, idle]) => <div className="service-card" key={name}><div className="card-head"><span className="card-title"><HeartPulse size={18}/>{name}</span><Badge tone={ok === null ? "neutral" : ok ? "ok" : "danger"}>{ok === null ? (idle || "Checking") : ok ? "Healthy" : "Down"}</Badge></div><p>{detail}</p></div>)}</div><section className="panel"><div className="section-heading"><h3>Installed skills</h3><span>{skills?.installed?.length || 0} available</span></div><div className="skills-grid">{skills ? skills.installed.map(skill => <div key={skill.name}><strong>/{skill.name}</strong><p>{skill.description}</p></div>) : <Spinner/>}</div></section></div>;
 }
 
 function ModelsPage() {
@@ -728,7 +728,7 @@ function TenantsPage() {
 const ADDON_KINDS = [
   ["graph", "Graph", "Exactly one is selected, by addons.graph (graph.backend is still read as an alias)."],
   ["wiki", "Wiki", "On where addons.wiki allows it and the tenant declares a vault."],
-  ["vector", "Vector index", "Selected by vector_store.enabled."],
+  ["vector", "Vector index", "Serves the vector leg while vector_store.enabled is on; addons.vector picks Qdrant (default) or the embedded SQLite store."],
   ["embed", "Embeddings", "A Cargo feature; the embedding provider itself is chosen by embed.provider."],
   ["llm", "Model backend", "Selected by the top-level backend: key."],
   ["agent", "Agent clients", "The agents engram wires its hooks and MCP into; there is no selection key."],

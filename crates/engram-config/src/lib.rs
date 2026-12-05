@@ -1930,6 +1930,9 @@ mod tests {
         assert!(hint.contains("unknown vector add-on 'pgvector'"), "{hint}");
         assert!(hint.contains("known: qdrant, sqlite"), "{hint}");
         assert!(hint.contains("addons.vector: sqlite"), "{hint}");
+        // byte for byte the text the Python twin prints (tests/test_addons_config.py)
+        let template = alias_fixture()["vector_unknown_hint"].as_str().unwrap().to_string();
+        assert_eq!(hint, template.replace("{raw}", "pgvector"));
     }
 
     #[test]
