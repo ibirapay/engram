@@ -1,0 +1,178 @@
+{
+ "doc": "Pins the rerank add-on (addons.rerank, rerank:). rerank_addons.names = the canonical values in registry order (none has no row); rejected never parse (matching trims, then is exact and case-sensitive); rerank_contract_version is crates/engram-addons RERANK_CONTRACT_VERSION. cases: yaml = engram.yaml text; expected_raw = the canonical word whenever the value is recognised (YAML false is none), else the trimmed text (a number as text, `(a list)`, `(a mapping)`); expected_addon = canonical name or null for a name this binary does not know; expected_source = addons | default (absent, null and blank are the default); expected_problem = the pinned text or null. An unrecognised value never fails the load: reranking is off and the problem is reported. Read by crates/engram-addons and crates/engram-config tests and tests/test_addons_config.py (bin/engram_addons.py).",
+ "rerank_contract_version": 1,
+ "rerank_addons": {
+  "names": [
+   "none",
+   "llama_cpp"
+  ],
+  "default": "none",
+  "rejected": [
+   "",
+   "   ",
+   "None",
+   "NONE",
+   "Llama_cpp",
+   "llama-cpp",
+   "llamacpp",
+   "cohere",
+   "jina",
+   "tei",
+   "none,llama_cpp"
+  ]
+ },
+ "cases": [
+  {
+   "name": "no rerank keys is off by default",
+   "yaml": "backend: ollama\n",
+   "expected_raw": "none",
+   "expected_addon": "none",
+   "expected_source": "default",
+   "expected_problem": null
+  },
+  {
+   "name": "an explicit none",
+   "yaml": "backend: ollama\naddons: {rerank: none}\n",
+   "expected_raw": "none",
+   "expected_addon": "none",
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "none ignores a configured url",
+   "yaml": "backend: ollama\naddons: {rerank: none}\nrerank: {url: 'http://127.0.0.1:8082'}\n",
+   "expected_raw": "none",
+   "expected_addon": "none",
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "llama_cpp with a url",
+   "yaml": "backend: ollama\naddons: {rerank: llama_cpp}\nrerank: {url: 'http://127.0.0.1:8082'}\n",
+   "expected_raw": "llama_cpp",
+   "expected_addon": "llama_cpp",
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "llama_cpp without a url",
+   "yaml": "backend: ollama\naddons: {rerank: llama_cpp}\n",
+   "expected_raw": "llama_cpp",
+   "expected_addon": "llama_cpp",
+   "expected_source": "addons",
+   "expected_problem": "addons.rerank is llama_cpp but rerank.url is not set; reranking is off until it is"
+  },
+  {
+   "name": "llama_cpp with a blank url",
+   "yaml": "backend: ollama\naddons: {rerank: llama_cpp}\nrerank: {url: '  '}\n",
+   "expected_raw": "llama_cpp",
+   "expected_addon": "llama_cpp",
+   "expected_source": "addons",
+   "expected_problem": "addons.rerank is llama_cpp but rerank.url is not set; reranking is off until it is"
+  },
+  {
+   "name": "the value is trimmed",
+   "yaml": "backend: ollama\naddons: {rerank: ' llama_cpp '}\nrerank: {url: 'http://127.0.0.1:8082'}\n",
+   "expected_raw": "llama_cpp",
+   "expected_addon": "llama_cpp",
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "an empty value is the default",
+   "yaml": "backend: ollama\naddons: {rerank: ''}\n",
+   "expected_raw": "none",
+   "expected_addon": "none",
+   "expected_source": "default",
+   "expected_problem": null
+  },
+  {
+   "name": "a blank value is the default",
+   "yaml": "backend: ollama\naddons: {rerank: '   '}\n",
+   "expected_raw": "none",
+   "expected_addon": "none",
+   "expected_source": "default",
+   "expected_problem": null
+  },
+  {
+   "name": "a null value is the default",
+   "yaml": "backend: ollama\naddons: {rerank: null}\n",
+   "expected_raw": "none",
+   "expected_addon": "none",
+   "expected_source": "default",
+   "expected_problem": null
+  },
+  {
+   "name": "an empty addons block is the default",
+   "yaml": "backend: ollama\naddons: {}\n",
+   "expected_raw": "none",
+   "expected_addon": "none",
+   "expected_source": "default",
+   "expected_problem": null
+  },
+  {
+   "name": "false is none",
+   "yaml": "backend: ollama\naddons: {rerank: false}\n",
+   "expected_raw": "none",
+   "expected_addon": "none",
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "true is not an add-on",
+   "yaml": "backend: ollama\naddons: {rerank: true}\n",
+   "expected_raw": "true",
+   "expected_addon": null,
+   "expected_source": "addons",
+   "expected_problem": "addons.rerank: unknown rerank add-on 'true' (known: none, llama_cpp); reranking is off until it is fixed"
+  },
+  {
+   "name": "matching is case-sensitive",
+   "yaml": "backend: ollama\naddons: {rerank: Llama_cpp}\nrerank: {url: 'http://127.0.0.1:8082'}\n",
+   "expected_raw": "Llama_cpp",
+   "expected_addon": null,
+   "expected_source": "addons",
+   "expected_problem": "addons.rerank: unknown rerank add-on 'Llama_cpp' (known: none, llama_cpp); reranking is off until it is fixed"
+  },
+  {
+   "name": "an unknown name loads and is reported",
+   "yaml": "backend: ollama\naddons: {rerank: cohere}\nrerank: {url: 'http://127.0.0.1:8082'}\n",
+   "expected_raw": "cohere",
+   "expected_addon": null,
+   "expected_source": "addons",
+   "expected_problem": "addons.rerank: unknown rerank add-on 'cohere' (known: none, llama_cpp); reranking is off until it is fixed"
+  },
+  {
+   "name": "a number is not an add-on",
+   "yaml": "backend: ollama\naddons: {rerank: 3}\n",
+   "expected_raw": "3",
+   "expected_addon": null,
+   "expected_source": "addons",
+   "expected_problem": "addons.rerank: unknown rerank add-on '3' (known: none, llama_cpp); reranking is off until it is fixed"
+  },
+  {
+   "name": "a list is not an add-on",
+   "yaml": "backend: ollama\naddons: {rerank: [llama_cpp]}\n",
+   "expected_raw": "(a list)",
+   "expected_addon": null,
+   "expected_source": "addons",
+   "expected_problem": "addons.rerank: unknown rerank add-on '(a list)' (known: none, llama_cpp); reranking is off until it is fixed"
+  },
+  {
+   "name": "a mapping is not an add-on",
+   "yaml": "backend: ollama\naddons: {rerank: {name: llama_cpp}}\n",
+   "expected_raw": "(a mapping)",
+   "expected_addon": null,
+   "expected_source": "addons",
+   "expected_problem": "addons.rerank: unknown rerank add-on '(a mapping)' (known: none, llama_cpp); reranking is off until it is fixed"
+  },
+  {
+   "name": "the rerank key coexists with graph and wiki",
+   "yaml": "backend: ollama\naddons: {graph: sqlite, wiki: false, rerank: llama_cpp}\nrerank: {url: 'http://127.0.0.1:8082'}\n",
+   "expected_raw": "llama_cpp",
+   "expected_addon": "llama_cpp",
+   "expected_source": "addons",
+   "expected_problem": null
+  }
+ ]
+}

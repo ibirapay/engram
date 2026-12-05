@@ -761,6 +761,7 @@ const ADDON_KINDS = [
   ["embed", "Embeddings", "The provider is selected by embed.provider; onnx is the engram-embed server (a Cargo feature), which no key selects."],
   ["llm", "Model backend", "Selected by the top-level backend: key."],
   ["agent", "Agent clients", "The agents engram wires its hooks and MCP into; there is no selection key. Connected is read from each client's own config files."],
+  ["rerank", "Reranker", "Off unless addons.rerank selects it; re-scores the fused recall candidates (rerank: block)."],
 ];
 
 function addonState(addon) {
@@ -818,6 +819,7 @@ function AddonsPage() {
     <Notice tone="info">What the installed binaries ({data.binary}) were built with, and what engram.yaml selects. Shown read-only: change the selection in engram.yaml or on the Configuration page, and rebuild with install.sh to add a Cargo-feature add-on.</Notice>
     {cfg && !cfg.loaded && <Notice>engram.yaml does not load ({cfg.path}): {cfg.error}. Nothing is marked as in use.</Notice>}
     {cfg?.graph && <Notice tone="info">Graph: {cfg.graph.addon || `unknown add-on "${cfg.graph.raw}"`} (set by {cfg.graph.source === "graph_backend" ? "graph.backend" : cfg.graph.source === "addons" ? "addons.graph" : cfg.graph.source === "env" ? "ENGRAM_GRAPH_BACKEND" : "the default"}){cfg.graph.ignored_graph_backend ? `; graph.backend: ${cfg.graph.ignored_graph_backend} is ignored` : ""}. Wiki: addons.wiki is {cfg.wiki?.raw ?? "unknown"}, {cfg.wiki?.effective ? `on for ${Object.values(cfg.wiki.tenants || {}).filter(Boolean).length} of ${Object.keys(cfg.wiki.tenants || {}).length} tenants` : "off"}{cfg.wiki?.problem ? `. ${cfg.wiki.problem}` : ""}.</Notice>}
+    {cfg?.rerank && <Notice tone="info">Reranker: addons.rerank is {cfg.rerank.raw}{cfg.rerank.source === "default" ? " (the default)" : ""}, {cfg.rerank.effective ? `reranking the top ${cfg.rerank.candidates} candidates${cfg.rerank.min_score != null ? `, dropping scores below ${cfg.rerank.min_score}` : ""}` : "recall is not reranked"}{cfg.rerank.problem ? `. ${cfg.rerank.problem}` : ""}.</Notice>}
     {cfg?.unknown_keys?.length > 0 && <Notice>Unknown keys under addons: {cfg.unknown_keys.join(", ")} (this build ignores them).</Notice>}
     {kinds.map(([kind, title, detail]) => {
       const rows = addons.filter(a => a.kind === kind);

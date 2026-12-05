@@ -7,7 +7,7 @@
 
 use crate::connected::{self, ClientPaths};
 use engram_addons::{ADDONS, AddonDescriptor, AddonKind, GraphAddon, REGISTRY_VERSION, embed};
-use engram_config::{Config, GraphSelection, GraphSource, WikiSource};
+use engram_config::{Config, GraphSelection, GraphSource, RerankSource, RerankState, WikiSource};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -49,6 +49,8 @@ pub struct ConfigReport {
     pub graph: Option<GraphReport>,
     /// `null` when no config loaded.
     pub wiki: Option<WikiReport>,
+    /// `null` when no config loaded.
+    pub rerank: Option<RerankReport>,
     /// Keys under `addons:` this binary does not know.
     pub unknown_keys: Vec<String>,
 }
@@ -90,6 +92,25 @@ pub struct WikiReport {
     pub problem: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct RerankReport {
+    /// The canonical add-on name (`none`, `llama_cpp`); `null` for a value that names
+    /// no add-on (reranking is then off and `problem` says why).
+    pub addon: Option<&'static str>,
+    /// The canonical word whenever the value is recognised, else the trimmed text.
+    pub raw: String,
+    /// `addons` (a value was written) or `default`.
+    pub source: &'static str,
+    /// Recall reranks: an add-on is selected and `rerank.url` is set.
+    pub effective: bool,
+    /// How many fused results are reranked (`rerank.candidates`, as clamped).
+    pub candidates: usize,
+    /// `rerank.min_score`; `null` when unset.
+    pub min_score: Option<f64>,
+    /// Why the selected value cannot run; `null` when nothing is wrong.
+    pub problem: Option<String>,
+}
+
 fn source_name(source: GraphSource) -> &'static str {
     match source {
         GraphSource::Env => "env",
@@ -120,22 +141,24 @@ pub fn addons_report_in(
     clients: &ClientPaths,
 ) -> AddonsReport {
     let loaded = Config::load(config_path);
-    let (graph, wiki, unknown_keys, error) = match &loaded {
+    let (graph, wiki, rerank, unknown_keys, error) = match &loaded {
         Ok(config) => {
             let selection = config.graph_selection_from(env);
             (
                 Some(graph_report(config, &selection)),
                 Some(wiki_report(config)),
+                Some(rerank_report(config)),
                 config.addons.unknown.clone(),
                 None,
             )
         }
-        Err(error) => (None, None, Vec::new(), Some(error.to_string())),
+        Err(error) => (None, None, None, Vec::new(), Some(error.to_string())),
     };
     let selected_graph = graph
         .as_ref()
         .map(|report| report.addon.clone().unwrap_or_default());
     let wiki_effective = wiki.as_ref().map(|report| report.effective);
+    let rerank_addon = rerank.as_ref().map(|report| report.addon);
     let backend = loaded
         .as_ref()
         .ok()
@@ -158,6 +181,9 @@ pub fn addons_report_in(
                     (AddonKind::Wiki, _) => wiki_effective,
                     (AddonKind::Llm, _) => backend.as_deref().map(|name| descriptor.name == name),
                     (AddonKind::Vector, _) => vector_enabled,
+                    (AddonKind::Rerank, _) => {
+                        rerank_addon.map(|addon| addon == Some(descriptor.name))
+                    }
                     (AddonKind::Embed, _) if embed::is_provider(descriptor) => {
                         embed_provider.map(|name| descriptor.name == name)
                     }
@@ -179,6 +205,7 @@ pub fn addons_report_in(
             error,
             graph,
             wiki,
+            rerank,
             unknown_keys,
         },
     }
@@ -199,6 +226,22 @@ fn graph_report(config: &Config, selection: &GraphSelection) -> GraphReport {
         source: source_name(selection.source),
         ignored_graph_backend: ignored,
         refusal: engram_graph::selection_refusal(selection),
+    }
+}
+
+fn rerank_report(config: &Config) -> RerankReport {
+    let selection = config.rerank_selection();
+    RerankReport {
+        addon: selection.addon.as_ref().ok().map(|addon| addon.name()),
+        raw: selection.raw,
+        source: match selection.source {
+            RerankSource::Addons => "addons",
+            RerankSource::Default => "default",
+        },
+        effective: config.rerank_state() == RerankState::On,
+        candidates: config.rerank.candidates(),
+        min_score: config.rerank.min_score(),
+        problem: config.rerank_problem(),
     }
 }
 
@@ -349,6 +392,30 @@ pub fn render_human(report: &AddonsReport) -> String {
                 missing.join(", ")
             )
         });
+    }
+    if let Some(rerank) = &config.rerank {
+        // Silent while off and well: a default install prints exactly what it did.
+        if rerank.addon != Some("none") || rerank.source != "default" {
+            out.push_str(&format!(
+                "rerank: {} ({}): {}\n",
+                rerank.raw,
+                rerank.source,
+                if rerank.effective {
+                    format!(
+                        "on, the top {} candidates{}",
+                        rerank.candidates,
+                        rerank.min_score.map_or(String::new(), |score| format!(
+                            ", dropping scores below {score}"
+                        ))
+                    )
+                } else {
+                    "off".to_string()
+                }
+            ));
+        }
+        if let Some(problem) = &rerank.problem {
+            out.push_str(&format!("{problem}\n"));
+        }
     }
     for key in &config.unknown_keys {
         out.push_str(&format!(
@@ -801,6 +868,76 @@ mod tests {
         assert!(report.config.wiki.as_ref().unwrap().problem.is_none());
         assert!(!render_human(&report).contains("nothing to serve"));
         fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// The rerank row is listed, off and silent by default; selecting it reports the
+    /// state, and an unknown value or a missing url says why nothing is reranked.
+    #[test]
+    fn the_rerank_add_on_is_listed_and_reported() {
+        let path = config("rerank-default", "backend: ollama\n");
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        let row_ = row(&json, "rerank", "llama_cpp");
+        assert_eq!(row_["selected"], false);
+        assert_eq!(row_["compiled"], true);
+        assert_eq!(
+            row_["capabilities"],
+            serde_json::json!(["rerank", "score_threshold"])
+        );
+        let rerank = &json["config"]["rerank"];
+        assert_eq!(rerank["addon"], "none");
+        assert_eq!(rerank["source"], "default");
+        assert_eq!(rerank["effective"], false);
+        assert!(rerank["problem"].is_null());
+        assert!(!render_human(&report).contains("rerank:"));
+
+        fs::write(
+            &path,
+            "backend: ollama\naddons: {rerank: llama_cpp}\n\
+             rerank: {url: 'http://127.0.0.1:8082', candidates: 9, min_score: -1.5}\n",
+        )
+        .unwrap();
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        assert_eq!(row(&json, "rerank", "llama_cpp")["selected"], true);
+        assert_eq!(json["config"]["rerank"]["effective"], true);
+        assert_eq!(json["config"]["rerank"]["candidates"], 9);
+        assert_eq!(json["config"]["rerank"]["min_score"], -1.5);
+        let human = render_human(&report);
+        assert!(
+            human.contains(
+                "rerank: llama_cpp (addons): on, the top 9 candidates, dropping scores below -1.5\n"
+            ),
+            "{human}"
+        );
+
+        fs::write(&path, "backend: ollama\naddons: {rerank: llama_cpp}\n").unwrap();
+        let report = addons_report_with(&path, None);
+        let human = render_human(&report);
+        assert!(
+            human.contains("rerank: llama_cpp (addons): off\n"),
+            "{human}"
+        );
+        assert!(human.contains("rerank.url is not set"), "{human}");
+
+        fs::write(&path, "backend: ollama\naddons: {rerank: cohere}\n").unwrap();
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        assert!(json["config"]["rerank"]["addon"].is_null());
+        assert_eq!(json["config"]["rerank"]["raw"], "cohere");
+        assert_eq!(row(&json, "rerank", "llama_cpp")["selected"], false);
+        let human = render_human(&report);
+        assert!(
+            human.contains("unknown rerank add-on 'cohere' (known: none, llama_cpp)"),
+            "{human}"
+        );
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // no config, no claim
+        let missing = std::env::temp_dir().join("engram-addons-cmd-absent-rerank/engram.yaml");
+        let json = json_of(&addons_report_with(&missing, None));
+        assert!(json["config"]["rerank"].is_null());
+        assert!(row(&json, "rerank", "llama_cpp")["selected"].is_null());
     }
 
     #[test]

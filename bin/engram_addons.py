@@ -317,3 +317,73 @@ def embed_provider(cfg) -> str:
     backend = cfg.get("backend") if isinstance(cfg, dict) else None
     backend = (str(backend).strip().lower() if backend else "") or "ollama"
     return "ollama" if backend == "ollama" else "fastembed"
+
+
+# ---- the rerank add-on ------------------------------------------------------
+# `addons.rerank` selects a cross-encoder that re-scores the fused recall candidates:
+# `none` (the default) or `llama_cpp`. Like the wiki, any YAML value loads; a value that
+# names no add-on leaves reranking off and is reported. The words and the problem texts
+# are crates/engram-config `Config::rerank_selection` / `rerank_problem`'s, pinned by
+# tests/fixtures/addon_rerank.json (read by tests/test_addons_rerank.py). Reranking
+# itself runs only in the Rust binaries; nothing in Python calls the server.
+RERANK_ADDONS = ("none", "llama_cpp")
+RERANK_DEFAULT = "none"
+RERANK_SOURCE_ADDONS = "addons"
+RERANK_SOURCE_DEFAULT = "default"
+
+
+def _rerank_resolve(cfg):
+    """(addon, raw, source): addon is a canonical name, or None for a value that names
+    no add-on (raw is then its trimmed text, a number as text, `(a list)` or
+    `(a mapping)`). Never raises."""
+    value = _section(cfg, "addons").get("rerank")
+    if value is None:
+        return RERANK_DEFAULT, RERANK_DEFAULT, RERANK_SOURCE_DEFAULT
+    # bool before int: a Python bool is an int
+    if isinstance(value, bool):
+        if value:
+            return None, "true", RERANK_SOURCE_ADDONS
+        return "none", "none", RERANK_SOURCE_ADDONS
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return RERANK_DEFAULT, RERANK_DEFAULT, RERANK_SOURCE_DEFAULT
+        if text in RERANK_ADDONS:
+            return text, text, RERANK_SOURCE_ADDONS
+        return None, text, RERANK_SOURCE_ADDONS
+    if isinstance(value, (list, tuple)):
+        return None, "(a list)", RERANK_SOURCE_ADDONS
+    if isinstance(value, dict):
+        return None, "(a mapping)", RERANK_SOURCE_ADDONS
+    return None, str(value), RERANK_SOURCE_ADDONS
+
+
+def rerank_raw(cfg) -> str:
+    """The canonical word whenever the value names an add-on, else its trimmed text."""
+    return _rerank_resolve(cfg)[1]
+
+
+def rerank_addon(cfg):
+    """"none" | "llama_cpp", or None for a value that names no add-on."""
+    return _rerank_resolve(cfg)[0]
+
+
+def rerank_source(cfg) -> str:
+    """Where rerank_addon() read the selection: addons | default."""
+    return _rerank_resolve(cfg)[2]
+
+
+def rerank_problem(cfg):
+    """Why `addons.rerank` cannot do what it asks, or None: a name no add-on has, or
+    `llama_cpp` with no `rerank.url`. The texts are `Config::rerank_problem`'s, byte
+    for byte. None as well for a config that does not load (see config_error)."""
+    if config_error(cfg):
+        return None
+    addon, raw, _ = _rerank_resolve(cfg)
+    if addon is None:
+        return ("addons.rerank: unknown rerank add-on '%s' (known: %s); "
+                "reranking is off until it is fixed" % (raw, ", ".join(RERANK_ADDONS)))
+    if addon == "llama_cpp" and not _text(_section(cfg, "rerank").get("url")):
+        return ("addons.rerank is llama_cpp but rerank.url is not set; reranking is off "
+                "until it is")
+    return None

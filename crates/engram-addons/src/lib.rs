@@ -22,10 +22,12 @@ pub mod agent;
 pub mod embed;
 pub mod graph;
 pub mod llm;
+pub mod rerank;
 pub mod vector;
 pub mod wiki;
 
 pub use graph::{GRAPH_CONTRACT_VERSION, GraphAddon};
+pub use rerank::{RERANK_CONTRACT_VERSION, RerankAddon};
 pub use wiki::WikiMode;
 
 /// Schema version of `engram-app addons list --json`.
@@ -34,6 +36,7 @@ pub const REGISTRY_VERSION: u32 = 1;
 /// What kind of piece an add-on is. `graph` and `wiki` have real seams (traits,
 /// features, a config switch); `vector`, `llm` and `agent` are descriptors only, listed
 /// so `addons list` shows the whole build, until a kind has a second implementation.
+/// `rerank` is a selection kind with an off state (`addons.rerank: none`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AddonKind {
@@ -43,6 +46,7 @@ pub enum AddonKind {
     Vector,
     Llm,
     Agent,
+    Rerank,
 }
 
 impl AddonKind {
@@ -54,6 +58,7 @@ impl AddonKind {
             AddonKind::Vector => "vector",
             AddonKind::Llm => "llm",
             AddonKind::Agent => "agent",
+            AddonKind::Rerank => "rerank",
         }
     }
 }
@@ -99,6 +104,11 @@ pub enum Capability {
     WikiFetch,
     /// The `wiki_write` MCP tool: a note under the tenant's agent subtree.
     WikiWrite,
+    /// Re-scores the fused recall candidates with a cross-encoder and reorders them
+    /// (`results[].rerank_score`).
+    Rerank,
+    /// Drops reranked candidates scoring below `rerank.min_score`.
+    ScoreThreshold,
 }
 
 impl Capability {
@@ -120,6 +130,8 @@ impl Capability {
             Capability::WikiSearch => "wiki_search",
             Capability::WikiFetch => "wiki_fetch",
             Capability::WikiWrite => "wiki_write",
+            Capability::Rerank => "rerank",
+            Capability::ScoreThreshold => "score_threshold",
         }
     }
 }
@@ -197,6 +209,7 @@ pub static ADDONS: &[AddonDescriptor] = &[
     embed::LLAMA_CPP,
     embed::OLLAMA,
     embed::FASTEMBED,
+    rerank::LLAMA_CPP,
 ];
 
 #[cfg(test)]
@@ -335,6 +348,8 @@ mod tests {
             (Capability::WikiSearch, "wiki_search"),
             (Capability::WikiFetch, "wiki_fetch"),
             (Capability::WikiWrite, "wiki_write"),
+            (Capability::Rerank, "rerank"),
+            (Capability::ScoreThreshold, "score_threshold"),
         ];
         for (capability, name) in expected {
             assert_eq!(capability.name(), name);
@@ -768,6 +783,69 @@ mod tests {
         assert_eq!(embed::LLAMA_CPP.services[0].config_key, "embed.url");
         assert_eq!(embed::OLLAMA.services[0].config_key, "ollama.host");
         assert!(embed::FASTEMBED.services.is_empty());
+    }
+
+    /// `rerank` is a selection kind with an off state: `none` has no row, `llama_cpp`
+    /// is always built (no Cargo feature) and serves what the pipeline uses.
+    #[test]
+    fn the_rerank_row_and_its_selection_words() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/addon_rerank.json"))
+                .unwrap();
+        let table = &fixture["rerank_addons"];
+        let names: Vec<&str> = table["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        let ours: Vec<&str> = RerankAddon::ALL.iter().map(|addon| addon.name()).collect();
+        assert_eq!(ours, names);
+        assert_eq!(
+            RerankAddon::DEFAULT.name(),
+            table["default"].as_str().unwrap()
+        );
+        assert_eq!(RerankAddon::DEFAULT, RerankAddon::None);
+        for name in &names {
+            assert_eq!(RerankAddon::parse(name).unwrap().name(), *name);
+            // matching trims
+            assert_eq!(
+                RerankAddon::parse(&format!("  {name}\t")),
+                RerankAddon::parse(name)
+            );
+        }
+        for rejected in table["rejected"].as_array().unwrap() {
+            let rejected = rejected.as_str().unwrap();
+            assert_eq!(RerankAddon::parse(rejected), None, "{rejected:?}");
+        }
+
+        assert!(RerankAddon::None.descriptor().is_none());
+        let row = RerankAddon::LlamaCpp.descriptor().unwrap();
+        assert_eq!(row.kind, AddonKind::Rerank);
+        assert_eq!(row.name, "llama_cpp");
+        assert!(row.compiled);
+        assert_eq!(row.feature, None);
+        assert_eq!(row.contract_version, RERANK_CONTRACT_VERSION);
+        assert_eq!(
+            row.contract_version,
+            u32::try_from(fixture["rerank_contract_version"].as_u64().unwrap()).unwrap()
+        );
+        assert!(row.supports(Capability::Rerank));
+        assert!(row.supports(Capability::ScoreThreshold));
+        assert!(row.aliases.is_empty() && row.install_deps.is_empty());
+        assert_eq!(row.services.len(), 1);
+        assert_eq!(row.services[0].config_key, "rerank.url");
+        // appended last, so no earlier row moved
+        assert_eq!(ADDONS.last().unwrap().kind, AddonKind::Rerank);
+        assert_eq!(
+            serde_json::to_value(row).unwrap()["capabilities"],
+            serde_json::json!(["rerank", "score_threshold"])
+        );
+        assert_eq!(AddonKind::Rerank.name(), "rerank");
+        assert_eq!(
+            serde_json::to_value(AddonKind::Rerank).unwrap(),
+            serde_json::json!("rerank")
+        );
     }
 
     #[test]

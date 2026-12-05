@@ -261,9 +261,31 @@ embed:
 # nothing is deleted: vaults, `engram_wiki__*` collections, running editors and an
 # installed engram-wiki-index stay where they are. An install with no tenants has no
 # vault, so auto leaves the wiki off. An engram 1.9.x ignores this key.
+#
+# addons.rerank re-scores the fused recall candidates with a cross-encoder reranker (for
+# example bge-reranker-v2-m3 behind `llama-server --reranking`) so a prompt injects fewer,
+# better memories. none (the default) leaves recall exactly as it was; llama_cpp needs the
+# `rerank:` block below. Any other value loads with reranking off and `addons list`
+# reports it. A slow, down or malformed server never fails a recall: it falls back to the
+# fused order and says why in `legs.rerank`. See CONFIG.md "Reranking".
 addons:
   graph: sqlite
   wiki: auto
+  # rerank: llama_cpp           # none (default) | llama_cpp; needs the rerank: block below
+
+# The reranker's server and limits. Read only when addons.rerank selects llama_cpp.
+# rerank:
+#   url: http://127.0.0.1:8082      # llama-server --reranking --pooling rank -m bge-reranker-v2-m3-*.gguf
+#                                   # (a base URL, .../v1 or the full .../v1/rerank; the query and the
+#                                   # candidates' redacted text are sent there)
+#   model: bge-reranker-v2-m3       # the request's `model`; llama-server ignores it
+#   api_key: ""                     # Bearer token, for hosted servers
+#   candidates: 12                  # fused results to rerank (1-50)
+#   timeout_ms: 800                 # the call's deadline; in the hook also capped by inject.timeout_ms
+#   min_score: -2.0                 # drop candidates scoring below this; unset = drop nothing.
+#                                   # The scale is the server's (llama-server: raw logits; Jina-style:
+#                                   # 0..1): read rerank_score in logs/rust-recall-inject/floor.jsonl first
+#   doc_chars: 1800                 # cap on each candidate's text (name + description + body start)
 
 graph:
   # Legacy selector, from before add-ons: sqlite | native | graphiti_compat. Leave it

@@ -82,11 +82,11 @@ Every LLM/embedding call routes through one module so the same engine runs on an
 ## 4a. Add-ons and the graph seam
 An **add-on** is an optional piece of a build, named in one const registry
 (`crates/engram-addons`, a leaf crate with no engram dependencies). A row says what it is
-(`kind`: `graph`, `embed` or `wiki`), its canonical config name and legacy aliases, which Cargo
+(`kind`: `graph`, `embed`, `wiki` or `rerank`), its canonical config name and legacy aliases, which Cargo
 `feature` builds it, whether it is `compiled` in this binary, the `capabilities` it offers
 (`scope:slug`, `scope:tenant`, `fact_lookup`, `file_recall`, `native_write`, `writer_status`,
 `stats`, `neighbors`, `evidence`, and for graphiti `fact_search`, `entity_resolution`, `multi_hop`,
-`temporal`; for the wiki add-on `wiki_search`, `wiki_fetch`, `wiki_write`), its `services` and `install_deps`, and the `contract_version` of its
+`temporal`; for the wiki add-on `wiki_search`, `wiki_fetch`, `wiki_write`; for the rerank add-on `rerank`, `score_threshold`), its `services` and `install_deps`, and the `contract_version` of its
 out-of-process JSON contract (0 = none).
 Rows are always present, so an add-on that is not built in can still be listed and named in a
 hint. Two kinds of field depend on the build differently: `feature`, `services` and
@@ -360,6 +360,20 @@ them into one ranking with **RRF** (`bin/memory_fusion.py`): each memory scores
   vector store or graph simply drops out of the fusion; keyword is effectively always there.
 - **Config**: `recall.hybrid` (`k_rrf`, `default_k`, per-ranker `weights`) +
   `recall.scope_to_slug` in `engram.yaml`.
+- **Reranking (optional, `addons.rerank`)**: RRF is rank-only, so it cannot say that nothing
+  is relevant. With the `rerank/llama_cpp` add-on selected, the fusion is sized for
+  `max(k, rerank.candidates)`, the top `candidates` fused memories are sent with the prompt to
+  a cross-encoder (`POST /v1/rerank`, `engram-models::rerank`; llama-server `--reranking`
+  serving bge-reranker-v2-m3 is the reference) and come back sorted by their relevance score
+  (`results[].rerank_score`); `rerank.min_score` can then drop the weak ones. The pipeline is
+  fuse -> rerank -> min_score -> the hook's cosine floor -> take `k` (`engram-hybrid`
+  `rerank.rs`; the hook takes `k` after the floor, via `recall_fast_pool`). The stage is
+  advisory: a timeout (its own deadline, also capped by what the prompt hook's
+  `inject.timeout_ms` has left after the legs), an HTTP error or a reply that does not score
+  every candidate keeps the fused order and records the reason in `legs.rerank`; with the
+  add-on off nothing in the output changes. The shadow floor log (`floor.jsonl`) carries each
+  item's `rerank_score` and whether it was injected, so the effect can be measured offline
+  (`tests/recall_eval/rerank_sim.py`).
 
 ## 4d. The wiki corpus (Obsidian) — OPTIONAL
 
