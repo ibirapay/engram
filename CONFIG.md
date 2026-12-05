@@ -1065,6 +1065,31 @@ a heading copied from `wiki_search` or `wiki_fetch` output still resolves, and i
 matching" error lists redacted breadcrumbs. This is a behaviour change from 1.x, where the
 search result carried the raw text.
 
+**Search quality (2.1).** Two keys shape what `wiki_search` returns; both default to the 2.0
+behaviour.
+
+```yaml
+recall:
+  wiki_max_chunks_per_page: 0    # at most N chunks of one page per answer; 0 = no cap
+vector_store:
+  recall:
+    wiki_threshold:              # min cosine for a wiki chunk; unset = no threshold
+```
+
+- `recall.wiki_max_chunks_per_page` stops one long page from filling the whole answer with its
+  own sections. The fused ranking (keyword and vector, RRF) is walked in order; a chunk whose
+  page already has N chunks in the answer is skipped and the next candidate takes its place, so
+  the answer still has `k` hits when the vault holds that many. To make that possible both legs
+  look twice as deep (6 x `k` candidates instead of 3 x `k`) while the cap is on. `0` is no
+  cap. With the cap, fewer than `k` hits come back only when fewer than `k` chunks survive the
+  cap among the candidates.
+- `vector_store.recall.wiki_threshold` is sent to Qdrant as `score_threshold` on the wiki chunk
+  search, so a chunk scoring under it never reaches the answer. Unset (the default) sends no
+  threshold. It is separate from `vector_store.recall.threshold`, which has only ever applied to
+  the memory corpus, because wiki chunks and memories score on different scales. A set value
+  is honoured as written (`0` included); it applies to the vector leg only, so the keyword leg
+  still answers when nothing clears it. Measure before setting one, as for `threshold`.
+
 ### Agent writes
 
 Only under `<vault>/<agent_subtree>` (default `_agent/`). Four independent guards, then one more check on the path itself:

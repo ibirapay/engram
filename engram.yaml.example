@@ -418,6 +418,9 @@ vector_store:
                                  # floor between the two top scores. On the reference store
                                  # (nomic-embed-v1.5, ~900 memories) no-match prompts topped out at
                                  # 0.57-0.66 and real matches at 0.68-0.73, so 0.67 separates them.
+    # Minimum cosine for a WIKI chunk (wiki_search), sent to Qdrant as score_threshold.
+    # Unset = no threshold, as before; `threshold` above never applied to the wiki.
+    # wiki_threshold: 0.5
 
   duplicate_finder:
     use_vector_store: true       # light pass uses Qdrant ANN instead of O(n^2) cosine when enabled
@@ -465,6 +468,9 @@ recall:
   # graphiti add-on only: fuse Graphiti's ranking with the keyword and vector legs,
   # so memories Graphiti has not extracted yet are still recalled (CONFIG.md).
   graphiti_fuse: false
+  # wiki_search: at most this many chunks of one page in an answer, backfilled from deeper
+  # candidates so k hits still come back. 0 = no cap.
+  wiki_max_chunks_per_page: 0
   vector:
     # Longest query (characters) the vector leg sends to the embedder, hook and full
     # recall alike; the keyword leg keeps the whole prompt. 0 = no cap. On a CPU embedder
