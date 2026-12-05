@@ -116,7 +116,8 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --embed-onnx) WANT_EMBED_ONNX="yes"; shift;;
   --no-embed-onnx) WANT_EMBED_ONNX="no"; shift;;
   --yes|-y) YES=1; shift;;
-  -h|--help) sed -n '2,/^set -eo/{/^set -eo/!p;}' "$0"; exit 0;;
+  # A reader that stops early (`--help | grep -q`) must not turn the help into exit 141.
+  -h|--help) trap '' PIPE; sed -n '2,/^set -eo/{/^set -eo/!p;}' "$0" 2>/dev/null || true; exit 0;;
   *) echo "unknown arg: $1" >&2; exit 2;;
 esac; done
 case "$WANT_EMBED_ONNX" in
