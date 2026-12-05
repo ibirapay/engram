@@ -250,6 +250,23 @@ embed:
 # A fresh install selects sqlite explicitly, so a later build that includes another graph
 # add-on never changes what a new install uses.
 #
+# addons.vector picks the store behind the vector leg (the memory corpus and the wiki
+# chunks) when vector_store.enabled is on:
+#   qdrant    a Qdrant server (vector_store.url below). The default, and what every
+#             install before 2.1 runs. Needs Docker or a Qdrant you already have.
+#   sqlite    the embedded store: one SQLite file per tenant and corpus under
+#             <engram home>/index/ (vector-engram_memory__<tenant>.db, ...), brute-force
+#             cosine in the process. No service, no venv, no container; right for the
+#             sizes engram stores are (hundreds of memories, thousands of wiki chunks).
+#             Needs the Rust indexers (engram-index, engram-wiki-index) and an
+#             OpenAI-compatible embedding endpoint, as the wiki always did; the Python
+#             vector tooling and the weekly auto-curate are Qdrant-only and skip with a
+#             reason. Same-dimension and same-model rules as Qdrant.
+# Switching is a re-index, not a migration: set the key, then `engram-index --rebuild`
+# (and `engram-wiki-index --rebuild` per wiki tenant), or let the daemon refill it. The
+# old store is left alone. A fresh install can start on sqlite with --vector-addon sqlite.
+# Unknown values load and turn the vector leg off with a hint. No environment override.
+#
 # addons.wiki is the wiki add-on's switch: auto | true | false (an unquoted yes/on/no/off
 # reads as the matching word; anything else loads with the wiki off and `addons list`
 # reports it). The wiki is served for a tenant when the switch is not false AND the
@@ -279,6 +296,7 @@ embed:
 addons:
   graph: sqlite
   wiki: auto
+  # vector: qdrant               # qdrant (default) | sqlite (embedded, no Qdrant); see above
   # rerank: llama_cpp           # none (default) | llama_cpp; needs the rerank: block below
   # observe: [log, prometheus]
 
@@ -428,9 +446,13 @@ session_curate:
 # breaks. Embeddings reuse engram_llm.embed() (768-dim nomic), so the vector space
 # matches the graph exactly. Enable with `./install.sh --vector`, then start Qdrant:
 #   cd ~/.claude/vector && docker compose up -d
+# Or skip Qdrant altogether: `addons.vector: sqlite` (see the addons block above) keeps
+# the index in a local SQLite file. `url`, `api_key`, `on_disk` and `timeout_seconds`
+# below are Qdrant's and are ignored by it; `enabled`, `collection`/`wiki_collection`
+# (they name the files) and `recall.threshold` apply to both.
 vector_store:
   enabled: false                 # master switch (parallels the optional --graph)
-  provider: qdrant               # qdrant (only backend for now)
+  provider: qdrant               # read by the Python tooling, which is Qdrant-only; the store is addons.vector
   url: "http://127.0.0.1:6333"   # loopback Qdrant
   api_key: ""                    # for Qdrant Cloud; blank for local
   collection: "engram_memory"    # base name; per tenant it becomes engram_memory__<tenant>

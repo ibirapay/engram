@@ -114,6 +114,21 @@ def _vector_store():
     s.ensure_collection()
     return s
 
+def _vector_not_python(cfg):
+    """Why the Python vector tooling does not serve this config, or None (Qdrant).
+    With `addons.vector: sqlite` the index is the Rust indexers' and recall's; there is
+    no Qdrant to probe and nothing here to open, so say so instead of reporting "down"."""
+    if _addons is None:
+        return None
+    name = _addons.vector_addon(cfg)
+    if name == "qdrant":
+        return None
+    if name is None:
+        return _addons.vector_refusal(cfg)
+    return (f"addons.vector is '{name}': the {name} store is written by the Rust indexers and "
+            f"searched by engram-rust recall; this dashboard's Python vector tooling is Qdrant-only")
+
+
 def _vector_summary(cfg) -> dict:
     """Vector-store status for the dashboard, tenant-tolerant.
 
@@ -254,6 +269,9 @@ def health():
     cfg = memory_ai.load()
     if not memory_ai.vector_enabled(cfg):
         out["vector"] = {"enabled": False}
+    elif _vector_not_python(cfg):
+        out["vector"] = {"enabled": True, "addon": _addons.vector_raw(cfg), "reachable": None,
+                         "note": _vector_not_python(cfg)}
     else:
         try:
             out["vector"] = {"enabled": True, "reachable": True, "points": _vector_summary(cfg)["points"]}
@@ -370,6 +388,11 @@ def vector_stats():
     cfg = memory_ai.load()
     if not memory_ai.vector_enabled(cfg):
         return {"enabled": False}
+    if _vector_not_python(cfg):
+        # Not "down": there is no Qdrant to be down. `reachable` is null, `addon` says what
+        # serves the leg, and the Atlas card shows it as embedded rather than as an outage.
+        return {"enabled": True, "addon": _addons.vector_raw(cfg), "reachable": None,
+                "note": _vector_not_python(cfg)}
     try:
         return {"enabled": True, **_vector_summary(cfg)}
     except Exception as e:
@@ -390,6 +413,9 @@ def vector_sync(payload: dict = Body(...)):
     mode = (payload.get("mode") or "insert").strip()
     if mode not in ("insert", "rebuild"):
         raise HTTPException(400, "mode must be 'insert' or 'rebuild'")
+    not_python = _vector_not_python(memory_ai.load())
+    if not_python:
+        raise HTTPException(409, not_python)
     script = ENGRAM_VECTOR / "vector_sync.py"
     if not script.exists():
         raise HTTPException(501, "vector_sync.py not installed (run ./install.sh --vector)")

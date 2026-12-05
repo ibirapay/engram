@@ -27,7 +27,7 @@ use engram_retrieval::index::KeywordIndex;
 use engram_retrieval::{bm25, rrf, rrf_weighted};
 use engram_store::{Memory, load, load_file};
 use engram_tenant::{GraphScope, Tenant};
-use engram_vector::{Corpus, QdrantClient, Scope};
+use engram_vector::{Corpus, Scope, VectorStore};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -333,6 +333,7 @@ async fn recall_with_backend_in(
         }
         vector_leg(
             &config,
+            config_path,
             tenant,
             query,
             slug,
@@ -759,8 +760,10 @@ impl VectorLeg {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn vector_leg(
     config: &Config,
+    config_path: &Path,
     tenant: &Tenant,
     query: &str,
     slug: &str,
@@ -788,15 +791,16 @@ async fn vector_leg(
         // configured: a reindex after a model change leaves both spaces in the
         // collection at once, and vectors from two models cannot be compared.
         //
-        // The TENANT boundary is the collection, not a filter clause — see
-        // QdrantClient::for_tenant. `scope_to_slug: false` therefore widens the
-        // search across this tenant's own stores and no further.
+        // The TENANT boundary is the collection (or, for the SQLite store, the
+        // file), not a filter clause — see VectorStore::connect. `scope_to_slug:
+        // false` therefore widens the search across this tenant's own stores and
+        // no further.
         let space = config.embedding_space_id();
         let scope = match config.recall.scope_to_slug {
             true => Scope::slug(&space, slug),
             false => Scope::space(&space),
         };
-        let hits = QdrantClient::for_tenant(config, tenant, Corpus::Memory)
+        let hits = VectorStore::connect(config, config_path, tenant, Corpus::Memory)?
             .search(vector, window, scope)
             .await?;
         Ok::<_, Box<dyn std::error::Error>>(hits)
@@ -3328,7 +3332,16 @@ pub async fn wiki_search(
         })
         .collect();
 
-    let vector = wiki_vector_leg(&config, tenant, query, depth, &mut by_id, &mut legs).await;
+    let vector = wiki_vector_leg(
+        &config,
+        config_path,
+        tenant,
+        query,
+        depth,
+        &mut by_id,
+        &mut legs,
+    )
+    .await;
 
     let ranked = rrf(
         &[keyword.clone(), vector.clone()],
@@ -3494,6 +3507,7 @@ fn local_chunks(tenant: &Tenant, legs: &mut HashMap<String, String>) -> Vec<Loca
 
 async fn wiki_vector_leg(
     config: &Config,
+    config_path: &Path,
     tenant: &Tenant,
     query: &str,
     k: usize,
@@ -3512,7 +3526,7 @@ async fn wiki_vector_leg(
         let vector = embeddings
             .embedding(&config.embed.model, &config.query_text(query))
             .await?;
-        let hits = QdrantClient::for_tenant(config, tenant, Corpus::Wiki)
+        let hits = VectorStore::connect(config, config_path, tenant, Corpus::Wiki)?
             .search_chunks(vector, k, Scope::space(&space))
             .await?;
         Ok::<_, Box<dyn std::error::Error>>(hits)
@@ -3835,4 +3849,370 @@ pub fn wiki_write(
         "wrote {} bytes to {relative}{note}; it will be indexed on the next wiki pass",
         safe.len()
     ))
+}
+
+/// Recall end to end on the embedded vector store (`addons.vector: sqlite`): a fake
+/// embedder, the SQLite store filled the way the indexers fill it, and the same
+/// `recall_fast` the prompt hook calls. No Qdrant is configured, reachable or needed.
+#[cfg(test)]
+mod sqlite_vector_tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use engram_models::OpenAiCompatibleClient;
+    use engram_vector::{IndexPoint, VectorStore, WikiPoint};
+
+    const DIM: u32 = 4;
+
+    /// The fake embedding model: a word picks a direction, so "similar" is decided by
+    /// the test and not by a model. Note `pachyderm` and `elephant` share a direction
+    /// while sharing no word, which is what makes the vector leg the only way to link
+    /// them.
+    fn direction(text: &str) -> [f32; 4] {
+        let text = text.to_lowercase();
+        if text.contains("pachyderm") || text.contains("elephant") {
+            [1.0, 0.0, 0.0, 0.0]
+        } else if text.contains("gateway") {
+            [0.0, 1.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0, 0.0]
+        }
+    }
+
+    async fn fake_embedder() -> u16 {
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let input = body["input"].as_str().unwrap_or_default().to_string();
+                Json(serde_json::json!({"data": [{"embedding": direction(&input)}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        config_path: PathBuf,
+        config: Config,
+    }
+
+    /// An install selecting the sqlite store. `qdrant_url` points at a port nothing
+    /// listens on, so any attempt to use Qdrant would surface in `legs["vector"]`.
+    fn install(tag: &str, port: u16, extra: &str) -> Fixture {
+        let dir = scratch_root().join(format!(
+            "engram-hybrid-sqlitevec-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = dir.join("projects/-test/memory");
+        std::fs::create_dir_all(&store).unwrap();
+        for (file, name, body) in [
+            (
+                "reference_pachyderm.md",
+                "pachyderm-notes",
+                "A pachyderm lives in the zoo.",
+            ),
+            (
+                "reference_gateway.md",
+                "gateway-notes",
+                "The gateway resolves through unbound.",
+            ),
+            ("reference_misc.md", "misc-notes", "Nothing in particular."),
+        ] {
+            std::fs::write(
+                store.join(file),
+                format!(
+                    "---\nname: {name}\ndescription: d\nmetadata:\n  type: reference\n---\n{body}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let yaml = format!(
+            "graph: {{backend: sqlite}}\n\
+             addons: {{vector: sqlite}}\n\
+             vector_store: {{enabled: true, url: 'http://127.0.0.1:1'{extra}}}\n\
+             embed: {{provider: llama_cpp, url: 'http://127.0.0.1:{port}/v1', model: m, dim: {DIM}}}\n"
+        );
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(&config_path, &yaml).unwrap();
+        let config = Config::load(&config_path).unwrap();
+        Fixture {
+            dir,
+            config_path,
+            config,
+        }
+    }
+
+    /// What `engram-index` does for each memory: embed, then upsert.
+    async fn index_memories(fixture: &Fixture) {
+        let config = &fixture.config;
+        let tenant = Tenant::resolve(config, None).unwrap();
+        let store =
+            VectorStore::connect(config, &fixture.config_path, &tenant, Corpus::Memory).unwrap();
+        store.ensure(config.embed.dim, false).await.unwrap();
+        let embeddings = OpenAiCompatibleClient::new(config.embed_endpoint()).unwrap();
+        let space = config.embedding_space_id();
+        for (file, text) in [
+            ("reference_pachyderm.md", "A pachyderm lives in the zoo."),
+            (
+                "reference_gateway.md",
+                "The gateway resolves through unbound.",
+            ),
+            ("reference_misc.md", "Nothing in particular."),
+        ] {
+            let vector = embeddings
+                .embedding(&config.embed.model, &config.document_text(text))
+                .await
+                .unwrap();
+            store
+                .upsert(IndexPoint {
+                    file,
+                    name: file,
+                    description: "d",
+                    memory_type: "reference",
+                    slug: "-test",
+                    tenant: tenant.graph_group(),
+                    sha: "sha",
+                    space: &space,
+                    vector,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The hook's recall finds a memory by meaning alone, from the embedded store.
+    #[tokio::test]
+    async fn the_hook_recall_finds_a_memory_by_meaning_from_the_sqlite_store() {
+        let port = fake_embedder().await;
+        let fixture = install("meaning", port, "");
+        index_memories(&fixture).await;
+        assert_eq!(
+            Config::load(&fixture.config_path)
+                .unwrap()
+                .vector_selection()
+                .addon,
+            Ok(engram_addons::VectorAddon::Sqlite)
+        );
+
+        // "elephant" shares no word with the pachyderm memory
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "where is the elephant",
+            3,
+        )
+        .await
+        .expect("fast recall");
+        assert_eq!(output.legs["vector"], "ok", "{:?}", output.legs);
+        let first = output.results.first().expect("a result");
+        assert_eq!(first.file, "reference_pachyderm.md", "{:?}", output.results);
+        assert!(first.sources.iter().any(|s| s == "vector"), "{first:?}");
+        let cosine = first.cosine.expect("the vector leg scored it");
+        assert!((cosine - 1.0).abs() < 1e-4, "{cosine}");
+
+        // the file is where the registry says, and Qdrant was never needed
+        assert!(
+            fixture.dir.join("index/vector-engram_memory.db").is_file(),
+            "{:?}",
+            std::fs::read_dir(fixture.dir.join("index")).map(|d| d.count())
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// `vector_store.recall.threshold` is the floor of the cosine, as on Qdrant: the
+    /// weak hits do not vote, and the leg says how weak an unscored memory can be.
+    #[tokio::test]
+    async fn the_cosine_floor_applies_to_the_sqlite_store() {
+        let port = fake_embedder().await;
+        let fixture = install("floor", port, ", recall: {threshold: 0.5}");
+        index_memories(&fixture).await;
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "elephant",
+            3,
+        )
+        .await
+        .unwrap();
+        let voted: Vec<&str> = output
+            .results
+            .iter()
+            .filter(|hit| hit.sources.iter().any(|s| s == "vector"))
+            .map(|hit| hit.file.as_str())
+            .collect();
+        assert_eq!(voted, ["reference_pachyderm.md"], "{:?}", output.results);
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// An install that has never been indexed answers from its other legs, reports the
+    /// vector leg as answering with nothing, and creates no file by being asked.
+    #[tokio::test]
+    async fn a_never_indexed_sqlite_store_is_an_empty_leg_and_creates_nothing() {
+        let port = fake_embedder().await;
+        let fixture = install("unindexed", port, "");
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "gateway unbound",
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.legs["vector"], "ok", "{:?}", output.legs);
+        assert_eq!(
+            output.results.first().map(|hit| hit.file.as_str()),
+            Some("reference_gateway.md"),
+            "the keyword leg still answers"
+        );
+        assert!(
+            !fixture
+                .dir
+                .join("index")
+                .join("vector-engram_memory.db")
+                .exists(),
+            "a recall created the vector store"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// An add-on name this binary does not know is a vector leg that says so; the
+    /// config loads and recall keeps answering.
+    #[tokio::test]
+    async fn an_unknown_vector_add_on_turns_the_leg_off_with_a_hint() {
+        let port = fake_embedder().await;
+        let fixture = install("unknown", port, "");
+        let yaml = std::fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace("vector: sqlite", "vector: pgvector");
+        std::fs::write(&fixture.config_path, yaml).unwrap();
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "gateway unbound",
+            3,
+        )
+        .await
+        .unwrap();
+        let leg = &output.legs["vector"];
+        assert!(leg.contains("unknown vector add-on 'pgvector'"), "{leg}");
+        assert!(leg.contains("known: qdrant, sqlite"), "{leg}");
+        assert!(
+            output.legs["keyword"].starts_with("ok"),
+            "{:?}",
+            output.legs
+        );
+        assert!(!output.results.is_empty());
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// The default is unchanged: nothing says `addons.vector`, so the store is Qdrant,
+    /// and a recall against an address nothing serves reports a transport error rather
+    /// than quietly using a local file.
+    #[tokio::test]
+    async fn without_addons_vector_the_store_is_still_qdrant() {
+        let port = fake_embedder().await;
+        let fixture = install("default", port, "");
+        let yaml = std::fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace("addons: {vector: sqlite}\n", "");
+        std::fs::write(&fixture.config_path, yaml).unwrap();
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "gateway unbound",
+            3,
+        )
+        .await
+        .unwrap();
+        assert_ne!(output.legs["vector"], "ok", "{:?}", output.legs);
+        assert!(
+            !output.legs["vector"].contains("add-on"),
+            "{:?}",
+            output.legs
+        );
+        assert!(
+            !fixture.dir.join("index/vector-engram_memory.db").exists(),
+            "Qdrant was configured, so no vector file may appear"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    fn legacy_tenant_for(config: &Config) -> Tenant {
+        Tenant::resolve(config, None).unwrap()
+    }
+
+    /// The wiki's vector leg reads chunks from the embedded store, and a hit is answered
+    /// from the stored text although the page is not on disk (an unmounted vault).
+    #[tokio::test]
+    async fn wiki_search_uses_the_sqlite_chunks() {
+        let port = fake_embedder().await;
+        let dir = scratch_root().join(format!(
+            "engram-hybrid-sqlitewiki-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(vault.join("Runbooks")).unwrap();
+        std::fs::write(
+            vault.join("Runbooks/Gateway.md"),
+            "# Gateway\n\nThe gateway resolves.\n",
+        )
+        .unwrap();
+        let yaml = format!(
+            "addons: {{vector: sqlite}}\n\
+             vector_store: {{enabled: true, url: 'http://127.0.0.1:1'}}\n\
+             embed: {{provider: llama_cpp, url: 'http://127.0.0.1:{port}/v1', model: m, dim: {DIM}}}\n\
+             tenants:\n  t:\n    slugs: ['-t']\n    vault: {}\n",
+            vault.display()
+        );
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(&config_path, &yaml).unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let tenant = Tenant::resolve(&config, Some("t")).unwrap();
+
+        let store = VectorStore::connect(&config, &config_path, &tenant, Corpus::Wiki).unwrap();
+        store.ensure(DIM, false).await.unwrap();
+        let space = config.embedding_space_id();
+        store
+            .upsert_chunks(&[WikiPoint {
+                tenant: tenant.graph_group(),
+                path: "Zoo/Animals.md",
+                title: "Animals",
+                heading_path: "Animals > Large",
+                index: 0,
+                count: 1,
+                tags: &[],
+                text: "The pachyderm enclosure is on the north side.",
+                sha: "sha",
+                space: &space,
+                source_mtime: 0,
+                vector: direction("pachyderm").to_vec(),
+            }])
+            .await
+            .unwrap();
+        assert!(dir.join("index/vector-engram_wiki__t.db").is_file());
+
+        let out = wiki_search(&config_path, &tenant, "elephant", 5)
+            .await
+            .unwrap();
+        assert_eq!(out.legs["vector"], "ok", "{:?}", out.legs);
+        let hit = out
+            .results
+            .iter()
+            .find(|hit| hit.path == "Zoo/Animals.md")
+            .unwrap_or_else(|| panic!("the chunk was not found: {:?}", out.results));
+        assert!(hit.sources.iter().any(|s| s == "vector"), "{hit:?}");
+        assert!(hit.text.contains("north side"), "{}", hit.text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

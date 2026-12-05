@@ -18,6 +18,12 @@ Selection precedence (first non-empty after trimming wins):
 Matching is exact after trimming: no case folding. `native` is the legacy spelling of
 `neo4j` and `graphiti_compat` of `graphiti`, wherever they appear.
 
+The vector store is a selection too, with no environment override and no legacy
+spelling: `addons.vector` is `qdrant` (the default) or `sqlite` (the embedded store), the
+file name of a SQLite store is `vector_db_name`, and the unknown-name hint is
+`vector_refusal`; the fixture's `vector_*` rows pin all three. `vector_store.enabled`
+still decides whether there is a vector leg at all.
+
 The wiki is a mode, not a selection: `addons.wiki` is one install-wide switch
 (`auto`, `true`, `false`) and a tenant is served when the mode is not off AND the tenant
 declares a non-blank `vault:`. The word table, the problem texts and the per-tenant
@@ -30,6 +36,11 @@ GRAPH_ADDONS = ("sqlite", "neo4j", "graphiti")
 GRAPH_ALIASES = {"native": "neo4j", "graphiti_compat": "graphiti"}
 
 ENV_VAR = "ENGRAM_GRAPH_BACKEND"
+
+# The vector add-ons, in the fixture's `vector_addons` order. `qdrant` is what an install
+# that never wrote `addons.vector` runs, as before 2.1.
+VECTOR_ADDONS = ("qdrant", "sqlite")
+VECTOR_DEFAULT = "qdrant"
 
 # The wiki modes, in the fixture's `wiki_modes.names` order. A mode is spelt by its
 # canonical word and, for true/false, the YAML 1.1 boolean words: PyYAML reads an
@@ -115,6 +126,9 @@ def config_error(cfg):
         if addons.get("graph") is not None and not isinstance(addons["graph"], str):
             return "addons.graph must be a string (a graph add-on name), not %s" % (
                 type(addons["graph"]).__name__)
+        if addons.get("vector") is not None and not isinstance(addons["vector"], str):
+            return "addons.vector must be a string (a vector add-on name), not %s" % (
+                type(addons["vector"]).__name__)
     if cfg.get("graph") is not None:
         graph = cfg["graph"]
         if not isinstance(graph, dict):
@@ -204,6 +218,45 @@ def graph_refusal(cfg: dict, env=None):
     return ("%s is not built into this engram; to keep it, rebuild with the `neo4j` "
             "feature (install.sh builds it when neo4j is selected), or copy it once with "
             "`engram-graph-to-sqlite`, then %s" % (named, switch))
+
+
+# ---- the vector add-on -------------------------------------------------------
+def vector_raw(cfg) -> str:
+    """The selected vector value as written, trimmed: `addons.vector` when it is a
+    non-blank string, else the default (`qdrant`)."""
+    value = _text(_section(cfg, "addons").get("vector"))
+    return value or VECTOR_DEFAULT
+
+
+def vector_source(cfg) -> str:
+    """Where vector_raw() read the selection: addons | default."""
+    return SOURCE_ADDONS if _text(_section(cfg, "addons").get("vector")) else SOURCE_DEFAULT
+
+
+def vector_addon(cfg):
+    """The canonical vector add-on the config selects (matching trims and is exact);
+    None for a name not known here."""
+    raw = vector_raw(cfg)
+    return raw if raw in VECTOR_ADDONS else None
+
+
+def vector_refusal(cfg):
+    """Why the vector leg cannot run on this config's `addons.vector`, or None. Only an
+    unknown name is refused; the text is crates/engram-config
+    `VectorSelection::refusal`'s, byte for byte (the fixture's `vector_unknown_hint`)."""
+    if vector_addon(cfg) is not None:
+        return None
+    return ("unknown vector add-on '%s' (known: %s); set addons.vector: sqlite or "
+            "addons.vector: qdrant. The vector leg is off until then"
+            % (vector_raw(cfg), ", ".join(VECTOR_ADDONS)))
+
+
+def vector_db_name(collection: str) -> str:
+    """The file a SQLite vector store lives in, `index/<this>` next to the config: the
+    collection percent-encoded byte by byte, as crates/engram-paths `vector_db_name`
+    does (the fixture's `vector_db_names` pin both)."""
+    from urllib.parse import quote
+    return "vector-" + quote(collection, safe="") + ".db"
 
 
 # ---- the wiki add-on --------------------------------------------------------

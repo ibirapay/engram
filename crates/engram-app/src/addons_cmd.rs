@@ -10,7 +10,8 @@ use engram_addons::{
     ADDONS, AddonDescriptor, AddonKind, GraphAddon, ObserveAddon, REGISTRY_VERSION, embed,
 };
 use engram_config::{
-    Config, GraphSelection, GraphSource, ObserveSource, RerankSource, RerankState, WikiSource,
+    Config, GraphSelection, GraphSource, ObserveSource, RerankSource, RerankState, VectorSource,
+    WikiSource,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -30,9 +31,11 @@ pub struct AddonRow {
     pub descriptor: &'static AddonDescriptor,
     /// When a config loaded: `true`/`false` on graph rows, on the wiki row (the wiki
     /// is on for at least one tenant), on llm rows (the top-level `backend:` names it),
-    /// on the vector row (`vector_store.enabled`) and on the embed provider rows (the
-    /// effective `embed.provider`). `null` otherwise: the `onnx` row, which no key
-    /// selects, and the agent kind (see [`AddonRow::connected`]).
+    /// on the vector rows (the one `addons.vector` names, and only while
+    /// `vector_store.enabled` is on: with the vector leg off nothing serves it, so both
+    /// are `false`) and on the embed provider rows (the effective `embed.provider`).
+    /// `null` otherwise: the `onnx` row, which no key selects, and the agent kind (see
+    /// [`AddonRow::connected`]).
     pub selected: Option<bool>,
     /// Agent rows only (`null` elsewhere): whether engram is wired into the client,
     /// read from its config files (see [`crate::connected`]). `true` = every piece the
@@ -51,6 +54,8 @@ pub struct ConfigReport {
     pub error: Option<String>,
     /// `null` when no config loaded.
     pub graph: Option<GraphReport>,
+    /// `null` when no config loaded.
+    pub vector: Option<VectorReport>,
     /// `null` when no config loaded.
     pub wiki: Option<WikiReport>,
     /// `null` when no config loaded.
@@ -72,6 +77,22 @@ pub struct GraphReport {
     /// `addons.graph` or the environment overrides it. `graph.backend: sqlite` cannot
     /// be told from the default, so it is never reported.
     pub ignored_graph_backend: Option<String>,
+    /// Why the selected add-on would be refused at runtime; `null` when it opens.
+    #[serde(skip)]
+    pub refusal: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VectorReport {
+    /// The canonical add-on name; `null` for a name this binary does not know.
+    pub addon: Option<String>,
+    /// The selecting value as written, trimmed (`qdrant` when nothing was written).
+    pub raw: String,
+    /// `addons` (a value was written) or `default`.
+    pub source: &'static str,
+    /// `vector_store.enabled`: whether there is a vector leg at all. The selection above
+    /// only says which store serves it.
+    pub enabled: bool,
     /// Why the selected add-on would be refused at runtime; `null` when it opens.
     #[serde(skip)]
     pub refusal: Option<String>,
@@ -158,11 +179,12 @@ pub fn addons_report_in(
     clients: &ClientPaths,
 ) -> AddonsReport {
     let loaded = Config::load(config_path);
-    let (graph, wiki, rerank, observe, unknown_keys, error) = match &loaded {
+    let (graph, vector, wiki, rerank, observe, unknown_keys, error) = match &loaded {
         Ok(config) => {
             let selection = config.graph_selection_from(env);
             (
                 Some(graph_report(config, &selection)),
+                Some(vector_report(config)),
                 Some(wiki_report(config)),
                 Some(rerank_report(config)),
                 Some(observe_report(config)),
@@ -170,7 +192,15 @@ pub fn addons_report_in(
                 None,
             )
         }
-        Err(error) => (None, None, None, None, Vec::new(), Some(error.to_string())),
+        Err(error) => (
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Some(error.to_string()),
+        ),
     };
     let selected_graph = graph
         .as_ref()
@@ -181,10 +211,10 @@ pub fn addons_report_in(
         .as_ref()
         .ok()
         .map(|config| config.backend.trim().to_string());
-    let vector_enabled = loaded
+    // The vector rows: the selected store, while there is a vector leg to serve.
+    let vector_selected = vector
         .as_ref()
-        .ok()
-        .map(|config| config.vector_store.enabled);
+        .map(|report| (report.enabled, report.addon.clone().unwrap_or_default()));
     let embed_provider = loaded.as_ref().ok().map(|config| config.embed_provider());
     let addons = ADDONS
         .iter()
@@ -198,7 +228,9 @@ pub fn addons_report_in(
                     (AddonKind::Graph, Some(name)) => Some(descriptor.name == name),
                     (AddonKind::Wiki, _) => wiki_effective,
                     (AddonKind::Llm, _) => backend.as_deref().map(|name| descriptor.name == name),
-                    (AddonKind::Vector, _) => vector_enabled,
+                    (AddonKind::Vector, _) => vector_selected
+                        .as_ref()
+                        .map(|(enabled, name)| *enabled && descriptor.name == name),
                     (AddonKind::Rerank, _) => {
                         rerank_addon.map(|addon| addon == Some(descriptor.name))
                     }
@@ -226,6 +258,7 @@ pub fn addons_report_in(
             loaded: loaded.is_ok(),
             error,
             graph,
+            vector,
             wiki,
             rerank,
             observe,
@@ -265,6 +298,24 @@ fn rerank_report(config: &Config) -> RerankReport {
         candidates: config.rerank.candidates(),
         min_score: config.rerank.min_score(),
         problem: config.rerank_problem(),
+    }
+}
+
+fn vector_report(config: &Config) -> VectorReport {
+    let selection = config.vector_selection();
+    VectorReport {
+        addon: selection
+            .addon
+            .as_ref()
+            .ok()
+            .map(|addon| addon.name().to_string()),
+        source: match selection.source {
+            VectorSource::Addons => "addons",
+            VectorSource::Default => "default",
+        },
+        enabled: config.vector_store.enabled,
+        refusal: selection.refusal(),
+        raw: selection.raw,
     }
 }
 
@@ -400,6 +451,27 @@ pub fn render_human(report: &AddonsReport) -> String {
             out.push_str(&format!(
                 "graph.backend '{ignored}' is ignored: {by} selects '{}'\n",
                 graph.raw
+            ));
+        }
+    }
+    // Said only when the config said something (or the name is unknown): a default
+    // install's table is what it was before the vector add-ons existed.
+    if let Some(vector) = &config.vector
+        && (vector.source == "addons" || vector.refusal.is_some())
+    {
+        out.push_str(&format!(
+            "vector: {} ({}), {}\n",
+            vector.raw,
+            vector.source,
+            if vector.enabled {
+                "on (vector_store.enabled)"
+            } else {
+                "off (vector_store.enabled is false)"
+            }
+        ));
+        if let Some(hint) = &vector.refusal {
+            out.push_str(&format!(
+                "selected vector add-on is not available: {hint}\n"
             ));
         }
     }
@@ -612,10 +684,25 @@ mod tests {
         assert_eq!(row(&json, "llm", "ollama")["selected"], true);
         assert_eq!(row(&json, "llm", "llama_cpp")["selected"], false);
         assert_eq!(row(&json, "vector", "qdrant")["selected"], false);
+        assert_eq!(row(&json, "vector", "sqlite")["selected"], false);
         assert_eq!(
             row(&json, "vector", "qdrant")["services"][0]["config_key"],
             "vector_store.url"
         );
+        assert_eq!(
+            row(&json, "vector", "sqlite")["services"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            row(&json, "vector", "sqlite")["install_deps"],
+            serde_json::json!([])
+        );
+        assert_eq!(row(&json, "vector", "sqlite")["compiled"], true);
+        let vector = &json["config"]["vector"];
+        assert_eq!(vector["addon"], "qdrant");
+        assert_eq!(vector["raw"], "qdrant");
+        assert_eq!(vector["source"], "default");
+        assert_eq!(vector["enabled"], false);
         assert_eq!(
             row(&json, "embed", "onnx")["compiled"],
             cfg!(feature = "embed-onnx")
@@ -706,11 +793,106 @@ mod tests {
             ]
         );
         assert_eq!(row(&json, "vector", "qdrant")["selected"], true);
+        assert_eq!(row(&json, "vector", "sqlite")["selected"], false);
         let human = render_human(&report);
         assert!(
             human.lines().any(|line| line.starts_with("llm")
                 && line.contains("llama_cpp")
                 && line.contains("yes")),
+            "{human}"
+        );
+    }
+
+    /// `addons.vector` picks the store, `vector_store.enabled` decides whether there is
+    /// a vector leg: a row is selected only when both say so.
+    #[test]
+    fn the_vector_rows_follow_addons_vector_and_the_enabled_switch() {
+        let cases = [
+            // (yaml, qdrant selected, sqlite selected, addon, source, enabled)
+            (
+                "backend: ollama\n",
+                false,
+                false,
+                "qdrant",
+                "default",
+                false,
+            ),
+            (
+                "vector_store: {enabled: true}\n",
+                true,
+                false,
+                "qdrant",
+                "default",
+                true,
+            ),
+            (
+                "addons: {vector: sqlite}\n",
+                false,
+                false,
+                "sqlite",
+                "addons",
+                false,
+            ),
+            (
+                "addons: {vector: sqlite}\nvector_store: {enabled: true}\n",
+                false,
+                true,
+                "sqlite",
+                "addons",
+                true,
+            ),
+            (
+                "addons: {vector: qdrant}\nvector_store: {enabled: true}\n",
+                true,
+                false,
+                "qdrant",
+                "addons",
+                true,
+            ),
+        ];
+        for (yaml, qdrant, sqlite, addon, source, enabled) in cases {
+            let path = config("vector-rows", yaml);
+            let report = addons_report_with(&path, None);
+            let json = json_of(&report);
+            let human = render_human(&report);
+            fs::remove_dir_all(path.parent().unwrap()).ok();
+            assert_eq!(row(&json, "vector", "qdrant")["selected"], qdrant, "{yaml}");
+            assert_eq!(row(&json, "vector", "sqlite")["selected"], sqlite, "{yaml}");
+            let vector = &json["config"]["vector"];
+            assert_eq!(vector["addon"], addon, "{yaml}");
+            assert_eq!(vector["source"], source, "{yaml}");
+            assert_eq!(vector["enabled"], enabled, "{yaml}");
+            // the table says it only when the config did
+            assert_eq!(
+                human.contains(&format!("vector: {addon} ({source}), ")),
+                source == "addons",
+                "{yaml}: {human}"
+            );
+            assert!(!human.contains("not available"), "{yaml}: {human}");
+        }
+    }
+
+    /// An unknown value loads, selects nothing, and says what to write.
+    #[test]
+    fn an_unknown_vector_add_on_is_reported_with_the_hint() {
+        let path = config(
+            "vector-unknown",
+            "addons: {vector: pgvector}\nvector_store: {enabled: true}\n",
+        );
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        let human = render_human(&report);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        assert!(report.config.loaded, "{:?}", report.config.error);
+        assert!(json["config"]["vector"]["addon"].is_null());
+        assert_eq!(json["config"]["vector"]["raw"], "pgvector");
+        assert_eq!(row(&json, "vector", "qdrant")["selected"], false);
+        assert_eq!(row(&json, "vector", "sqlite")["selected"], false);
+        assert!(
+            human.contains(
+                "selected vector add-on is not available: unknown vector add-on 'pgvector' \
+                 (known: qdrant, sqlite)"
+            ),
             "{human}"
         );
     }

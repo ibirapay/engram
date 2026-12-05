@@ -1,7 +1,7 @@
 use clap::Parser;
 use engram_models::OpenAiCompatibleClient;
 use engram_store::load;
-use engram_vector::{Corpus, IndexPoint, QdrantClient};
+use engram_vector::{Corpus, IndexPoint, VectorStore};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, process::ExitCode};
 
@@ -102,9 +102,10 @@ async fn run(args: Args) -> Result<usize, IndexError> {
     }
     let store = engram_paths::store_dir(&config_path, &slug);
     let mut memories = load(store).map_err(|error| error.to_string())?;
-    let vectors = QdrantClient::for_tenant(&config, &tenant, Corpus::Memory);
+    let vectors = VectorStore::connect(&config, &config_path, &tenant, Corpus::Memory)
+        .map_err(|error| error.to_string())?;
     vectors
-        .ensure_collection(config.embed.dim, args.rebuild)
+        .ensure(config.embed.dim, args.rebuild)
         .await
         .map_err(|error| error.to_string())?;
     if let Some(file) = args.delete {

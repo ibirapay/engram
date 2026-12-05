@@ -322,6 +322,22 @@ def _graph_python():
 def _vector_enabled() -> bool:
     return bool(memory_ai and memory_ai.vector_enabled(cfg()))
 
+def _vector_addon():
+    """The vector add-on the config selects, canonical (`qdrant`, `sqlite`), or None for a
+    name this daemon does not know. engram_addons is pinned to the Rust resolver by the
+    shared fixture; `qdrant` is what a config that never says anything runs."""
+    return engram_addons.vector_addon(cfg())
+
+
+def _vector_blocked() -> str:
+    """Why the vector leg's tasks must not run on this `addons.vector`, or ''. Only an
+    unknown name blocks: it is the Rust side's refusal too (the indexers would not open
+    it), so the daemon logs the hint once per run instead of spawning them to fail."""
+    if engram_addons.config_error(cfg()):
+        return "engram.yaml does not load: %s" % engram_addons.config_error(cfg())
+    return engram_addons.vector_refusal(cfg()) or ""
+
+
 def _qdrant_up() -> bool:
     url = (cfg().get("vector_store", {}) or {}).get("url", "http://127.0.0.1:6333")
     p = urlparse(url)
@@ -368,7 +384,14 @@ def task_health():
     if wiki_problem:
         h["wiki_problem"] = wiki_problem
     if _vector_enabled():
-        h["qdrant"] = _qdrant_up()
+        # Qdrant is probed only when it is the selected store: with addons.vector: sqlite
+        # there is no service to be down, and a "qdrant: false" would read as an outage.
+        if _vector_addon() == "qdrant":
+            h["qdrant"] = _qdrant_up()
+        else:
+            h["vector"] = engram_addons.vector_raw(cfg())
+        if _vector_blocked():
+            h["vector_problem"] = _vector_blocked()
     log(f"health: {json.dumps(h)}")
 
 def _graph_sync_limit() -> int:
@@ -541,6 +564,25 @@ def task_reconcile():
 def task_vector():
     if not _vector_enabled():
         return  # optional + off -> pure-markdown; nothing to do
+    blocked = _vector_blocked()
+    if blocked:
+        log("vector: %s" % blocked)
+        return None  # a permanent skip until the config is fixed, never a failure
+    if _vector_addon() == "sqlite":
+        # The embedded store has no service to probe, and only the Rust indexer writes it:
+        # the Python vector_sync.py is Qdrant-only, so there is no fallback to run.
+        rust_index = _rust("engram-index")
+        if not rust_index:
+            log("vector: addons.vector is sqlite but engram-index is not installed (%s); run "
+                "install.sh" % (ENGRAM_BIN / "rust" / "engram-index"))
+            return False
+        if not rust_embedding_supported():
+            log("vector: addons.vector is sqlite, whose indexer (engram-index) needs an "
+                "OpenAI-compatible embedding endpoint; the configured embedding provider "
+                "cannot be served — skipping (the Python indexer is Qdrant-only)")
+            return None
+        return _per_tenant("vector", lambda tenant, slug: _run(_scoped(
+            [str(rust_index), "--config", str(ENGRAM_CONFIG)], tenant, slug)) == 0)
     if not _qdrant_up():
         log("vector: Qdrant down — skipping insert")
         return False
@@ -593,12 +635,17 @@ def task_wiki():
         return None
     if not _vector_enabled() or not rust_embedding_supported():
         return None
+    blocked = _vector_blocked()
+    if blocked:
+        log("wiki: %s" % blocked)
+        return None
     rust_wiki = _rust("engram-wiki-index")
     if not rust_wiki:
         log("wiki: the wiki is on for %d tenant(s) but engram-wiki-index is not installed "
             "(%s); run install.sh" % (len(names), ENGRAM_BIN / "rust" / "engram-wiki-index"))
         return False
-    if not _qdrant_up():
+    # Only the Qdrant store is a service to probe; the embedded one is a file.
+    if _vector_addon() == "qdrant" and not _qdrant_up():
         log("wiki: Qdrant down — skipping")
         return False
     results = []
@@ -718,6 +765,12 @@ def task_curate():
     Uses the vector venv (qdrant-client) for the ANN clustering."""
     if not (cfg().get("auto_curate") or {}).get("enabled"):
         return
+    if _vector_enabled() and _vector_addon() != "qdrant":
+        # The near-duplicate finder is Qdrant's ANN search (memory_auto_curate.py); the
+        # embedded store has no Python reader, so say so rather than fail every week.
+        log("curate: auto-consolidation needs the Qdrant index and addons.vector is %s — "
+            "skipping (set addons.vector: qdrant to use it)" % engram_addons.vector_raw(cfg()))
+        return None
     if not _generate_available():
         log("curate: no generate backend — deferring auto-consolidation")
         return False

@@ -30,14 +30,15 @@ pub mod wiki;
 pub use graph::{GRAPH_CONTRACT_VERSION, GraphAddon};
 pub use observe::ObserveAddon;
 pub use rerank::{RERANK_CONTRACT_VERSION, RerankAddon};
+pub use vector::VectorAddon;
 pub use wiki::WikiMode;
 
 /// Schema version of `engram-app addons list --json`.
 pub const REGISTRY_VERSION: u32 = 1;
 
-/// What kind of piece an add-on is. `graph` and `wiki` have real seams (traits,
-/// features, a config switch); `vector`, `llm` and `agent` are descriptors only, listed
-/// so `addons list` shows the whole build, until a kind has a second implementation.
+/// What kind of piece an add-on is. `graph`, `vector` and `wiki` have real seams
+/// (traits, a config switch); `llm` and `agent` are descriptors only, listed so
+/// `addons list` shows the whole build, until a kind has a second implementation.
 /// `rerank` is a selection kind with an off state (`addons.rerank: none`).
 /// `observe` is a set kind (`addons.observe` lists the ones that are on).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -217,6 +218,7 @@ pub static ADDONS: &[AddonDescriptor] = &[
     rerank::LLAMA_CPP,
     observe::LOG,
     observe::PROMETHEUS,
+    vector::SQLITE,
 ];
 
 #[cfg(test)]
@@ -712,6 +714,8 @@ mod tests {
                 ("agent", "codex"),
                 ("agent", "hermes"),
                 ("agent", "opencode"),
+                // appended in 2.1, after the rows 2.0 listed
+                ("vector", "sqlite"),
             ]
         );
         for row in ADDONS.iter().filter(|row| {
@@ -733,6 +737,15 @@ mod tests {
         assert_eq!(
             serde_json::to_value(vector::QDRANT).unwrap()["install_deps"],
             serde_json::json!([{"type": "compose", "file": "vector/docker-compose.yml"}])
+        );
+        // the embedded store runs nothing and installs nothing
+        assert_eq!(
+            serde_json::to_value(vector::SQLITE).unwrap()["services"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            serde_json::to_value(vector::SQLITE).unwrap()["install_deps"],
+            serde_json::json!([])
         );
         assert_eq!(llm::LLAMA_CPP.services[0].config_key, "llama_cpp.url");
         assert_eq!(llm::OLLAMA.services[0].config_key, "ollama.host");
@@ -862,6 +875,41 @@ mod tests {
             serde_json::to_value(AddonKind::Rerank).unwrap(),
             serde_json::json!("rerank")
         );
+    }
+
+    /// The vector names are the shared fixture's, and matching trims and is exact.
+    #[test]
+    fn the_vector_names_match_the_shared_fixture() {
+        let table = fixture();
+        let names: Vec<&str> = table["vector_addons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let ours: Vec<&str> = VectorAddon::ALL.iter().map(|a| a.name()).collect();
+        assert_eq!(ours, names);
+        assert_eq!(
+            VectorAddon::DEFAULT.name(),
+            table["vector_default"].as_str().unwrap()
+        );
+        for name in &names {
+            assert_eq!(VectorAddon::parse(name).unwrap().name(), *name);
+            assert_eq!(
+                VectorAddon::parse(&format!(" {name}\t")),
+                VectorAddon::parse(name)
+            );
+        }
+        for rejected in table["vector_rejected_spellings"].as_array().unwrap() {
+            let rejected = rejected.as_str().unwrap();
+            assert_eq!(VectorAddon::parse(rejected), None, "{rejected:?}");
+        }
+        for addon in VectorAddon::ALL {
+            let row = addon.descriptor();
+            assert_eq!(row.kind, AddonKind::Vector);
+            assert_eq!(row.name, addon.name());
+            assert!(row.compiled && row.feature.is_none());
+        }
     }
 
     #[test]
