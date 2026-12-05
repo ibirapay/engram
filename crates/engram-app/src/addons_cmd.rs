@@ -5,8 +5,10 @@
 //! needs no API token, binds nothing, and still answers when the config is missing or
 //! invalid (the failure is part of the report, not an error of the command).
 
-use engram_addons::{ADDONS, AddonDescriptor, AddonKind, GraphAddon, REGISTRY_VERSION};
-use engram_config::{Config, GraphSelection, GraphSource, WikiSource};
+use engram_addons::{
+    ADDONS, AddonDescriptor, AddonKind, GraphAddon, ObserveAddon, REGISTRY_VERSION,
+};
+use engram_config::{Config, GraphSelection, GraphSource, ObserveSource, WikiSource};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,6 +41,8 @@ pub struct ConfigReport {
     pub graph: Option<GraphReport>,
     /// `null` when no config loaded.
     pub wiki: Option<WikiReport>,
+    /// `null` when no config loaded.
+    pub observe: Option<ObserveReport>,
     /// Keys under `addons:` this binary does not know.
     pub unknown_keys: Vec<String>,
 }
@@ -80,6 +84,18 @@ pub struct WikiReport {
     pub problem: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ObserveReport {
+    /// The observe add-ons that are on (`log`, `prometheus`), in registry order.
+    pub enabled: Vec<&'static str>,
+    /// Entries of `addons.observe` that are not observe add-ons (ignored).
+    pub unknown: Vec<String>,
+    /// `addons` (a value was written) or `default`.
+    pub source: &'static str,
+    /// Why `addons.observe` does not do what it asks; `null` when nothing is wrong.
+    pub problem: Option<String>,
+}
+
 fn source_name(source: GraphSource) -> &'static str {
     match source {
         GraphSource::Env => "env",
@@ -101,17 +117,18 @@ pub fn addons_report(config_path: &Path) -> AddonsReport {
 /// environment.
 pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport {
     let loaded = Config::load(config_path);
-    let (graph, wiki, unknown_keys, error) = match &loaded {
+    let (graph, wiki, observe, unknown_keys, error) = match &loaded {
         Ok(config) => {
             let selection = config.graph_selection_from(env);
             (
                 Some(graph_report(config, &selection)),
                 Some(wiki_report(config)),
+                Some(observe_report(config)),
                 config.addons.unknown.clone(),
                 None,
             )
         }
-        Err(error) => (None, None, Vec::new(), Some(error.to_string())),
+        Err(error) => (None, None, None, Vec::new(), Some(error.to_string())),
     };
     let selected_graph = graph
         .as_ref()
@@ -134,6 +151,10 @@ pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport
                 (AddonKind::Wiki, _) => wiki_effective,
                 (AddonKind::Llm, _) => backend.as_deref().map(|name| descriptor.name == name),
                 (AddonKind::Vector, _) => vector_enabled,
+                (AddonKind::Observe, _) => observe.as_ref().map(|report| {
+                    ObserveAddon::parse(descriptor.name)
+                        .is_some_and(|addon| report.enabled.contains(&addon.name()))
+                }),
                 _ => None,
             },
         })
@@ -147,6 +168,7 @@ pub fn addons_report_with(config_path: &Path, env: Option<&str>) -> AddonsReport
             error,
             graph,
             wiki,
+            observe,
             unknown_keys,
         },
     }
@@ -188,6 +210,19 @@ fn wiki_report(config: &Config) -> WikiReport {
         effective: !on.is_empty(),
         tenants,
         problem: config.wiki_problem(),
+    }
+}
+
+fn observe_report(config: &Config) -> ObserveReport {
+    let selection = config.observe_selection();
+    ObserveReport {
+        enabled: selection.enabled.iter().map(|addon| addon.name()).collect(),
+        unknown: selection.unknown.clone(),
+        source: match selection.source {
+            ObserveSource::Addons => "addons",
+            ObserveSource::Default => "default",
+        },
+        problem: config.observe_problem(),
     }
 }
 
@@ -296,6 +331,14 @@ pub fn render_human(report: &AddonsReport) -> String {
         out.push_str(&wiki_line(wiki));
         out.push('\n');
         if let Some(problem) = &wiki.problem {
+            out.push_str(&format!("{problem}\n"));
+        }
+    }
+    if let Some(observe) = &config.observe {
+        if !observe.enabled.is_empty() {
+            out.push_str(&format!("observe: {}\n", observe.enabled.join(", ")));
+        }
+        if let Some(problem) = &observe.problem {
             out.push_str(&format!("{problem}\n"));
         }
     }
@@ -456,6 +499,60 @@ mod tests {
         assert!(graph["ignored_graph_backend"].is_null());
         assert_eq!(json["config"]["loaded"], true);
         assert!(json["config"]["error"].is_null());
+    }
+
+    #[test]
+    fn the_observe_rows_follow_addons_observe() {
+        // Nothing written: both rows are built and neither is on.
+        let path = config("observe-default", "backend: ollama\n");
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        for name in ["log", "prometheus"] {
+            let row = row(&json, "observe", name);
+            assert_eq!(row["compiled"], true, "{name}");
+            assert_eq!(row["selected"], false, "{name}");
+        }
+        assert_eq!(json["config"]["observe"]["enabled"], serde_json::json!([]));
+        assert_eq!(json["config"]["observe"]["source"], "default");
+        assert!(json["config"]["observe"]["problem"].is_null());
+        assert_eq!(json["config"]["unknown_keys"], serde_json::json!([]));
+        assert!(!render_human(&report).contains("observe:"));
+
+        let path = config(
+            "observe-log",
+            "backend: ollama\naddons: {observe: [prometheus, log, bogus]}\n",
+        );
+        let report = addons_report_with(&path, None);
+        let json = json_of(&report);
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+        assert_eq!(row(&json, "observe", "log")["selected"], true);
+        assert_eq!(row(&json, "observe", "prometheus")["selected"], true);
+        assert_eq!(
+            json["config"]["observe"]["enabled"],
+            serde_json::json!(["log", "prometheus"])
+        );
+        assert_eq!(
+            json["config"]["observe"]["unknown"],
+            serde_json::json!(["bogus"])
+        );
+        assert_eq!(json["config"]["observe"]["source"], "addons");
+        // `observe` is a known key: it is not listed as an unknown one
+        assert_eq!(json["config"]["unknown_keys"], serde_json::json!([]));
+        let human = render_human(&report);
+        assert!(human.contains("observe: log, prometheus"), "{human}");
+        assert!(human.contains("unrecognised 'bogus'"), "{human}");
+
+        // no config: nothing is reported as selected
+        let report = addons_report_with(Path::new("/nonexistent/engram.yaml"), None);
+        assert!(report.config.observe.is_none());
+        assert!(
+            report
+                .addons
+                .iter()
+                .filter(|row| row.descriptor.kind == AddonKind::Observe)
+                .all(|row| row.selected.is_none())
+        );
     }
 
     #[test]

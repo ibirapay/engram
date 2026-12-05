@@ -1,4 +1,5 @@
 use clap::Parser;
+use engram_hybrid::observe;
 use engram_hybrid::recall;
 use serde_json::{Value, json};
 use std::{
@@ -310,15 +311,35 @@ async fn call(
         .and_then(Value::as_u64)
         .unwrap_or(6)
         .clamp(1, 20) as usize;
-    match recall(config, tenant, &slug, query, k).await {
-        Ok(result) => ok(
-            id,
-            json!({"content":[{"type":"text","text":serde_json::to_string(&result).unwrap()}]}),
-        ),
-        Err(error) => ok(
-            id,
-            json!({"content":[{"type":"text","text":error}],"isError":true}),
-        ),
+    let started = std::time::Instant::now();
+    let recalled = recall(config, tenant, &slug, query, k).await;
+    // Telemetry (`addons.observe: [log]`): counts and closed words, written after the
+    // answer exists and never failing the call.
+    let observation = |output| {
+        observe::Observation::answered(
+            observe::Source::Mcp,
+            tenant.name(),
+            &slug,
+            query.chars().count(),
+            output,
+            started.elapsed().as_millis() as u64,
+        )
+    };
+    match recalled {
+        Ok(result) => {
+            observe::record(result.trace.log, &observation(Some(&result)));
+            ok(
+                id,
+                json!({"content":[{"type":"text","text":serde_json::to_string(&result).unwrap()}]}),
+            )
+        }
+        Err(error) => {
+            observe::record_error(observe::log_enabled(config), &observation(None), &error);
+            ok(
+                id,
+                json!({"content":[{"type":"text","text":error}],"isError":true}),
+            )
+        }
     }
 }
 fn ok(id: &Value, result: Value) -> Value {

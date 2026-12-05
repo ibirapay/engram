@@ -201,6 +201,38 @@ pub struct Observation<'a> {
     pub budget_ms: Option<u64>,
 }
 
+impl<'a> Observation<'a> {
+    /// The observation of a full recall that handed its whole answer to the caller (the
+    /// MCP tools and the HTTP API): `Ok` when there is an output, else `Error`; the
+    /// injected counts are what the answer holds; no floor and no budget.
+    pub fn answered(
+        source: Source,
+        tenant: Option<&'a str>,
+        slug: &'a str,
+        prompt_chars: usize,
+        output: Option<&'a Output>,
+        total_ms: u64,
+    ) -> Self {
+        Self {
+            source,
+            tenant,
+            slug,
+            prompt_chars,
+            outcome: if output.is_some() {
+                Outcome::Ok
+            } else {
+                Outcome::Error
+            },
+            output,
+            floor: None,
+            injected: output.map_or(0, |output| output.results.len()),
+            injected_facts: output.map_or(0, |output| output.facts.len()),
+            total_ms,
+            budget_ms: None,
+        }
+    }
+}
+
 /// A leg's status and, when it is not a plain success, why, from a fixed vocabulary.
 ///
 /// `text` is the leg's entry in [`Output::legs`]; it is read, never copied. Anything

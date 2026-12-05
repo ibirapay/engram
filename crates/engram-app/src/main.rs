@@ -8,6 +8,7 @@ use axum::{
 use clap::Parser;
 use engram_addons::{AddonKind, GraphAddon};
 use engram_config::{Config, ModelProfile, recommended_embedders};
+use engram_hybrid::observe;
 use engram_hybrid::recall;
 use engram_models::OpenAiCompatibleClient;
 use engram_vector::{Corpus, QdrantClient};
@@ -82,6 +83,9 @@ struct AppState {
     /// operator adding a `tenants:` block does not have to restart the server to
     /// have it take effect.
     tenant: Option<String>,
+    /// The `prometheus` observe add-on's view of the recall telemetry log: a byte offset
+    /// and cumulative counters, advanced by each scrape of `/metrics`.
+    metrics: Arc<std::sync::Mutex<observe::metrics::Reader>>,
 }
 
 #[derive(Serialize)]
@@ -280,9 +284,13 @@ async fn main() {
         .route("/api/v1/config/editor", get(editor).put(save_editor))
         .route("/api/v1/config/editor/validate", post(validate_editor))
         .route("/api/v1/recall", get(recall_api))
+        .route("/metrics", get(metrics))
         .with_state(Arc::new(AppState {
             config,
             tenant: args.tenant,
+            metrics: Arc::new(std::sync::Mutex::new(observe::metrics::Reader::new(
+                observe::observe_dir(),
+            ))),
         }))
         .layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -1134,17 +1142,82 @@ async fn recall_api(
         Ok(resolved) => resolved,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
-    match recall(
+    let started = std::time::Instant::now();
+    let recalled = recall(
         &state.config,
         &resolved.tenant,
         &resolved.slug,
         &query.q,
         query.k.unwrap_or(6).clamp(1, 20),
     )
-    .await
-    {
-        Ok(output) => (StatusCode::OK, Json(output)).into_response(),
-        Err(error) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
+    .await;
+    // Telemetry (`addons.observe: [log]`), written after the answer exists.
+    let observation = |output| {
+        observe::Observation::answered(
+            observe::Source::Api,
+            resolved.tenant.name(),
+            &resolved.slug,
+            query.q.chars().count(),
+            output,
+            started.elapsed().as_millis() as u64,
+        )
+    };
+    match recalled {
+        Ok(output) => {
+            observe::record(output.trace.log, &observation(Some(&output)));
+            (StatusCode::OK, Json(output)).into_response()
+        }
+        Err(error) => {
+            observe::record_error(
+                observe::log_enabled(&state.config),
+                &observation(None),
+                &error,
+            );
+            (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response()
+        }
+    }
+}
+
+/// `GET /metrics`: the recall telemetry as Prometheus text (the `prometheus` observe
+/// add-on). Behind the same bearer token as every other route except `/healthz`: it
+/// exposes recall volumes and failure rates for this install, and a scraper sends the
+/// token with `authorization: {credentials_file: .../engram-api.token}`. The add-on
+/// is read from the config on every request, like the wiki gate: switched off, the
+/// route answers 404 and says how to turn it on.
+async fn metrics(State(state): State<Arc<AppState>>) -> axum::response::Response {
+    let config = match Config::load(&state.config) {
+        Ok(config) => config,
+        Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response(),
+    };
+    let selection = config.observe_selection();
+    if !selection.has(engram_config::ObserveAddon::Prometheus) {
+        return (
+            StatusCode::NOT_FOUND,
+            "the prometheus add-on is off: set `addons: {observe: [log, prometheus]}` in engram.yaml\n",
+        )
+            .into_response();
+    }
+    let log_on = selection.has(engram_config::ObserveAddon::Log);
+    // Reads the lines appended since the last scrape: blocking file I/O.
+    let reader = state.metrics.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        let mut reader = reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        observe::metrics::render(reader.refresh(), log_on)
+    })
+    .await;
+    match body {
+        Ok(body) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
 }
 
