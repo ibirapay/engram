@@ -40,6 +40,12 @@ Safety rules:
     rejected, and every URL is shown with userinfo redacted. Authentication is your ssh
     key / agent or git credential helper; git never prompts (GIT_TERMINAL_PROMPT=0, no
     controlling terminal), and only the file, git, ssh, http and https transports run.
+  * The working repo is untrusted: it holds whatever the remote contains. A fetched tree
+    with a symlink or a submodule is never checked out, git runs with core.symlinks=false,
+    and every read and write in the working repo, and in a restore destination, goes
+    through directory descriptors with O_NOFOLLOW (temp files created O_EXCL, then
+    renamed): a link anywhere on a path is refused (exit 1) before anything is read or
+    written, and nothing is followed.
   * Restore writes nowhere by accident: `--to` needs an empty (or new) directory,
     `--apply` needs an empty live store, or `--force`, which first takes a backup with
     bin/engram_backup.py and aborts if that fails. Files not in the snapshot are never
@@ -55,10 +61,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import errno
 import fcntl
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -337,6 +345,7 @@ class Git:
                "-c", "core.safecrlf=false", "-c", "core.quotepath=false",
                "-c", "commit.gpgsign=false", "-c", "protocol.ext.allow=never",
                "-c", "core.excludesFile=/dev/null", "-c", "core.attributesFile=/dev/null",
+               "-c", "core.symlinks=false",
                *args]
         try:
             proc = subprocess.run(
@@ -458,6 +467,249 @@ def moved_message(git: Git, settings: Settings, rel) -> str:
             % (what, settings.branch, where, settings.branch, where))
 
 
+# --- containment: the working repo and restore targets are not to be trusted ---
+#
+# Whatever a remote commit contains lands in the working repo, so a symlink there (say
+# `alpha/-s1` -> another store) would make the mirror read, overwrite or delete files
+# outside it. Two defences: a fetched tree with a symlink or submodule is never checked
+# out (assert_safe_tree), and every read and write below goes through directory file
+# descriptors with O_NOFOLLOW, so a link is refused where it is met, not followed.
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_REFUSE_LINKS = ("it is a symlink or not a plain file or directory; nothing was read or written through it "
+                 "and nothing was changed")
+
+
+def _shown(text, limit=160) -> str:
+    return ascii(str(text))[:limit]
+
+
+def _unsafe(where):
+    return SyncError("refusing %s: %s" % (_shown(where), _REFUSE_LINKS), EXIT_FAILED)
+
+
+def assert_safe_tree(git: "Git", commit, what):
+    """Refuse a commit whose tree holds anything but plain files (symlinks, submodules).
+    Run on the exact commit BEFORE it is checked out."""
+    raw = git.run("ls-tree", "-r", "-z", "--full-tree", commit).stdout
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        meta, _, path = entry.partition(b"\t")
+        mode = meta.split()[0].decode("ascii", "replace")
+        if mode not in ("100644", "100755"):
+            kind = {"120000": "symlink", "160000": "submodule"}.get(mode, "special entry (mode %s)" % mode)
+            raise SyncError("%s has a %s at %s; a synced tree holds plain files only. Nothing was checked "
+                            "out, mirrored or pushed" % (what, kind, _shown(path.decode("utf-8", "replace"))),
+                            EXIT_FAILED)
+
+
+class Tree:
+    """A directory tree reached only through directory descriptors and O_NOFOLLOW.
+
+    Paths are `a/b/c` strings relative to the root. A symlink, or anything that is not a
+    plain file or directory, in any component is a SyncError."""
+
+    def __init__(self, fd, label):
+        self.fd, self.label = fd, label
+
+    @classmethod
+    def open(cls, path, follow_root=False):
+        try:
+            fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | (0 if follow_root else os.O_NOFOLLOW))
+        except OSError as error:
+            raise SyncError("cannot open %s as a directory (%s)" % (_shown(path), error.strerror),
+                            EXIT_FAILED)
+        return cls(fd, str(path))
+
+    def close(self):
+        os.close(self.fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    @staticmethod
+    def _step(fd, name, create, label):
+        try:
+            try:
+                return os.open(name, _DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                try:
+                    os.mkdir(name, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                return os.open(name, _DIR_FLAGS, dir_fd=fd)
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise _unsafe(label)
+            raise SyncError("cannot open %s (%s)" % (_shown(label), error.strerror), EXIT_FAILED)
+
+    def dir_fd(self, path, create=False):
+        """An fd for the directory `path` (caller closes), or None when it does not exist."""
+        fd = os.dup(self.fd)
+        done = ""
+        for part in [p for p in path.split("/") if p]:
+            done += "/" + part
+            nxt = self._step(fd, part, create, self.label + done)
+            os.close(fd)
+            if nxt is None:
+                return None
+            fd = nxt
+        return fd
+
+    def _parent(self, path, create):
+        head, _, name = path.rpartition("/")
+        return self.dir_fd(head, create), name
+
+    def exists(self, path) -> bool:
+        fd, name = self._parent(path, False)
+        if fd is None:
+            return False
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+        finally:
+            os.close(fd)
+
+    def check_file(self, path):
+        """Refuse when `path` exists and is not a plain file (no creation, no reading)."""
+        fd, name = self._parent(path, False)
+        if fd is None:
+            return
+        try:
+            try:
+                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(mode):
+                raise _unsafe(self.label + "/" + path)
+        finally:
+            os.close(fd)
+
+    def read(self, path) -> bytes:
+        fd, name = self._parent(path, False)
+        if fd is None:
+            raise FileNotFoundError(path)
+        try:
+            try:
+                leaf = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise _unsafe(self.label + "/" + path)
+                raise
+            with os.fdopen(leaf, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise _unsafe(self.label + "/" + path)
+                return handle.read()
+        finally:
+            os.close(fd)
+
+    def write(self, path, data, mode=0o644):
+        """Create or replace `path`: an exclusively created temp file in the same directory,
+        then a rename (which replaces a link at the name, never follows it)."""
+        fd, name = self._parent(path, True)
+        tmp = ".%s.%d.tmp" % (name, os.getpid())
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            try:
+                leaf = os.open(tmp, flags, mode, dir_fd=fd)
+            except FileExistsError:  # a leftover of a crashed run: unlink does not follow
+                os.unlink(tmp, dir_fd=fd)
+                leaf = os.open(tmp, flags, mode, dir_fd=fd)
+            with os.fdopen(leaf, "wb") as handle:
+                handle.write(data)
+            os.rename(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=fd)
+            raise
+        finally:
+            os.close(fd)
+
+    def remove(self, path):
+        fd, name = self._parent(path, False)
+        if fd is None:
+            return
+        try:
+            os.unlink(name, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(fd)
+
+    def _walk(self, fd, prefix, out, label, skip_git):
+        with os.scandir(fd) as entries:
+            for entry in sorted(entries, key=lambda e: e.name):
+                if skip_git and entry.name == ".git":
+                    continue
+                shown = label + "/" + entry.name
+                if entry.is_symlink():
+                    raise _unsafe(shown)
+                if entry.is_dir(follow_symlinks=False):
+                    child = self._step(fd, entry.name, False, shown)
+                    try:
+                        self._walk(child, prefix + entry.name + "/", out, shown, False)
+                    finally:
+                        os.close(child)
+                elif entry.is_file(follow_symlinks=False):
+                    out.append(prefix + entry.name)
+                else:
+                    raise _unsafe(shown)
+
+    def files(self, path="", skip_git=False):
+        """Every file below `path` (sorted, relative to it); [] when it is missing."""
+        fd = self.dir_fd(path)
+        if fd is None:
+            return []
+        out = []
+        try:
+            self._walk(fd, "", out, self.label + ("/" + path if path else ""), skip_git)
+        finally:
+            os.close(fd)
+        return out
+
+    def audit(self):
+        """The whole working tree, `.git` aside, is plain files and directories."""
+        try:
+            mode = os.stat(".git", dir_fd=self.fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and not stat.S_ISDIR(mode):
+            raise _unsafe(self.label + "/.git")
+        self.files("", skip_git=True)
+
+    def prune(self, path):
+        """Remove directories under `path` that hold nothing, never `path` itself."""
+        fd = self.dir_fd(path)
+        if fd is None:
+            return
+        try:
+            self._prune(fd, self.label + "/" + path)
+        finally:
+            os.close(fd)
+
+    def _prune(self, fd, label):
+        with os.scandir(fd) as entries:
+            names = [e.name for e in entries if e.is_dir(follow_symlinks=False) and not e.is_symlink()]
+        for name in names:
+            child = self._step(fd, name, False, label + "/" + name)
+            if child is None:
+                continue
+            try:
+                self._prune(child, label + "/" + name)
+            finally:
+                os.close(child)
+            with contextlib.suppress(OSError):
+                os.rmdir(name, dir_fd=fd)
+
+
 # --- state, lock -------------------------------------------------------------
 
 def load_state() -> dict:
@@ -540,27 +792,14 @@ def _walk_store(root: Path, include_staging: bool):
     return sorted(out, key=lambda item: item[0])
 
 
-def _repo_files(repo: Path, prefix: str):
-    """rel -> Path of the files the working repo holds for one store."""
-    base = repo / prefix
-    found = {}
-    if not base.is_dir():
-        return found
-    for dirpath, dirnames, filenames in os.walk(base):
-        for name in filenames:
-            path = Path(dirpath) / name
-            found[path.relative_to(base).as_posix()] = path
-    return found
-
-
-def build_plan(settings: Settings, repo: Path, allow_empty_store=False):
+def build_plan(settings: Settings, tree, allow_empty_store=False):
     scanner = _scanner()
     plans = []
     for tenant, slug in settings.stores:
         plan = StorePlan(tenant, slug)
         plans.append(plan)
         root = store_dir(slug)
-        held = _repo_files(repo, plan.prefix)
+        held = set(tree.files(plan.prefix)) if tree is not None else set()
         if not root.is_dir():
             if held:
                 plan.warning = "store directory %s is missing; its copy in the repo is left as it is" % root
@@ -596,36 +835,22 @@ def build_plan(settings: Settings, repo: Path, allow_empty_store=False):
         for rel, data in sorted(plan.files.items()):
             if rel not in held:
                 plan.add.append(rel)
-            else:
-                try:
-                    if held[rel].read_bytes() != data:
-                        plan.change.append(rel)
-                except OSError:
-                    plan.change.append(rel)
+            elif tree.read(plan.prefix + "/" + rel) != data:
+                plan.change.append(rel)
         # a refused file keeps its last committed version; everything else not live is deleted
         plan.delete = sorted(rel for rel in held if rel not in plan.files and rel not in plan.refused)
     return plans
 
 
-def apply_plan(plans, repo: Path):
+def apply_plan(plans, tree: Tree):
     for plan in plans:
         if plan.keep_repo:
             continue
-        base = repo / plan.prefix
         for rel in plan.add + plan.change:
-            target = base / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(".%s.%d.tmp" % (target.name, os.getpid()))
-            tmp.write_bytes(plan.files[rel])
-            os.replace(tmp, target)
+            tree.write(plan.prefix + "/" + rel, plan.files[rel])
         for rel in plan.delete:
-            with contextlib.suppress(FileNotFoundError):
-                (base / rel).unlink()
-        # prune directories this left empty (bottom-up), never the store dir itself
-        for dirpath, _dirs, _files in sorted(os.walk(base), reverse=True):
-            if Path(dirpath) != base and not os.listdir(dirpath):
-                with contextlib.suppress(OSError):
-                    os.rmdir(dirpath)
+            tree.remove(plan.prefix + "/" + rel)
+        tree.prune(plan.prefix)  # directories this left empty, never the store dir itself
 
 
 def totals(plans):
@@ -689,31 +914,36 @@ def _push(args, settings: Settings, out) -> int:
     rel = relation(git, remote.sha) if remote.reachable else None
 
     if rel == "unborn" and remote.sha:
-        git.run("checkout", "-q", "-f", "-B", settings.branch, "refs/remotes/origin/" + settings.branch)
+        assert_safe_tree(git, remote.sha, "the remote history")
+        git.run("checkout", "-q", "-f", "-B", settings.branch, remote.sha)
         _say(args, out, "adopted the remote history (%s) as the starting point" % remote.sha[:12])
         rel = "same"
     if rel in ("behind", "diverged"):
         if rel == "behind" and args.fast_forward:
-            git.run("reset", "-q", "--hard", "refs/remotes/origin/" + settings.branch)
+            assert_safe_tree(git, remote.sha, "the remote history")
+            git.run("reset", "-q", "--hard", remote.sha)
             _say(args, out, "fast-forwarded the working repo to the remote tip %s" % remote.sha[:12])
             rel = "same"
         else:
             raise SyncError(moved_message(git, settings, rel), EXIT_MOVED)
 
-    plans = build_plan(settings, SYNC_DIR / "repo", allow_empty_store=args.allow_empty_store)
-    for plan in plans:
-        if plan.warning:
-            _say(args, out, "warning: %s: %s" % (plan.prefix, plan.warning))
-    changed = totals(plans)
-    wrote = changed["add"] + changed["change"] + changed["delete"]
     repo = SYNC_DIR / "repo"
-    if wrote and not (repo / MARKER).exists():
-        (repo / MARKER).write_text(json.dumps({"layout": LAYOUT, "path": "<tenant>/<slug>/<file in the store>"}) + "\n")
-    apply_plan(plans, repo)
+    with Tree.open(repo) as tree:
+        tree.audit()  # nothing is read or written until the whole working tree is plain files
+        plans = build_plan(settings, tree, allow_empty_store=args.allow_empty_store)
+        for plan in plans:
+            if plan.warning:
+                _say(args, out, "warning: %s: %s" % (plan.prefix, plan.warning))
+        changed = totals(plans)
+        wrote = changed["add"] + changed["change"] + changed["delete"]
+        if wrote and not tree.exists(MARKER):
+            tree.write(MARKER, (json.dumps({"layout": LAYOUT, "path": "<tenant>/<slug>/<file in the store>"})
+                                + "\n").encode())
+        apply_plan(plans, tree)
 
     # Stage exactly the stores this run owns (plus the marker), never a stray file.
     paths = [MARKER] + [p.prefix for p in plans if not p.keep_repo]
-    paths = [p for p in paths if (repo / p).exists()
+    paths = [p for p in paths if os.path.lexists(repo / p)
              or git.run("ls-files", "--error-unmatch", "--", p, check=False).returncode == 0]
     git.run("reset", "-q", check=False)  # an index left over from a crashed run
     pending = ""
@@ -802,7 +1032,12 @@ def cmd_status(args, cfg) -> int:
             git = Git(repo, settings)
             head = git.head() if report["repo_exists"] else None
             report["head"] = head
-            plans = build_plan(settings, repo)
+            if report["repo_exists"]:
+                with Tree.open(repo) as tree:
+                    tree.audit()
+                    plans = build_plan(settings, tree)
+            else:
+                plans = build_plan(settings, None)
             report["pending"] = totals(plans)
             report["pending"]["refused_files"] = refused_report(plans)
             if report["repo_exists"]:
@@ -938,12 +1173,25 @@ def _empty_target(target: Path):
                             EXIT_USAGE)
 
 
-def _write_new(base: Path, rel, data):
-    path = base / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(data)
+def _live_store(slug, create=False):
+    """The live store as a Tree, every component below the engram dir (projects, the slug,
+    memory) opened without following links; None when it does not exist yet."""
+    with Tree.open(HOME, follow_root=True) as home:  # the engram dir itself is the operator's
+        fd = home.dir_fd("projects/%s/memory" % slug, create=create)
+    return None if fd is None else Tree(fd, "%s/projects/%s/memory" % (HOME, slug))
+
+
+def _store_is_empty(store) -> bool:
+    if store is None:
+        return True
+    with os.scandir(store.fd) as entries:
+        return next(iter(entries), None) is None
+
+
+def _check_destination(store, files):
+    """Before anything is written: no component of any destination path is a link."""
+    for rel, _sha in files:
+        store.check_file(rel)
 
 
 def _pre_restore_backup():
@@ -992,7 +1240,8 @@ def cmd_restore(args, cfg) -> int:
             raise GitError("the remote is unreachable (%s) and there is no local copy to restore from"
                            % (remote.error or "no answer"))
         if git.head() is None and remote.sha:
-            git.run("checkout", "-q", "-f", "-B", settings.branch, "refs/remotes/origin/" + settings.branch)
+            assert_safe_tree(git, remote.sha, "the remote history")
+            git.run("checkout", "-q", "-f", "-B", settings.branch, remote.sha)
         commit = _choose_commit(git, settings, args.at)
         prefix = "%s/%s" % (tenant, args.slug)
         files = _tree_files(git, commit, prefix)
@@ -1012,23 +1261,38 @@ def cmd_restore(args, cfg) -> int:
             if mode == "dry-run":
                 print("dry run: nothing was written. Add --to <empty dir>, or --apply for the live store.")
             if mode == "apply":
-                state = "empty or missing" if not live.exists() or not any(live.iterdir()) else \
-                    "NOT empty (--force makes a backup first)"
+                store = _live_store(args.slug)
+                try:
+                    if store is not None:
+                        _check_destination(store, files)
+                    state = "empty or missing" if _store_is_empty(store) else \
+                        "NOT empty (--force makes a backup first)"
+                finally:
+                    if store is not None:
+                        store.close()
                 print("the live store %s is %s" % (live, state))
             return EXIT_OK
 
         blobs = _blobs(git, [sha for _, sha in files])
         if mode == "to":
             target.mkdir(parents=True, exist_ok=True, mode=0o700)
-            for rel, sha in files:
-                _write_new(target, rel, blobs[sha])
+            with Tree.open(target) as dest:
+                for rel, sha in files:
+                    dest.write(rel, blobs[sha])
             print("restored %d file(s) into %s" % (len(files), target))
             return EXIT_OK
 
-        # --apply: the live store
-        if live.is_symlink():
-            raise SyncError("the live store %s is a symlink; refusing to write through it" % live, EXIT_USAGE)
-        occupied = live.exists() and any(live.iterdir())
+        # --apply: the live store. Every component of every destination is checked for links
+        # first (nothing is created, backed up or written through one), then written
+        # file by file through no-follow descriptors.
+        store = _live_store(args.slug)
+        try:
+            if store is not None:
+                _check_destination(store, files)
+            occupied = not _store_is_empty(store)
+        finally:
+            if store is not None:
+                store.close()
         if occupied and not args.force:
             raise SyncError("the live store %s is not empty. Nothing was changed. Restore into an empty "
                             "directory with --to and compare, or pass --force (a backup is taken first)" % live,
@@ -1036,19 +1300,14 @@ def cmd_restore(args, cfg) -> int:
         if occupied:
             _pre_restore_backup()
             print("pre-restore backup done (engram_backup.py backup)")
-        live.mkdir(parents=True, exist_ok=True)
         fresh = overwritten = 0
-        for rel, sha in files:
-            path = live / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if path.is_symlink():
-                raise SyncError("%s is a symlink in the live store; stopping" % path, EXIT_FAILED)
-            existed = path.exists()
-            tmp = path.with_name(".%s.restore-%d" % (path.name, os.getpid()))
-            tmp.write_bytes(blobs[sha])
-            os.replace(tmp, path)
-            overwritten += existed
-            fresh += not existed
+        with _live_store(args.slug, create=True) as store:
+            _check_destination(store, files)  # again: the backup took a while
+            for rel, sha in files:
+                existed = store.exists(rel)
+                store.write(rel, blobs[sha])
+                overwritten += existed
+                fresh += not existed
         print("restored %d file(s) into %s (%d new, %d overwritten; files not in the snapshot were left alone)"
               % (len(files), live, fresh, overwritten))
         print("the graph and vector indexes are derived: the daemon's graph and vector tasks pick the files up, "

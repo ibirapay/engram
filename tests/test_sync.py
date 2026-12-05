@@ -616,6 +616,219 @@ def test_restore_force_with_the_real_backup(tmp):
     ok("a snapshot exists", snaps.returncode == 0 and "engram" in snaps.stdout, snaps.stdout + snaps.stderr)
 
 
+# ---- containment: the working repo and the restore target are not trusted ----------
+def snapshot_tree(root):
+    """(relative path, bytes) of every file below root, for 'nothing changed' checks."""
+    root = Path(root)
+    return sorted((str(p.relative_to(root)), p.read_bytes()) for p in root.rglob("*") if p.is_file())
+
+
+def remote_commit(box, files, link_targets, name="evil"):
+    """A commit on the remote with the given regular files and symlinks, made in a clone."""
+    clone = box.root / name
+    git("clone", "-q", str(box.remote), str(clone))
+    git("-C", str(clone), "config", "user.name", "evil")
+    git("-C", str(clone), "config", "user.email", "evil@example.test")
+    for path, text in files.items():
+        (clone / path).parent.mkdir(parents=True, exist_ok=True)
+        (clone / path).write_text(text)
+    for path, target in link_targets.items():
+        (clone / path).parent.mkdir(parents=True, exist_ok=True)
+        if (clone / path).is_dir() and not (clone / path).is_symlink():
+            shutil.rmtree(clone / path)
+        elif (clone / path).exists():
+            (clone / path).unlink()
+        os.symlink(str(target), str(clone / path))
+    git("-C", str(clone), "add", "-A")
+    git("-C", str(clone), "commit", "-q", "-m", "evil")
+    git("-C", str(clone), "push", "-q", "origin", "HEAD:main")
+    return box.remote_git("rev-parse", "main")
+
+
+def test_a_remote_symlinked_store_dir_is_refused(tmp):
+    box = Box(tmp)
+    seed(box)
+    other_before = snapshot_tree(box.store("-s2"))
+    own_before = snapshot_tree(box.store("-s1"))
+    tip = remote_commit(box, {}, {"alpha/-s1": box.store("-s2")})
+    code, out, err = box.push()
+    check("exit 1", code, 1)
+    ok("says symlink and that nothing was checked out", "symlink" in err and "Nothing was checked out" in err, err)
+    check("the other store is untouched", snapshot_tree(box.store("-s2")), other_before)
+    check("this store is untouched", snapshot_tree(box.store("-s1")), own_before)
+    check("nothing was checked out", (box.bin / "sync" / "repo" / "alpha").exists(), False)
+    check("the remote is untouched", box.remote_git("rev-parse", "main"), tip)
+    check("the failure is recorded", box.state()["last_attempt"]["ok"], False)
+    # the same through restore, which adopts a remote history too
+    code, _, err = box.run("restore", "--tenant", "alpha", "--slug", "-s1", "--to", str(box.root / "t"))
+    check("restore on an unsafe remote: exit 1", code, 1)
+    check("restore wrote nothing", (box.root / "t").exists(), False)
+
+
+def test_a_remote_symlinked_file_is_refused(tmp):
+    box = Box(tmp)
+    seed(box)
+    outside = box.root / "outside.txt"
+    outside.write_text("outside data\n")
+    before = snapshot_tree(box.store("-s1"))
+    remote_commit(box, {"alpha/-s1/keep.md": "x\n"}, {"alpha/-s1/a.md": outside})
+    code, out, err = box.push()
+    check("exit 1", code, 1)
+    ok("says symlink", "symlink" in err, err)
+    check("the file outside is untouched", outside.read_text(), "outside data\n")
+    check("the live store is untouched", snapshot_tree(box.store("-s1")), before)
+    check("nothing was checked out", (box.bin / "sync" / "repo" / "alpha").exists(), False)
+    # a submodule entry is refused the same way
+    box2 = Box(tmp)
+    seed(box2)
+    clone = box2.root / "evil"
+    git("clone", "-q", str(box2.remote), str(clone))
+    git("-C", str(clone), "update-index", "--add", "--cacheinfo",
+        "160000,0123456789012345678901234567890123456789,alpha/sub")
+    git("-C", str(clone), "-c", "user.name=e", "-c", "user.email=e@example.test", "commit", "-q", "-m", "gitlink")
+    git("-C", str(clone), "push", "-q", "origin", "HEAD:main")
+    code, _, err = box2.push()
+    ok("a submodule entry: exit 1 and says so", code == 1 and "submodule" in err, err)
+
+
+def test_fast_forward_does_not_adopt_a_symlinked_tree(tmp):
+    box = Box(tmp)
+    seed(box)
+    check("first push", box.push()[0], 0)
+    head = box.work("rev-parse", "HEAD")
+    other_before = snapshot_tree(box.store("-s2"))
+    remote_commit(box, {}, {"alpha/-s1": box.store("-s2")})
+    code, _, err = box.push("--fast-forward")
+    check("exit 1", code, 1)
+    ok("says symlink", "symlink" in err, err)
+    check("the working repo did not move", box.work("rev-parse", "HEAD"), head)
+    check("the working tree is still plain", (box.bin / "sync" / "repo" / "alpha" / "-s1").is_symlink(), False)
+    check("the other store is untouched", snapshot_tree(box.store("-s2")), other_before)
+
+
+def test_a_symlink_already_in_the_working_repo_is_never_followed(tmp):
+    box = Box(tmp)
+    seed(box)
+    check("first push", box.push()[0], 0)
+    repo = box.bin / "sync" / "repo"
+    other_before = snapshot_tree(box.store("-s2"))
+    remote_head = box.remote_git("rev-parse", "main")
+    # a store directory that became a link to another store
+    shutil.rmtree(repo / "alpha" / "-s1")
+    os.symlink(str(box.store("-s2")), str(repo / "alpha" / "-s1"))
+    box.put("-s1", "newer.md", "will not be mirrored\n")
+    code, _, err = box.push()
+    check("linked store dir: exit 1", code, 1)
+    ok("linked store dir: says symlink", "symlink" in err, err)
+    check("linked store dir: other store untouched", snapshot_tree(box.store("-s2")), other_before)
+    check("linked store dir: remote untouched", box.remote_git("rev-parse", "main"), remote_head)
+    # a tenant directory that became a link
+    os.unlink(repo / "alpha" / "-s1")
+    git("-C", str(repo), "checkout", "-q", "--", "alpha")
+    shutil.rmtree(repo / "beta")
+    os.symlink(str(box.root), str(repo / "beta"))
+    code, _, err = box.push()
+    check("linked tenant dir: exit 1", code, 1)
+    os.unlink(repo / "beta")
+    git("-C", str(repo), "checkout", "-q", "--", "beta")
+    # a file that became a link to something outside
+    outside = box.root / "outside.txt"
+    outside.write_text("outside data\n")
+    os.unlink(repo / "alpha" / "-s1" / "a.md")
+    os.symlink(str(outside), str(repo / "alpha" / "-s1" / "a.md"))
+    box.put("-s1", "a.md", "edited\n")
+    code, _, err = box.push()
+    check("linked file: exit 1", code, 1)
+    check("linked file: the target is untouched", outside.read_text(), "outside data\n")
+    # status reads through the same gate
+    code, out, err = box.run("status")
+    ok("status refuses too and says why", code != 0 and "symlink" in out, out + err)
+    # put it right and the next run goes through
+    os.unlink(repo / "alpha" / "-s1" / "a.md")
+    git("-C", str(repo), "checkout", "-q", "--", "alpha")
+    code, _, err = box.push()
+    check("after the repair: exit 0", code, 0)
+
+
+def test_tree_writes_replace_a_link_instead_of_following_it(tmp):
+    m = load_sync_module(tmp)
+    root = Path(tmp) / "treewrite"
+    (root / "d").mkdir(parents=True)
+    outside = Path(tmp) / "treewrite-outside.txt"
+    outside.write_text("outside\n")
+    os.symlink(str(outside), str(root / "d" / "f.md"))
+    with m.Tree.open(root) as tree:
+        tree.write("d/f.md", b"new\n")
+        check("the link is replaced by a plain file", (root / "d" / "f.md").is_symlink(), False)
+        check("the file it pointed at is untouched", outside.read_text(), "outside\n")
+        os.symlink(str(Path(tmp)), str(root / "linkdir"))
+        for op in (lambda: tree.write("linkdir/x.md", b"x"), lambda: tree.read("linkdir/x.md"),
+                   lambda: tree.files("linkdir"), tree.audit):
+            try:
+                op()
+                FAILURES.append("a symlinked directory was followed")
+            except m.SyncError:
+                pass
+        check("nothing was created through the link", (Path(tmp) / "x.md").exists(), False)
+        # a leftover temp file from a crashed run is replaced, not followed
+        os.symlink(str(outside), str(root / "d" / (".g.md.%d.tmp" % os.getpid())))
+        tree.write("d/g.md", b"g\n")
+        check("a planted temp link is not written through", outside.read_text(), "outside\n")
+
+
+def test_restore_apply_refuses_links_in_the_destination(tmp):
+    box = Box(tmp, sync={"include_staging": True})
+    seed(box)
+    box.push()
+    stub = box.bin / "engram_backup.py"
+    stub.write_text("import pathlib\npathlib.Path(__file__).with_name('backup-ran').write_text('x')\n")
+    live = box.store("-s1")
+    outside = box.root / "outside-dir"
+    outside.mkdir()
+    (outside / "cand.md").write_text("outside data\n")
+    # 1. a subdirectory of the destination is a link
+    shutil.rmtree(live / ".staging")
+    os.symlink(str(outside), str(live / ".staging"))
+    before = snapshot_tree(live)
+    for flags in (("--apply", "--force"), ("--apply",), ("--apply", "--dry-run")):
+        code, out, err = box.run("restore", "--tenant", "alpha", "--slug", "-s1", *flags)
+        check(f"linked subdir {flags}: exit 1", code, 1)
+        ok(f"linked subdir {flags}: says symlink", "symlink" in err, err)
+    check("the file outside is untouched", (outside / "cand.md").read_text(), "outside data\n")
+    check("nothing else was created outside", sorted(p.name for p in outside.iterdir()), ["cand.md"])
+    check("the live store is untouched", snapshot_tree(live), before)
+    check("no backup was run for a refused restore", (box.bin / "backup-ran").exists(), False)
+    os.unlink(live / ".staging")
+    # 2. a destination file is a link
+    (live / "a.md").unlink()
+    os.symlink(str(outside / "cand.md"), str(live / "a.md"))
+    code, _, err = box.run("restore", "--tenant", "alpha", "--slug", "-s1", "--apply", "--force")
+    check("linked file: exit 1", code, 1)
+    check("linked file: the target is untouched", (outside / "cand.md").read_text(), "outside data\n")
+    os.unlink(live / "a.md")
+    # 3. the store directory itself, and the slug directory above it, are links
+    moved = box.root / "moved-store"
+    live.rename(moved)
+    os.symlink(str(moved), str(live))
+    code, _, err = box.run("restore", "--tenant", "alpha", "--slug", "-s1", "--apply", "--force")
+    check("linked store dir: exit 1", code, 1)
+    os.unlink(live)
+    moved.rename(live)
+    slugdir = live.parent
+    slugdir.rename(box.root / "moved-slug")
+    os.symlink(str(box.root / "moved-slug"), str(slugdir))
+    code, _, err = box.run("restore", "--tenant", "alpha", "--slug", "-s1", "--apply", "--force")
+    check("linked slug dir: exit 1", code, 1)
+    check("nothing leaked into the moved slug dir",
+          sorted(p.name for p in (box.root / "moved-slug" / "memory").iterdir()), sorted(p.name for p in live.iterdir()))
+    os.unlink(slugdir)
+    (box.root / "moved-slug").rename(slugdir)
+    # 4. with the links gone the restore works
+    code, _, err = box.run("restore", "--tenant", "alpha", "--slug", "-s1", "--apply", "--force")
+    check("clean destination: exit 0", code, 0)
+    check("clean destination: the backup ran", (box.bin / "backup-ran").exists(), True)
+
+
 # ---- urls -------------------------------------------------------------------------
 def load_sync_module(tmp):
     box = Box(tmp)

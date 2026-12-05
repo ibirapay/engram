@@ -1240,6 +1240,17 @@ unreachable remote exits 1 after committing locally; the next run pushes both. A
 is missing, or that has no files while the repo holds some, is left alone (`--allow-empty-store`
 lets an empty store delete its copy).
 
+### The remote is not trusted
+
+The working repo holds whatever the remote holds. A fetched tree that contains a symlink or a
+submodule is **refused before it is checked out** (exit 1, nothing mirrored, nothing pushed), git runs
+with `core.symlinks=false`, and every read and write in the working repo and in a restore destination
+uses no-follow directory descriptors with exclusively created temp files: a symlink in any tenant,
+store or sub-directory component, or a plain file replaced by a link, is refused instead of followed.
+`restore --apply` checks every component of every destination (the `projects/<slug>/memory` path
+below the engram dir, sub-directories, files) before it takes the backup or writes the first file; a
+store you keep behind a symlink is therefore refused, so restore with `--to` and move the files.
+
 ### Operating it
 
 ```
