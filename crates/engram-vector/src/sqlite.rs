@@ -54,7 +54,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 use crate::contract::{MemoryVectors, VectorAddon, VectorBackend, WikiVectors};
 use crate::{
@@ -124,6 +126,13 @@ fn now() -> i64 {
         .ok()
         .and_then(|age| i64::try_from(age.as_secs()).ok())
         .unwrap_or_default()
+}
+
+/// A write transaction that takes the write lock up front. A deferred one that READS first
+/// (ensure, the schema check) and writes after can be refused at once with a busy snapshot
+/// when another process committed in between, without waiting for the busy timeout.
+fn immediate(conn: &mut Connection) -> VectorResult<Transaction<'_>> {
+    Transaction::new(conn, TransactionBehavior::Immediate).map_err(db)
 }
 
 fn corpus_name(corpus: Corpus) -> &'static str {
@@ -345,7 +354,7 @@ impl SqliteStore {
     }
 
     fn initialise(&self, conn: &mut Connection) -> VectorResult<()> {
-        let tx = conn.transaction().map_err(db)?;
+        let tx = immediate(conn)?;
         tx.execute_batch(COMMON_SCHEMA).map_err(db)?;
         // Another process may have laid the schema out between our check and now.
         let present: i64 = tx
@@ -415,7 +424,7 @@ impl SqliteStore {
 /// first, so this only stamps a (never released) version 0; the day a table changes
 /// shape, the step goes here.
 fn migrate(conn: &mut Connection, from: i64) -> VectorResult<()> {
-    let tx = conn.transaction().map_err(db)?;
+    let tx = immediate(conn)?;
     tx.execute("DELETE FROM schema_version", []).map_err(db)?;
     tx.execute(
         "INSERT INTO schema_version (version) VALUES (?1)",
@@ -476,10 +485,10 @@ fn to_blob(vector: &[f32]) -> Vec<u8> {
 /// independent lanes so the compiler can vectorise it.
 fn dot(query: &[f32], blob: &[u8]) -> f32 {
     debug_assert_eq!(blob.len(), query.len() * 4);
+    let (query_blocks, query_rest) = query.as_chunks::<8>();
+    let (blob_blocks, blob_rest) = blob.as_chunks::<32>();
     let mut lanes = [0f32; 8];
-    let mut query_chunks = query.chunks_exact(8);
-    let mut blob_chunks = blob.chunks_exact(32);
-    for (q, b) in (&mut query_chunks).zip(&mut blob_chunks) {
+    for (q, b) in query_blocks.iter().zip(blob_blocks) {
         for lane in 0..8 {
             let at = lane * 4;
             let value = f32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
@@ -487,12 +496,9 @@ fn dot(query: &[f32], blob: &[u8]) -> f32 {
         }
     }
     let mut total: f32 = lanes.iter().sum();
-    for (q, b) in query_chunks
-        .remainder()
-        .iter()
-        .zip(blob_chunks.remainder().chunks_exact(4))
-    {
-        total += q * f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let (blob_tail, _) = blob_rest.as_chunks::<4>();
+    for (q, b) in query_rest.iter().zip(blob_tail) {
+        total += q * f32::from_le_bytes(*b);
     }
     total
 }
@@ -587,7 +593,7 @@ impl VectorBackend for SqliteStore {
     async fn ensure(&self, dimension: u32, recreate: bool) -> VectorResult<()> {
         let table = self.table();
         self.write(|conn| {
-            let tx = conn.transaction().map_err(db)?;
+            let tx = immediate(conn)?;
             if recreate {
                 tx.execute(&format!("DELETE FROM {table}"), [])
                     .map_err(db)?;
@@ -790,7 +796,7 @@ impl WikiVectors for SqliteStore {
                 return Err(self.dimension_error(bad.len(), stored));
             }
             // One transaction: a document's chunks land together or not at all.
-            let tx = conn.transaction().map_err(db)?;
+            let tx = immediate(conn)?;
             {
                 let mut statement = tx
                     .prepare_cached(

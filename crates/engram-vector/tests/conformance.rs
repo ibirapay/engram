@@ -735,8 +735,10 @@ mod sqlite_only {
             .unwrap();
         assert_eq!((dim, space.as_str(), blob.len()), (4, SPACE, 16));
         let floats: Vec<f32> = blob
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         assert!((floats[0] - 0.6).abs() < 1e-6 && (floats[1] - 0.8).abs() < 1e-6);
 
@@ -921,7 +923,7 @@ mod sqlite_only {
         assert_eq!(first.files("-s").await.unwrap(), ["a.md", "b.md"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_writers_do_not_lose_points() {
         let dir = Scratch::new("concurrent");
         let seed: VectorStore = memory_at(&dir, "m.db").into();
@@ -943,6 +945,37 @@ mod sqlite_only {
             task.await.unwrap();
         }
         assert_eq!(seed.count(None).await.unwrap(), 100);
+    }
+
+    /// Several indexers starting on a store that does not exist yet (the daemon's per-tenant
+    /// passes and a save hook's single-file index can) each lay out the schema and `ensure`
+    /// the dimension; none may fail, and the file ends up with exactly one of each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_writers_agree_on_one_schema() {
+        let dir = Scratch::new("first-writers");
+        let mut tasks = Vec::new();
+        for worker in 0..6 {
+            let store: VectorStore = memory_at(&dir, "m.db").into();
+            tasks.push(tokio::spawn(async move {
+                store.ensure(DIM, false).await.unwrap();
+                store
+                    .upsert(point("-s", &format!("w{worker}.md"), "s", SPACE, A))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let conn = Connection::open(dir.0.join("m.db")).unwrap();
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(versions, 1);
+        let points: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memory_points", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(points, 6);
     }
 
     /// A document interrupted between two writes carries two freshness keys. It must not

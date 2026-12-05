@@ -645,6 +645,7 @@ impl VectorLeg {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn vector_leg(
     config: &Config,
     config_path: &Path,
