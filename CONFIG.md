@@ -199,7 +199,8 @@ Three more kinds are **descriptors only**: rows that `addons list` shows so the 
 one table, with no trait, no Cargo feature and no capabilities, because each has a single
 implementation (or, for agents, no engram-side code to swap). They are always built, and their
 `selected` column follows the key that already picks them; nothing about them is configured
-under `addons:`.
+under `addons:`. (A fourth kind, `observe`, is different: `log` and `prometheus` are
+switched on by `addons.observe`, see "Recall health" below.)
 
 | kind | rows | `selected` |
 |---|---|---|
@@ -736,6 +737,122 @@ It is built to be cheap and quiet:
   quiet: `echo '{"prompt":"...","session_id":"dbg"}' | ~/.claude/rust/engram-recall-hook`, or `engram-recall --fast "..."`.
 
 A prompt shorter than 25 characters, or starting with `/` or `!`, is skipped.
+
+## Recall health (the observe add-ons)
+
+```yaml
+addons:
+  observe: [log, prometheus]     # default: none (off). log | prometheus | none
+```
+
+The recall hook can degrade without anyone noticing: with the vector leg timing out, the hook
+still answers from the keyword and graph legs, and the only trace used to be the shadow floor
+log, where "unknown" decisions piled up. The `observe` add-ons make that visible. Both are off
+unless `addons.observe` lists them, so an install that never mentions the key behaves exactly as
+before (no telemetry file, no `/metrics`).
+
+`addons.observe` is a **set** of names, not a selection (`graph`) or a mode (`wiki`): each
+listed add-on is on, independently. A YAML list is the normal spelling; one name or a
+comma-separated string (`log`, `"log, prometheus"`) works too. Nothing is on for: the key absent,
+null, `[]`, a blank string, `none`, `false` and the YAML 1.1 words `no` / `off` (matched exactly:
+`Log` is not `log`). A name that is not an observe add-on loads and is ignored, and
+`engram-app addons list` reports it, as it does for `addons.wiki`: a typo must not make the config
+fail to load, because that turns the recall hook off. `prometheus` without `log` is reported too
+(it has nothing to read). An engram older than 2.1 lists `observe` under "unknown keys" and
+ignores it.
+
+| add-on | does | needs |
+|---|---|---|
+| `log` | appends one JSON line per recall to `<log dir>/observe/recall.jsonl` | nothing |
+| `prometheus` | serves `GET /metrics` (Prometheus text) on `engram-app`, derived from that log | `log`, and `engram-app` running |
+
+### The `log` add-on
+
+The log directory is `ENGRAM_LOG_DIR` when set (the one the daemon and the Python tools use),
+else `<engram home>/logs`. Every recall appends one line: the prompt hook (`source: hook`, fast
+mode), the MCP tools `memory_recall` / `memory_recall_hybrid` (`mcp`) and `GET /api/v1/recall`
+(`api`), both full mode. `engram-recall` on the command line does not log.
+
+```json
+{"v":1,"ts":1733400000,"source":"hook","mode":"fast","outcome":"ok","tenant":"work","slug":"-root",
+ "prompt_chars":812,
+ "legs":{"keyword":{"status":"ok","ms":12,"hits":8},
+         "vector":{"status":"timeout","ms":1000,"hits":0,"reason":"timeout"},
+         "graph":{"status":"ok","ms":40,"hits":3}},
+ "fused":4,"results":4,"scored":0,
+ "floor":{"min_cosine":0.45,"mode":"shadow","kept":0,"dropped":0,"unknown":4},
+ "injected":3,"injected_facts":2,"total_ms":1003,"budget_ms":2500}
+```
+
+- `outcome` is `ok` (it answered; read the legs for what failed), `timeout` (the hook's whole
+  `recall.inject.timeout_ms` ran out: no `legs`, because nothing came back) or `error` (the
+  recall failed outright; `error` then holds a closed code: `store`, `tenant`, `config`,
+  `graphiti`, `timeout` or `other`).
+- A leg's `status` is `ok`, `timeout` (its own deadline: 2/5 of the hook budget for vector and
+  graph, 3/5 for keyword), `error` (it failed, or answered degraded), `skipped` (nothing to do:
+  no usable query words, the SQLite graph not built yet, a scope it must not serve) or `disabled`
+  (`vector_store.enabled: false`, or Graphiti's own ordering replaced the local legs). `reason`
+  appears for `timeout` and `error` only, from a closed list: `timeout`, `unreachable`, `auth`,
+  `addon`, `degraded`, `store`, `http`, `database`, `embedding`, `other`. `ms` is the leg's own
+  latency and `hits` what it returned (files; plus facts for the graph leg).
+- `fused` is how many files survived the fusion, `results` how many were read from the store and
+  `scored` how many of those carry a cosine. `floor` is present when `recall.inject.min_cosine` is
+  set (the hook only); it counts the floor's verdicts per memory, in shadow and enforce mode, before
+  anything is dropped. `injected` and `injected_facts` are what reached the model (for MCP and API
+  recalls, what the answer holds); `total_ms` is the caller's latency and `budget_ms` the hook's.
+- **Never in the file:** the prompt (only `prompt_chars`, its length in characters), memory names,
+  descriptions, bodies, facts, file names, or the text of an error (an error can echo the query;
+  only the closed `reason` survives). Tenant name and store slug are identifiers, not content.
+
+Writing is best effort and built to cost the hook nothing: one `write(2)` of one line to an
+`O_APPEND` file after the injection has been printed, no fsync, every failure (no directory, full
+disk, read-only mount) swallowed. The file is mode 0600 in a 0700 directory and rotates to
+`recall.jsonl.1` past 8 MiB, so it holds between 8 and 16 MiB (tens of thousands of recalls); the
+daemon's `logs` task only touches `*.log` and leaves it alone. The schema only ever gains
+fields; `v` bumps for a change a reader cannot ignore.
+
+Atlas reads it: **Recall health** in the navigation (`GET /api/atlas/recall-health?window=24h`,
+windows `30m`, `6h`, `7d`, ... up to 30 days) shows recalls and recalls per hour, per-leg p50/p95
+latency, timeout and error rates, the share of relevance-floor decisions that were `unknown`, the
+commonest failure and a time series. Without a log (the add-on is off, or nothing was recalled in
+the window) it answers `available: false` with a hint saying which.
+
+### The `prometheus` add-on
+
+`GET /metrics` on the engram HTTP API (`engram-app`, `127.0.0.1:8787` by default) answers
+Prometheus text exposition 0.0.4. It sits behind **the same bearer token as every other route**
+except `/healthz`; a scraper sends it:
+
+```yaml
+scrape_configs:
+  - job_name: engram
+    static_configs: [{targets: ["127.0.0.1:8787"]}]
+    authorization: {credentials_file: /root/.claude/engram-api.token}   # <engram home>/engram-api.token
+```
+
+While `addons.observe` does not list `prometheus` the route answers 404 with a hint (the config is
+read on every request, so no restart is needed). Series, all derived from the log:
+
+| metric | type | labels |
+|---|---|---|
+| `engram_recalls_total` | counter | `source`, `mode`, `outcome` |
+| `engram_recall_leg_total` | counter | `leg`, `status` (every leg x status is present, zero included) |
+| `engram_recall_leg_duration_seconds` | histogram | `leg` (only recalls where the leg ran) |
+| `engram_recall_duration_seconds` | histogram | `source` |
+| `engram_recall_injected_memories_total`, `engram_recall_injected_facts_total` | counter | |
+| `engram_recall_floor_total` | counter | `decision` (`kept`, `dropped`, `unknown`) |
+| `engram_observe_log_enabled` | gauge | 1 when `log` is on |
+| `engram_observe_log_parse_errors_total` | counter | |
+
+Why the log and not in-process counters: the recalls worth counting happen in other processes.
+The hook is a one-shot process per prompt and the MCP server one per session, so a counter inside
+`engram-app` (the only long-lived process) would see none of them; the log is the one place every
+recall already lands. `engram-app` keeps a byte offset into it and folds each scrape's new lines
+into cumulative counters, so a scrape costs the lines written since the last. The first scrape
+after a start reads what the retained log holds; a restart is an ordinary counter reset. A line
+written while a rotation happens between two scrapes can be missed, so scrape more often than the
+log rotates. Label values come from closed sets (anything else is `other`), so a corrupt line cannot
+add series.
 
 ## Graph file
 `~/.claude/index/graph.db` holds the graph (see above). `ENGRAM_GRAPH_DB` points the readers

@@ -742,7 +742,8 @@ def task_approvals():
 # were append-only forever — daemon.log alone reached 13 MB, and the Telegram
 # gate re-reads all of pipeline.log on every activity check. Every writer opens
 # in append mode per write, so renaming a log away is safe: the next write
-# simply creates a fresh file. (llm_events.jsonl rotates itself.)
+# simply creates a fresh file. (llm_events.jsonl and observe/recall.jsonl rotate
+# themselves; this task only globs LOG_DIR/*.log.)
 LOG_ROTATE_DEFAULTS = {"max_mb": 8, "keep": 3}
 
 def rotate_log(path: Path, keep: int):

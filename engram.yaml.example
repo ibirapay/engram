@@ -261,9 +261,18 @@ embed:
 # nothing is deleted: vaults, `engram_wiki__*` collections, running editors and an
 # installed engram-wiki-index stay where they are. An install with no tenants has no
 # vault, so auto leaves the wiki off. An engram 1.9.x ignores this key.
+#
+# addons.observe is a SET of observability add-ons, off unless listed (default: none):
+#   log         one JSON line per recall (hook, MCP, API) in <log dir>/observe/recall.jsonl:
+#               per-leg status/latency/hits, floor counts, injected counts; never the prompt
+#               or any memory text. Atlas shows it as "Recall health".
+#   prometheus  GET /metrics on engram-app (bearer token required), derived from that log.
+# A list, one name, or "log, prometheus"; none/false/[] mean none. A name that is not an
+# observe add-on is ignored and reported by `addons list`. See CONFIG.md, "Recall health".
 addons:
   graph: sqlite
   wiki: auto
+  # observe: [log, prometheus]
 
 graph:
   # Legacy selector, from before add-ons: sqlite | native | graphiti_compat. Leave it
