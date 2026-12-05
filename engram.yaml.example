@@ -264,6 +264,21 @@ embed:
 addons:
   graph: sqlite
   wiki: auto
+  # sync: git   # store sync, off by default (none | git); needs the `sync:` block below
+
+# Store sync (the sync/git add-on): an off-box, versioned copy of the memory stores in a git
+# remote you own, with a safe restore. Off unless `addons.sync: git` above. See CONFIG.md "Store
+# sync". Authentication is your ssh key / agent or git credential helper: NEVER put a token in
+# the URL (it is refused). The graph and vector indexes are derived and are not copied; files the
+# secret scanner flags are refused (reported by path and line, never the value).
+#   engram_sync.py push | status | restore --tenant T --slug S --to <empty dir>
+# sync:
+#   remote: git@github.com:me/engram-memory.git   # REQUIRED when on: ssh/https/git/file URL or a path
+#   branch: main
+#   interval_seconds: 79200      # a floor between daemon runs (the shipped timer ticks once a day)
+#   include_staging: false       # also copy each store's .staging/ candidates
+#   tenants: []                  # default (omit): every tenant; or a list of tenant names
+#   author: { name: engram sync, email: engram-sync@localhost }
 
 graph:
   # Legacy selector, from before add-ons: sqlite | native | graphiti_compat. Leave it
