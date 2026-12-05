@@ -11,7 +11,7 @@
 mod secret;
 pub use secret::Secret;
 
-use engram_addons::{GraphAddon, WikiMode};
+use engram_addons::{GraphAddon, ObserveAddon, WikiMode};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -114,6 +114,10 @@ pub struct Addons {
     /// absent or null. Any YAML value loads; [`Config::wiki_selection`] reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wiki: Option<serde_yaml::Value>,
+    /// `addons.observe` as written, kept verbatim so a save round-trips it. `None` is
+    /// absent or null. Any YAML value loads; [`Config::observe_selection`] reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observe: Option<serde_yaml::Value>,
     /// Keys under `addons:` this binary does not know, sorted. Reported, never fatal.
     #[serde(skip)]
     pub unknown: Vec<String>,
@@ -122,7 +126,10 @@ pub struct Addons {
 impl Addons {
     /// True when the block holds nothing: absent, `{}` or null.
     pub fn is_empty(&self) -> bool {
-        self.graph.is_none() && self.wiki.is_none() && self.unknown.is_empty()
+        self.graph.is_none()
+            && self.wiki.is_none()
+            && self.observe.is_none()
+            && self.unknown.is_empty()
     }
 }
 
@@ -147,9 +154,16 @@ impl<'de> Deserialize<'de> for Addons {
             None | Some(serde_yaml::Value::Null) => None,
             Some(value) => Some(value),
         };
+        // `observe` takes any value too: a name this build does not know is reported
+        // and ignored, never a load error.
+        let observe = match map.remove("observe") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(value),
+        };
         Ok(Self {
             graph,
             wiki,
+            observe,
             unknown: map.into_keys().collect(),
         })
     }
@@ -200,6 +214,35 @@ pub struct WikiSelection {
     /// otherwise the trimmed text, a number as text, or `(a list)` / `(a mapping)`.
     pub raw: String,
     pub source: WikiSource,
+}
+
+/// What `addons.observe` says: which observe add-ons are on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObserveSelection {
+    /// The add-ons that are on, in registry order, without duplicates.
+    pub enabled: Vec<ObserveAddon>,
+    /// Entries that are not an observe add-on, as written (trimmed; a non-string entry
+    /// as its text, `(a mapping)` and the like). Ignored, and reported by
+    /// [`Config::observe_problem`].
+    pub unknown: Vec<String>,
+    /// `addons.observe` had a value (anything but absent, null or blank).
+    pub source: ObserveSource,
+}
+
+impl ObserveSelection {
+    pub fn has(&self, addon: ObserveAddon) -> bool {
+        self.enabled.contains(&addon)
+    }
+}
+
+/// Where [`Config::observe_selection`] found its answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObserveSource {
+    /// `addons.observe`, with a value.
+    Addons,
+    /// Absent, null or a blank string: nothing was said, and nothing is on.
+    #[default]
+    Default,
 }
 
 /// One agent identity: which memory stores it owns, and which vault it reads.
@@ -793,6 +836,114 @@ impl Config {
             Some(Value::Mapping(_)) => unknown("(a mapping)".to_string()),
             Some(Value::Tagged(_)) => unknown("(a tagged value)".to_string()),
         }
+    }
+
+    /// What `addons.observe` selects. Pure and never fails.
+    ///
+    /// The value is a SET of add-on names, and the default is the empty set (today's
+    /// behaviour: no telemetry, no `/metrics`). Spellings: a YAML list
+    /// (`[log, prometheus]`), one name or a comma-separated string (`log,prometheus`),
+    /// and for none: absent, null, `[]`, a blank string, `false`, or one of
+    /// [`engram_addons::observe::NONE_WORD`]. A name that is not an observe add-on
+    /// (including `true`, a number or a mapping) is listed in `unknown` and ignored;
+    /// the names beside it still apply.
+    pub fn observe_selection(&self) -> ObserveSelection {
+        use serde_yaml::Value;
+        // PyYAML reads `yes` / `off` as booleans; both parsers report them so.
+        let describe_str = |text: &str| -> String {
+            match engram_addons::observe::yaml11_bool(text) {
+                Some(flag) => flag.to_string(),
+                None => text.trim().to_string(),
+            }
+        };
+        let describe = |value: &Value| -> String {
+            match value {
+                Value::String(text) => describe_str(text),
+                Value::Bool(flag) => flag.to_string(),
+                Value::Number(number) => number.to_string(),
+                Value::Null => "null".to_string(),
+                Value::Sequence(_) => "(a list)".to_string(),
+                Value::Mapping(_) => "(a mapping)".to_string(),
+                Value::Tagged(_) => "(a tagged value)".to_string(),
+            }
+        };
+        let mut entries: Vec<String> = Vec::new();
+        let source = match &self.addons.observe {
+            None | Some(Value::Null) => return ObserveSelection::default(),
+            Some(Value::Bool(false)) => ObserveSource::Addons,
+            Some(Value::String(text)) if text.trim().is_empty() => {
+                return ObserveSelection::default();
+            }
+            Some(Value::String(text)) => {
+                let nothing = text.trim() == engram_addons::observe::NONE_WORD
+                    || engram_addons::observe::yaml11_bool(text) == Some(false);
+                if !nothing {
+                    entries.extend(
+                        text.split(',')
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(describe_str),
+                    );
+                }
+                ObserveSource::Addons
+            }
+            Some(Value::Sequence(items)) => {
+                entries.extend(items.iter().map(describe));
+                ObserveSource::Addons
+            }
+            Some(other) => {
+                entries.push(describe(other));
+                ObserveSource::Addons
+            }
+        };
+        let mut selection = ObserveSelection {
+            source,
+            ..ObserveSelection::default()
+        };
+        for entry in entries {
+            match ObserveAddon::parse(&entry) {
+                Some(addon) => {
+                    if !selection.enabled.contains(&addon) {
+                        selection.enabled.push(addon);
+                    }
+                }
+                None if !selection.unknown.contains(&entry) => selection.unknown.push(entry),
+                None => {}
+            }
+        }
+        selection
+            .enabled
+            .sort_by_key(|addon| ObserveAddon::ALL.iter().position(|each| each == addon));
+        selection
+    }
+
+    /// Why `addons.observe` does not do what it asks, or `None`: a name that is not an
+    /// observe add-on, or `prometheus` without `log` (the metrics are derived from the
+    /// log, so there would be nothing to report). The texts are the Python twin's, byte
+    /// for byte (`tests/fixtures/observe_cases.json`).
+    pub fn observe_problem(&self) -> Option<String> {
+        let selection = self.observe_selection();
+        if !selection.unknown.is_empty() {
+            let names: Vec<String> = selection
+                .unknown
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect();
+            return Some(format!(
+                "addons.observe: unrecognised {} (use log, prometheus, or none); {} ignored",
+                names.join(", "),
+                if names.len() == 1 {
+                    "it is"
+                } else {
+                    "they are"
+                }
+            ));
+        }
+        (selection.has(ObserveAddon::Prometheus) && !selection.has(ObserveAddon::Log)).then(|| {
+            "addons.observe has prometheus without log: /metrics is derived from the recall \
+             log, so it has nothing to report"
+                .to_string()
+        })
     }
 
     /// The tenants the wiki is on for, in name order: the mode is not off AND the
@@ -1630,6 +1781,67 @@ mod tests {
             WikiSource::Addons => "addons",
             WikiSource::Default => "default",
         }
+    }
+
+    /// `addons.observe` is a set of names; the rows are the ones tests/test_observe_config.py
+    /// reads against `engram_addons.py`.
+    #[test]
+    fn observe_cases_match_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/observe_cases.json"))
+                .unwrap();
+        let strings = |value: &serde_json::Value| -> Vec<String> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.as_str().unwrap().to_string())
+                .collect()
+        };
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.observe_selection();
+            let enabled: Vec<String> = selection
+                .enabled
+                .iter()
+                .map(|addon| addon.name().to_string())
+                .collect();
+            assert_eq!(enabled, strings(&case["expected_enabled"]), "{name}");
+            assert_eq!(
+                selection.unknown,
+                strings(&case["expected_unknown"]),
+                "{name}"
+            );
+            let source = match selection.source {
+                ObserveSource::Addons => "addons",
+                ObserveSource::Default => "default",
+            };
+            assert_eq!(source, case["expected_source"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                config.observe_problem().as_deref(),
+                case["expected_problem"].as_str(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Off unless asked, and asking never makes a config unloadable.
+    #[test]
+    fn observe_defaults_to_nothing_and_round_trips() {
+        let config = from_yaml("backend: ollama\n");
+        assert_eq!(config.observe_selection(), ObserveSelection::default());
+        assert!(!config.observe_selection().has(ObserveAddon::Log));
+        assert_eq!(config.observe_problem(), None);
+        let config = from_yaml("backend: ollama\naddons: {observe: [log, prometheus]}\n");
+        assert!(!config.addons.is_empty());
+        assert!(config.addons.unknown.is_empty(), "observe is a known key");
+        let rendered = serde_yaml::to_string(&config).unwrap();
+        assert!(rendered.contains("observe"), "{rendered}");
+        let again: Config = serde_yaml::from_str(&rendered).unwrap();
+        assert_eq!(again.observe_selection(), config.observe_selection());
     }
 
     /// The word table, the problem texts and the per-tenant result are pinned by the

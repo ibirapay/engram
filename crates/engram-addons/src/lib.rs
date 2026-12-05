@@ -22,10 +22,12 @@ pub mod agent;
 pub mod embed;
 pub mod graph;
 pub mod llm;
+pub mod observe;
 pub mod vector;
 pub mod wiki;
 
 pub use graph::{GRAPH_CONTRACT_VERSION, GraphAddon};
+pub use observe::ObserveAddon;
 pub use wiki::WikiMode;
 
 /// Schema version of `engram-app addons list --json`.
@@ -34,6 +36,7 @@ pub const REGISTRY_VERSION: u32 = 1;
 /// What kind of piece an add-on is. `graph` and `wiki` have real seams (traits,
 /// features, a config switch); `vector`, `llm` and `agent` are descriptors only, listed
 /// so `addons list` shows the whole build, until a kind has a second implementation.
+/// `observe` is a set kind (`addons.observe` lists the ones that are on).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AddonKind {
@@ -43,6 +46,7 @@ pub enum AddonKind {
     Vector,
     Llm,
     Agent,
+    Observe,
 }
 
 impl AddonKind {
@@ -54,6 +58,7 @@ impl AddonKind {
             AddonKind::Vector => "vector",
             AddonKind::Llm => "llm",
             AddonKind::Agent => "agent",
+            AddonKind::Observe => "observe",
         }
     }
 }
@@ -194,6 +199,8 @@ pub static ADDONS: &[AddonDescriptor] = &[
     agent::CODEX,
     agent::HERMES,
     agent::OPENCODE,
+    observe::LOG,
+    observe::PROMETHEUS,
 ];
 
 #[cfg(test)]
@@ -732,6 +739,34 @@ mod tests {
         assert_eq!(
             serde_json::to_value(InstallDep::Compose { file: "c.yml" }).unwrap(),
             serde_json::json!({"type": "compose", "file": "c.yml"})
+        );
+    }
+
+    #[test]
+    fn the_observe_rows_are_always_built_and_off_by_default() {
+        let rows: Vec<(&str, &str)> = ADDONS
+            .iter()
+            .filter(|row| row.kind == AddonKind::Observe)
+            .map(|row| (row.kind.name(), row.name))
+            .collect();
+        assert_eq!(rows, [("observe", "log"), ("observe", "prometheus")]);
+        for addon in ObserveAddon::ALL {
+            let row = addon.descriptor();
+            assert_eq!(row.name, addon.name());
+            assert!(row.compiled && row.feature.is_none() && row.capabilities.is_empty());
+            assert_eq!(ObserveAddon::parse(addon.name()), Some(addon));
+            assert_eq!(
+                ObserveAddon::parse(&format!(" {}\t", addon.name())),
+                Some(addon)
+            );
+        }
+        // exact: no case folding, no near-misses, no alias for a legacy name
+        for rejected in ["Log", "PROMETHEUS", "logs", "metrics", "", "none"] {
+            assert_eq!(ObserveAddon::parse(rejected), None, "{rejected:?}");
+        }
+        assert_eq!(
+            serde_json::to_value(AddonKind::Observe).unwrap(),
+            serde_json::json!("observe")
         );
     }
 }
