@@ -10,7 +10,7 @@ use engram_addons::{AddonKind, GraphAddon};
 use engram_config::{Config, ModelProfile, recommended_embedders};
 use engram_hybrid::recall;
 use engram_models::OpenAiCompatibleClient;
-use engram_vector::{Corpus, QdrantClient};
+use engram_vector::{Corpus, VectorStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -330,6 +330,9 @@ async fn recommended_models() -> Json<Vec<engram_config::RecommendedEmbedder>> {
 #[derive(Serialize)]
 struct IndexStatus {
     enabled: bool,
+    /// The vector add-on serving the index (`qdrant`, `sqlite`); the name as written
+    /// when it is not one this binary knows.
+    vector_addon: String,
     local_enabled: bool,
     collection: String,
     dimension: u32,
@@ -360,6 +363,7 @@ async fn index_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // work at all, whatever vector_store says.
     let mut status = IndexStatus {
         enabled: config.local_enabled && config.vector_store.enabled,
+        vector_addon: config.vector_selection().raw,
         local_enabled: config.local_enabled,
         collection: tenant.memory_collection().to_string(),
         dimension: config.embed.dim,
@@ -368,11 +372,11 @@ async fn index_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         error: None,
     };
     if status.enabled {
-        match QdrantClient::for_tenant(&config, &tenant, Corpus::Memory)
-            .count(None)
-            .await
-        {
-            Ok(points) => status.points = Some(points),
+        match VectorStore::connect(&config, &state.config, &tenant, Corpus::Memory) {
+            Ok(store) => match store.count(None).await {
+                Ok(points) => status.points = Some(points),
+                Err(error) => status.error = Some(error.to_string()),
+            },
             Err(error) => status.error = Some(error.to_string()),
         }
     }

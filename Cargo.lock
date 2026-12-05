@@ -627,6 +627,7 @@ name = "engram-hybrid"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "engram-addons",
  "engram-config",
  "engram-graph",
  "engram-models",
@@ -702,10 +703,13 @@ name = "engram-vector"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "engram-addons",
  "engram-config",
  "engram-models",
+ "engram-paths",
  "engram-tenant",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
