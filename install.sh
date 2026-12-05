@@ -13,7 +13,15 @@
 #                                binaries with the `graphiti` feature and installs the Python
 #                                writer, its uv venv, Neo4j (docker compose) and the engram-graph
 #                                MCP server. Same as ENGRAM_GRAPH_ADDON)
-#   --vector | --no-vector      (build the Qdrant vector venv + register the MCP server)
+#   --vector | --no-vector      (turn the vector index on. With the Qdrant store (the default): build
+#                                the vector venv + register the MCP server. With addons.vector:
+#                                sqlite: build and register nothing, start no Qdrant, and seed the
+#                                embedded store with engram-index. --no-vector never touches either)
+#   --vector-addon qdrant|sqlite
+#                               (FRESH install only, like --graph-addon: writes addons.vector into the
+#                                new engram.yaml. sqlite is the embedded store (no Qdrant, no Docker).
+#                                An existing engram.yaml is never edited: if it selects the other
+#                                store this exits 2 and changes nothing. Same as ENGRAM_VECTOR_ADDON)
 #   --silverbullet | --no-silverbullet
 #                               (a SilverBullet editor per vault; needs the wiki add-on ON: a
 #                                tenant with a `vault:` and addons.wiki auto or true. While it is
@@ -25,7 +33,7 @@
 #   --hermes | --no-hermes      (also register the MCP servers with hermes; default: auto)
 #   --opencode | --no-opencode  (recall plugin + MCP server for opencode; default: auto)
 #   --codex | --no-codex        (also wire the Codex CLI: MCP, recall hook, AGENTS.md; default: auto)
-#   --no-start-services         (do NOT `docker compose up` Qdrant; just print how)
+#   --no-start-services         (do NOT `docker compose up` a dependency (Neo4j); just print how)
 #   --embed-onnx | --no-embed-onnx
 #                               (also build + install engram-embed, the local ONNX embedding
 #                                server. Off on a fresh install: it needs a prebuilt onnxruntime
@@ -69,6 +77,7 @@ START_SERVICES="yes" # bring Qdrant UP (it was only ever printed as a hint)
 WANT_EMBED_ONNX="${ENGRAM_EMBED_ONNX:-auto}"   # yes | no | auto (auto = keep an installed copy)
 RUST_BUILD_MODE="${ENGRAM_RUST_BUILD:-require}"  # require | best-effort | skip
 GRAPH_ADDON_FLAG="${ENGRAM_GRAPH_ADDON:-}"       # sqlite | neo4j | graphiti (fresh installs only)
+VECTOR_ADDON_FLAG="${ENGRAM_VECTOR_ADDON:-}"     # qdrant | sqlite (fresh installs only)
 # The graphiti add-on's footprint, the same relative path in the repo and in the engram home.
 # The installer cannot ask a binary for them (it must work with ENGRAM_RUST_BUILD=skip or no
 # cargo), so they are constants, pinned to the registry row by tests/test_install_graph_addon.sh
@@ -87,6 +96,7 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --graph) WANT_GRAPH="yes"; shift;;
   --no-graph) WANT_GRAPH="no"; shift;;
   --graph-addon) GRAPH_ADDON_FLAG="$2"; shift 2;;
+  --vector-addon) VECTOR_ADDON_FLAG="$2"; shift 2;;
   --vector) WANT_VECTOR="yes"; shift;;
   --no-vector) WANT_VECTOR="no"; shift;;
   --backup) WANT_BACKUP="yes"; shift;;
@@ -118,6 +128,10 @@ esac
 case "$GRAPH_ADDON_FLAG" in
   ""|sqlite|neo4j|graphiti) ;;
   *) echo "--graph-addon / ENGRAM_GRAPH_ADDON must be sqlite, neo4j or graphiti (got '$GRAPH_ADDON_FLAG')" >&2; exit 2;;
+esac
+case "$VECTOR_ADDON_FLAG" in
+  ""|qdrant|sqlite) ;;
+  *) echo "--vector-addon / ENGRAM_VECTOR_ADDON must be qdrant or sqlite (got '$VECTOR_ADDON_FLAG')" >&2; exit 2;;
 esac
 case "$RUST_BUILD_MODE" in
   require|best-effort|skip) ;;
@@ -281,6 +295,85 @@ print(("1" if rows[0].get("compiled") else "0") if rows else "")' "$name" 2>/dev
       GSEL_VIA="engram-app"
       { IFS= read -r GSEL_FEATURE; IFS= read -r GSEL_COMPILED; } <<<"$out"
     fi
+  fi
+  return 0
+}
+
+# read_vector_selection <engram.yaml> — which vector add-on the config selects, from the same
+# two authorities as read_graph_selection and in the same order (the built `engram-app addons
+# list --json`, else bin/engram_addons.py); there is NO shell parser. Sets
+#   VSEL_STATE   loaded | error     (error: the engine refuses to load the file)
+#   VSEL_ADDON   qdrant | sqlite, empty for a name this engram does not know
+#   VSEL_RAW     the value as written, trimmed (`qdrant` when nothing was written)
+#   VSEL_ERROR   why the file does not load
+#   VSEL_VIA     what answered: engram-app | engram_addons.py
+# and returns 1 when nothing could answer. `vector_store.enabled` is not asked: this is the
+# STORE, not whether there is a vector leg.
+read_vector_selection(){
+  local cfg="$1" app="${RUST_OUT:-}/engram-app" out=""
+  VSEL_STATE=""; VSEL_ADDON=""; VSEL_RAW=""; VSEL_ERROR=""; VSEL_VIA=""
+  [[ -f "$cfg" ]] || return 1
+  if [[ "${RUST_BUILT:-0}" == 1 && -x "$app" ]]; then
+    if out="$("$app" addons list --json --config "$cfg" 2>/dev/null \
+        | python3 -c 'import json, sys
+c = json.load(sys.stdin)["config"]
+v = c.get("vector") or {}
+one = lambda x: " ".join(str(x or "").split())
+print("loaded" if c["loaded"] else "error")
+print(one(v.get("addon")))
+print(one(v.get("raw")))
+print(one(c.get("error")))' 2>/dev/null)" && [[ -n "$out" ]]; then
+      VSEL_VIA="engram-app"
+    fi
+  fi
+  if [[ -z "$VSEL_VIA" ]]; then
+    if out="$(python3 -c 'import sys, yaml; sys.path.insert(0, sys.argv[1]); import engram_addons as a
+cfg = yaml.safe_load(open(sys.argv[2])) or {}
+one = lambda x: " ".join(str(x or "").split())
+err = a.config_error(cfg)
+print("error" if err else "loaded")
+print(one(a.vector_addon(cfg)))
+print(one(a.vector_raw(cfg)))
+print(one(err))' "$REPO/bin" "$cfg" 2>/dev/null)" && [[ -n "$out" ]]; then
+      VSEL_VIA="engram_addons.py"
+    fi
+  fi
+  [[ -n "$VSEL_VIA" ]] || return 1
+  { IFS= read -r VSEL_STATE; IFS= read -r VSEL_ADDON; IFS= read -r VSEL_RAW; IFS= read -r VSEL_ERROR; } <<<"$out"
+  return 0
+}
+
+# vector_preflight — which vector store this install uses, BEFORE any file is placed. Sets
+# VECTOR_STORE to qdrant | sqlite, or empty for a name this engram does not know (every vector
+# step then does nothing and says why). An existing engram.yaml is never edited: --vector-addon
+# may only confirm what it selects (exit 2, nothing changed, otherwise). A fresh install takes
+# the flag, else Qdrant, the default. When nobody can read an existing config (no built
+# engram-app, no PyYAML) the store is taken to be Qdrant, which is what every install before
+# 2.1 ran, and the run says so.
+vector_preflight(){
+  VECTOR_STORE=""; VECTOR_RAW=""
+  if [[ ! -f "$CLAUDE/engram.yaml" ]]; then
+    VECTOR_STORE="${VECTOR_ADDON_FLAG:-qdrant}"; VECTOR_RAW="$VECTOR_STORE"
+    return 0
+  fi
+  if ! read_vector_selection "$CLAUDE/engram.yaml"; then
+    warn "could not read addons.vector from $CLAUDE/engram.yaml (no usable engram-app build, and engram_addons.py needs PyYAML); taking the vector store to be qdrant"
+    VECTOR_STORE=qdrant; VECTOR_RAW=qdrant
+    return 0
+  fi
+  if [[ "$VSEL_STATE" == error ]]; then
+    warn "engram.yaml does not load ($VSEL_ERROR): the vector store is not known, so no vector step runs"
+    return 0
+  fi
+  VECTOR_STORE="$VSEL_ADDON"; VECTOR_RAW="$VSEL_RAW"
+  if [[ -n "$VECTOR_ADDON_FLAG" && "$VECTOR_ADDON_FLAG" != "${VECTOR_STORE:-?}" ]]; then
+    echo "[engram] error: --vector-addon $VECTOR_ADDON_FLAG, but $CLAUDE/engram.yaml selects '${VECTOR_RAW:-qdrant}'" >&2
+    echo "  The installer never edits an existing engram.yaml and nothing was changed. Set addons.vector: $VECTOR_ADDON_FLAG" >&2
+    echo "  in it yourself (or drop the flag) and re-run." >&2
+    exit 2
+  fi
+  if [[ -z "$VECTOR_STORE" ]]; then
+    warn "addons.vector: '$VECTOR_RAW' is not a vector add-on this engram knows (qdrant, sqlite); the vector leg is off until it is fixed, and no vector step runs"
   fi
   return 0
 }
@@ -1059,6 +1152,7 @@ graph_preflight
 # --silverbullet with the wiki off is refused here (exit 2, nothing placed).
 WSEL_VIA=""; WSEL_ON=0
 wiki_preflight
+vector_preflight
 
 # ---- engram.env preflight (still BEFORE any file is placed) ----
 # The installer sources an existing engram.env further down (under `set -e`), and
@@ -1564,6 +1658,20 @@ else
       echo "[engram] error: engram.yaml.example has no 'addons: / graph: sqlite' line to rewrite for --graph-addon" >&2; exit 1
     fi
   fi
+  # --vector-addon sqlite on a fresh install: the example carries the key as a comment in the
+  # addons block (`# vector: qdrant`); the flag turns it into the selection. qdrant is the
+  # default and needs no line.
+  if [[ -n "$VECTOR_ADDON_FLAG" && "$VECTOR_ADDON_FLAG" != qdrant ]]; then
+    if awk -v name="$VECTOR_ADDON_FLAG" '/^addons:/{ina=1; print; next} ina && /^[^[:space:]#]/{ina=0}
+         ina && !done && /^[[:space:]]+#[[:space:]]*vector:[[:space:]]*qdrant([[:space:]]|$)/{print "  vector: " name; done=1; next} {print}
+         END{exit done ? 0 : 1}' "$CLAUDE/engram.yaml" > "$CLAUDE/engram.yaml.tmp"; then
+      mv "$CLAUDE/engram.yaml.tmp" "$CLAUDE/engram.yaml"
+      say "engram.yaml: addons.vector: $VECTOR_ADDON_FLAG (--vector-addon)"
+    else
+      rm -f "$CLAUDE/engram.yaml.tmp" "$CLAUDE/engram.yaml"
+      echo "[engram] error: engram.yaml.example has no commented '# vector: qdrant' line under addons: to rewrite for --vector-addon" >&2; exit 1
+    fi
+  fi
   # Flip the optional vector store on only when --vector was chosen: rewrite the
   # FIRST `enabled:` line inside the vector_store: block (robust to spacing).
   if [[ "$WANT_VECTOR" == yes ]]; then
@@ -1642,8 +1750,26 @@ hermes_soul
 hermes_recall_hook
 opencode_register
 
-# ---- vector venv + MCP (optional Qdrant index) ----
-if [[ "$WANT_VECTOR" == yes ]]; then
+# ---- the vector index (optional) ----
+# Which store serves it is addons.vector (vector_preflight): the Qdrant steps below run for
+# Qdrant only. The embedded SQLite store has nothing to build, register or start: it is a file
+# the Rust indexer writes. An unknown add-on name runs no vector step at all.
+if [[ "$WANT_VECTOR" == yes && "$VECTOR_STORE" == sqlite ]]; then
+  say "vector index: the embedded SQLite store (addons.vector: sqlite) — no Qdrant, no vector venv, no MCP server to register"
+  # Seed it from the memories already on disk, best-effort: it needs the Rust indexer and a
+  # reachable embedding endpoint, and the daemon's vector task indexes on its next pass anyway.
+  if [[ -x "$CLAUDE/rust/engram-index" ]]; then
+    if VOUT="$(CLAUDE_MEMORY_SLUG="$SLUG" "$CLAUDE/rust/engram-index" --config "$CLAUDE/engram.yaml" --rebuild 2>&1)"; then
+      say "vector rebuild: ${VOUT##*$'\n'}"
+    else
+      warn "vector rebuild failed (is the embedding endpoint up? a tenanted install needs --tenant) — later: CLAUDE_MEMORY_SLUG=$SLUG $CLAUDE/rust/engram-index --config $CLAUDE/engram.yaml --rebuild"
+    fi
+  else
+    warn "engram-index is not installed (no Rust build): the vector store stays empty until it is (re-run install.sh)"
+  fi
+elif [[ "$WANT_VECTOR" == yes && -z "$VECTOR_STORE" ]]; then
+  say "vector index: addons.vector selects no known add-on — nothing built or registered"
+elif [[ "$WANT_VECTOR" == yes ]]; then
   VVENV="$CLAUDE/vector/venv"
   if [[ ! -x "$VVENV/bin/python" ]]; then
     say "building vector venv (mcp, qdrant-client, fastembed)... this can take a few minutes"
