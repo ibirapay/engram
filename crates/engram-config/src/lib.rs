@@ -11,7 +11,8 @@
 mod secret;
 pub use secret::Secret;
 
-use engram_addons::{GraphAddon, ObserveAddon, WikiMode};
+pub use engram_addons::ObserveAddon;
+use engram_addons::{GraphAddon, WikiMode};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};

@@ -7,6 +7,7 @@
 
 use clap::Parser;
 use engram_config::{Config, FloorMode};
+use engram_hybrid::observe::{self, FloorCounts, Observation, Outcome, Source};
 use engram_hybrid::{Output, ResultItem, recall_fast};
 use serde::Deserialize;
 use std::{
@@ -129,6 +130,13 @@ async fn run() {
         .as_ref()
         .map(|config| config.recall.inject.clone())
         .unwrap_or_default();
+    // `addons.observe: [log]`: one telemetry line per recall. Read here, while the
+    // config is still in hand; a config that does not load has it off.
+    let observe_on = config.as_ref().is_ok_and(|config| {
+        config
+            .observe_selection()
+            .has(engram_config::ObserveAddon::Log)
+    });
     if !inject.enabled {
         return;
     }
@@ -189,6 +197,8 @@ async fn run() {
         .join("logs")
         .join("rust-recall-inject");
     let state_path = state_dir.join(format!("{session}.json"));
+    let tenant_name = tenant.name().map(str::to_string);
+    let prompt_chars = prompt.chars().count();
     sweep_stale_state(&state_dir);
     let mut seen = load_seen(&state_path);
 
@@ -206,6 +216,20 @@ async fn run() {
     .await;
     let elapsed = started.elapsed();
     let floor = inject.floor();
+    // The telemetry line, minus what is decided after the recall (see `observe::complete`).
+    let observation = |outcome, output, floor| Observation {
+        source: Source::Hook,
+        tenant: tenant_name.as_deref(),
+        slug: &slug,
+        prompt_chars,
+        outcome,
+        output,
+        floor,
+        injected: 0,
+        injected_facts: 0,
+        total_ms: elapsed.as_millis() as u64,
+        budget_ms: Some(budget.as_millis() as u64),
+    };
     let mut result = match recalled {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
@@ -213,6 +237,7 @@ async fn run() {
                 let record = floor_record(&session, &slug, prompt, floor, elapsed, Err(&error));
                 append_floor_log(&state_dir, &record);
             }
+            observe::record_error(observe_on, &observation(Outcome::Error, None, None), &error);
             return;
         }
         Err(_) => {
@@ -221,6 +246,7 @@ async fn run() {
                 let record = floor_record(&session, &slug, prompt, floor, elapsed, Err(&reason));
                 append_floor_log(&state_dir, &record);
             }
+            observe::record(observe_on, &observation(Outcome::Timeout, None, None));
             return;
         }
     };
@@ -228,6 +254,25 @@ async fn run() {
     // The relevance floor runs BEFORE the per-session dedup: a memory it drops is not
     // marked seen, so it can still be injected later in the session when a prompt is
     // actually about it.
+    let counts = floor.map(|floor| floor_counts(&result.results, floor));
+    // Built while the output is whole; the injected counts are filled in at the exits.
+    let line = observe_on.then(|| {
+        observe::build_record(
+            &observation(Outcome::Ok, Some(&result), counts),
+            observe::now_secs(),
+        )
+    });
+    let finish = |injected: usize, injected_facts: usize| {
+        if let Some(line) = line {
+            observe::complete(
+                true,
+                line,
+                injected,
+                injected_facts,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+    };
     if let Some(floor) = floor {
         let record = floor_record(&session, &slug, prompt, floor, elapsed, Ok(&result));
         append_floor_log(&state_dir, &record);
@@ -245,6 +290,7 @@ async fn run() {
         .filter(|item| seen.insert(item.file.clone()))
         .collect::<Vec<_>>();
     if fresh.is_empty() && facts.is_empty() {
+        finish(0, 0);
         return;
     }
     seen.extend(facts.iter().map(|fact| fact_key(fact)));
@@ -267,6 +313,8 @@ async fn run() {
         }
     }
     println!("</relevant-memory>");
+    // After the injection is written: telemetry never delays the answer.
+    finish(fresh.len(), facts.len());
 }
 
 /// Graph facts not yet injected this session, capped by recall.inject.max_facts.
@@ -295,6 +343,29 @@ fn floor_decision(item: &ResultItem, floor: f64) -> Decision {
         (None, Some(bound)) if bound < floor => Decision::Drop,
         _ => Decision::Unknown,
     }
+}
+
+/// What the floor makes of every recalled memory, for the telemetry line. Counted
+/// whether the floor is in shadow or enforce mode, and before enforcement drops any.
+fn floor_counts(items: &[ResultItem], (min_cosine, mode): (f64, FloorMode)) -> FloorCounts {
+    let mut counts = FloorCounts {
+        min_cosine,
+        mode: match mode {
+            FloorMode::Shadow => "shadow",
+            FloorMode::Enforce => "enforce",
+        },
+        kept: 0,
+        dropped: 0,
+        unknown: 0,
+    };
+    for item in items {
+        match floor_decision(item, min_cosine) {
+            Decision::Keep => counts.kept += 1,
+            Decision::Drop => counts.dropped += 1,
+            Decision::Unknown => counts.unknown += 1,
+        }
+    }
+    counts
 }
 
 /// Characters of the (redacted) prompt kept in the floor log: enough to label the
@@ -518,6 +589,29 @@ mod tests {
     }
 
     #[test]
+    fn floor_counts_tally_the_three_decisions() {
+        let items = [
+            item("keep.md", Some(0.7), None),
+            item("drop.md", Some(0.2), None),
+            item("bound.md", None, Some(0.1)),
+            item("unknown.md", None, None),
+            item("unknown2.md", None, Some(0.9)),
+        ];
+        let counts = floor_counts(&items, (0.45, FloorMode::Shadow));
+        assert_eq!(
+            (counts.kept, counts.dropped, counts.unknown),
+            (1, 2, 2),
+            "{counts:?}"
+        );
+        assert_eq!(counts.mode, "shadow");
+        assert_eq!(counts.min_cosine, 0.45);
+        assert_eq!(
+            floor_counts(&[], (0.45, FloorMode::Enforce)).mode,
+            "enforce"
+        );
+    }
+
+    #[test]
     fn a_floor_record_carries_scores_decisions_and_a_redacted_prompt() {
         let output = Output {
             query: String::new(),
@@ -528,6 +622,7 @@ mod tests {
             facts: vec!["f".into()],
             neighbours: Vec::new(),
             legs: [("vector".to_string(), "ok".to_string())].into(),
+            ..Output::default()
         };
         let prompt = format!(
             "use api_key=sk-proj-abcdefghijklmnopqrstuvwxyz1234 then {}",

@@ -7,6 +7,7 @@
 
 #[cfg(feature = "graphiti")]
 mod graphiti;
+pub mod observe;
 
 use engram_config::Config;
 use engram_graph::{Capability, GraphAddon, GraphClient, GraphError};
@@ -56,7 +57,7 @@ pub struct ResultItem {
     pub cosine_at_most: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Output {
     pub query: String,
     pub results: Vec<ResultItem>,
@@ -67,6 +68,10 @@ pub struct Output {
     /// not produce them, so it is empty.
     pub neighbours: Vec<String>,
     pub legs: HashMap<String, String>,
+    /// What this recall measured about itself (per-leg latency and hit counts), for the
+    /// `log` observe add-on. Not part of the response contract.
+    #[serde(skip)]
+    pub trace: observe::RecallTrace,
 }
 
 /// What the graph leg produced.
@@ -206,6 +211,7 @@ async fn recall_with_backend_in(
     // rather than inside each leg means a refusal cannot be bypassed by a leg
     // that forgot to check — and the markdown store below is read straight off
     // disk, where no database filter would have helped.
+    let started = std::time::Instant::now();
     let scope = tenant
         .graph_scope(slug)
         .map_err(|error| error.to_string())?;
@@ -249,7 +255,7 @@ async fn recall_with_backend_in(
     let mut keyword_legs = HashMap::new();
     let mut vector_legs = HashMap::new();
     let mut graph_legs = HashMap::new();
-    let keyword = async {
+    let keyword = timed(async {
         if !local_legs {
             keyword_legs.insert("keyword".into(), GRAPHITI_LEG_DISABLED.into());
             return Ok(Vec::new());
@@ -270,8 +276,8 @@ async fn recall_with_backend_in(
             &mut keyword_legs,
         )
         .await
-    };
-    let vector = async {
+    });
+    let vector = timed(async {
         if !local_legs {
             vector_legs.insert("vector".into(), GRAPHITI_LEG_DISABLED.into());
             return VectorLeg::empty();
@@ -286,8 +292,8 @@ async fn recall_with_backend_in(
             leg_budget,
         )
         .await
-    };
-    let graph = async {
+    });
+    let graph = timed(async {
         match (mode, leg_budget) {
             (Mode::Fast, Some(budget)) => {
                 let leg = tokio::time::timeout(
@@ -320,8 +326,9 @@ async fn recall_with_backend_in(
                 .await
             }
         }
-    };
-    let (keyword, vector, graph) = tokio::join!(keyword, vector, graph);
+    });
+    let ((keyword, keyword_ms), (vector, vector_ms), (graph, graph_ms)) =
+        tokio::join!(keyword, vector, graph);
     let keyword = keyword?;
     let mut legs = HashMap::new();
     legs.extend(keyword_legs);
@@ -380,6 +387,7 @@ async fn recall_with_backend_in(
     // A graph hit for a file that is not on disk in this slug's store is dropped.
     // Say so, rather than silently returning fewer results than the leg found:
     // with the wrong slug this produced zero results and a healthy-looking report.
+    let fused = ranked.len();
     let dropped = ranked
         .iter()
         .filter(|file| !by_file.contains_key(*file))
@@ -393,7 +401,7 @@ async fn recall_with_backend_in(
             ),
         );
     }
-    let results = ranked
+    let results: Vec<ResultItem> = ranked
         .into_iter()
         .filter_map(|file| {
             let memory = by_file.get(&file)?;
@@ -422,13 +430,44 @@ async fn recall_with_backend_in(
             })
         })
         .collect();
+    let facts = graph.all_facts();
+    let trace = observe::RecallTrace {
+        mode: if mode == Mode::Fast { "fast" } else { "full" },
+        keyword: observe::LegTrace {
+            ms: keyword_ms,
+            hits: keyword.len(),
+        },
+        vector: observe::LegTrace {
+            ms: vector_ms,
+            hits: vector.files.len(),
+        },
+        graph: observe::LegTrace {
+            ms: graph_ms,
+            hits: graph.files.len() + facts.len(),
+        },
+        fused,
+        scored: results.iter().filter(|item| item.cosine.is_some()).count(),
+        total_ms: started.elapsed().as_millis() as u64,
+        log: config
+            .observe_selection()
+            .has(engram_config::ObserveAddon::Log),
+    };
     Ok(Output {
         query: query.into(),
         results,
-        facts: graph.all_facts(),
+        facts,
         neighbours: graph.neighbours.clone(),
         legs,
+        trace,
     })
+}
+
+/// Run `leg` and report how long it took, in milliseconds. The clock starts when the
+/// leg is first polled, which `join!` does at once for all of them.
+async fn timed<T>(leg: impl std::future::Future<Output = T>) -> (T, u64) {
+    let started = std::time::Instant::now();
+    let answer = leg.await;
+    (answer, started.elapsed().as_millis() as u64)
 }
 
 /// How long the prompt hook's keyword leg waits for an index lock another process
@@ -723,6 +762,19 @@ const GRAPHITI_LEG_DISABLED: &str = "disabled: the graphiti add-on returns Graph
 /// `legs["graph"]` when the Graphiti leg answered.
 const GRAPHITI_LEG_OK: &str = "graphiti";
 
+// The leg texts [`observe::classify_leg`] reads as more than ok or error. They are
+// constants so the producers below and the classifier cannot drift apart.
+/// What every leg's text says when its own deadline passed (`timed out after 1000ms`).
+const TIMED_OUT: &str = "timed out after";
+/// `legs["graph"]` when the fast fact query answered.
+const FAST_FACTS_OK: &str = "fast facts";
+/// `legs["graph"]` in fast mode when the prompt has no word worth a lookup.
+const LEG_NO_TOKENS: &str = "fast: no usable query tokens";
+/// `legs["graph"]` in fast mode before the daemon has built the SQLite graph.
+const LEG_GRAPH_NOT_BUILT: &str = "fast: the sqlite graph has not been built yet";
+/// Inside [`fast_scope_refusal`]'s text.
+const SCOPE_REFUSAL_MARK: &str = "scopes by tenant only";
+
 /// Whether this recall is the Graphiti add-on's: full recall, Graphiti selected, and
 /// this binary has it. `is_compiled()` rather than `cfg!` keeps the add-on registry the
 /// one gate; the feature only decides whether the code below exists.
@@ -761,7 +813,7 @@ fn fast_scope_refusal(
     (!addon.supports(Capability::ScopeSlug) && !tenant_scope_allows(config, pinned, scope)).then(
         || {
             format!(
-                "fast: the {} add-on scopes by tenant only; untenanted, its facts serve only \
+                "fast: the {} add-on {SCOPE_REFUSAL_MARK}; untenanted, its facts serve only \
                  the pinned store",
                 addon.name()
             )
@@ -911,7 +963,7 @@ async fn fast_graph_leg(
     let mut leg = GraphLeg::empty();
     let tokens = graph_query_tokens(query);
     if tokens.is_empty() {
-        legs.insert("graph".into(), "fast: no usable query tokens".into());
+        legs.insert("graph".into(), LEG_NO_TOKENS.into());
         return leg;
     }
     // Before connecting: a refused read opens no transport and reads no password. An
@@ -931,10 +983,7 @@ async fn fast_graph_leg(
     if env.selection.addon == Ok(GraphAddon::Sqlite)
         && !engram_paths::graph_db_path(config_path).exists()
     {
-        legs.insert(
-            "graph".into(),
-            "fast: the sqlite graph has not been built yet".into(),
-        );
+        legs.insert("graph".into(), LEG_GRAPH_NOT_BUILT.into());
         return leg;
     }
     let client = match GraphClient::connect_selected(&env.selection, config, config_path) {
@@ -970,7 +1019,7 @@ async fn fast_facts(
             facts.sort();
             facts.dedup();
             leg.loose_facts = facts;
-            legs.insert("graph".into(), "fast facts".into());
+            legs.insert("graph".into(), FAST_FACTS_OK.into());
         }
         Err(error) => {
             legs.insert("graph".into(), format!("fast: {error}"));
@@ -1028,6 +1077,26 @@ mod tests {
     /// The pre-tenancy identity (the single legacy group), which most tests use.
     fn legacy_tenant() -> Tenant {
         Tenant::resolve(&config("backend: ollama\n"), None).unwrap()
+    }
+
+    /// The telemetry line a caller would write for `output` (the hook's shape).
+    fn observed(output: &Output) -> serde_json::Value {
+        observe::build_record(
+            &observe::Observation {
+                source: observe::Source::Hook,
+                tenant: None,
+                slug: "-test",
+                prompt_chars: 20,
+                outcome: observe::Outcome::Ok,
+                output: Some(output),
+                floor: None,
+                injected: 0,
+                injected_facts: 0,
+                total_ms: output.trace.total_ms,
+                budget_ms: None,
+            },
+            1,
+        )
     }
 
     fn hit(file: &str, score: f64) -> engram_vector::Hit {
@@ -1531,6 +1600,17 @@ mod tests {
             elapsed < Duration::from_millis(4000),
             "the vector leg consumed the whole prompt budget: {elapsed:?}"
         );
+        // ...and the telemetry line says the same, with the leg's own latency.
+        let line = observed(&output);
+        assert_eq!(line["legs"]["vector"]["status"], "timeout", "{line}");
+        assert_eq!(line["legs"]["vector"]["reason"], "timeout");
+        assert!(
+            (1500..4000).contains(&line["legs"]["vector"]["ms"].as_u64().unwrap()),
+            "the vector leg ran to its 2/5 deadline (1.6s): {line}"
+        );
+        assert_eq!(line["legs"]["keyword"]["status"], "ok");
+        assert_eq!(line["legs"]["keyword"]["hits"], 1);
+        assert_eq!(line["mode"], "fast");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1736,6 +1816,15 @@ mod tests {
         assert_eq!(a.cosine, Some(0.31));
         assert_eq!(a.cosine_at_most, None);
         assert_eq!(*limits.lock().unwrap(), [serde_json::json!(SCORE_WINDOW)]);
+        // The trace: three scored hits voted or windowed, one memory came back, and it
+        // carries a cosine. The vector leg answered, so it is `ok`.
+        let line = observed(&output);
+        assert_eq!(line["mode"], "full");
+        assert_eq!(line["legs"]["vector"]["status"], "ok", "{line}");
+        assert_eq!(line["legs"]["vector"]["hits"], 2, "the two voters");
+        assert_eq!(line["results"], 1);
+        assert_eq!(line["scored"], 1);
+        assert_eq!(line["fused"], 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2215,6 +2304,80 @@ mod tests {
             "guard the guard — the response must be non-empty: {rendered}"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A vector endpoint that refuses the connection is an `error` (unreachable), a
+    /// switched-off vector store is `disabled`, and neither is a timeout: the three
+    /// outcomes the 2.0 hook could not tell apart.
+    #[tokio::test]
+    async fn the_trace_tells_error_from_disabled_from_timeout() {
+        let dir = scratch_root().join(format!(
+            "engram-hybrid-trace-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let store = dir.join("projects/-test/memory");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join("a.md"),
+            "---\nname: alpha\ndescription: d\n---\nthe gateway resolves through unbound\n",
+        )
+        .unwrap();
+        // A port nothing listens on.
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "graph: {{backend: sqlite}}\naddons: {{observe: [log]}}\n\
+                 vector_store: {{enabled: true, url: 'http://127.0.0.1:{closed}'}}\n\
+                 embed: {{provider: llama_cpp, url: 'http://127.0.0.1:{closed}/v1', model: m, dim: 4}}\n"
+            ),
+        )
+        .unwrap();
+        let output = recall_fast(
+            &config_path,
+            &legacy_tenant(),
+            "-test",
+            "gateway resolves unbound",
+            4,
+        )
+        .await
+        .unwrap();
+        let line = observed(&output);
+        assert_eq!(line["legs"]["vector"]["status"], "error", "{line}");
+        assert_eq!(line["legs"]["vector"]["reason"], "unreachable", "{line}");
+        assert_eq!(line["legs"]["keyword"]["status"], "ok");
+        assert!(output.trace.log, "addons.observe: [log] turns the line on");
+
+        // The same recall with the vector store off, and observe left alone.
+        std::fs::write(
+            &config_path,
+            "graph: {backend: sqlite}\nvector_store: {enabled: false}\n",
+        )
+        .unwrap();
+        let output = recall_fast(
+            &config_path,
+            &legacy_tenant(),
+            "-test",
+            "gateway resolves unbound",
+            4,
+        )
+        .await
+        .unwrap();
+        let line = observed(&output);
+        assert_eq!(line["legs"]["vector"]["status"], "disabled", "{line}");
+        assert!(line["legs"]["vector"].get("reason").is_none());
+        assert_eq!(line["legs"]["vector"]["hits"], 0);
+        assert!(!output.trace.log, "off by default");
+        // no fact query ran for lack of a graph, and that is a skip, not a failure
+        assert_eq!(line["legs"]["graph"]["status"], "skipped", "{line}");
+        // what the legs report is what the caller sees: no prompt text anywhere
+        assert!(!line.to_string().contains("gateway"), "{line}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
