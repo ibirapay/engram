@@ -36,16 +36,18 @@ enum Reply {
 }
 
 type Handler = Arc<dyn Fn(&Value) -> Reply + Send + Sync>;
+/// Each request body, with its `Authorization` header.
+type Seen = Arc<Mutex<Vec<(Value, Option<String>)>>>;
 
 #[derive(Clone)]
 struct Fake {
     handler: Handler,
-    seen: Arc<Mutex<Vec<(Value, Option<String>)>>>,
+    seen: Seen,
 }
 
 struct Server {
     url: String,
-    seen: Arc<Mutex<Vec<(Value, Option<String>)>>>,
+    seen: Seen,
 }
 
 impl Server {
@@ -556,18 +558,18 @@ async fn a_disabled_reranker_changes_nothing() {
     ] {
         for k in [1, 2, 4, 6] {
             let want = serde_json::to_value(&full(&bare, k).await).unwrap();
-            let got = serde_json::to_value(&full(&other, k).await).unwrap();
+            let got = serde_json::to_value(&full(other, k).await).unwrap();
             assert_eq!(got, want, "{label} k={k} full");
         }
         // the fast paths too, and the pool is exactly k results
         let want = serde_json::to_value(&fast(&bare, 3).await).unwrap();
         assert_eq!(
-            serde_json::to_value(&fast(&other, 3).await).unwrap(),
+            serde_json::to_value(&fast(other, 3).await).unwrap(),
             want,
             "{label} fast"
         );
         assert_eq!(
-            serde_json::to_value(&pool(&other, 3).await).unwrap(),
+            serde_json::to_value(&pool(other, 3).await).unwrap(),
             want,
             "{label} pool"
         );
