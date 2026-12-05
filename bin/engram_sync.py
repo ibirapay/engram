@@ -225,8 +225,34 @@ class Settings:
 
     @staticmethod
     def _declared(cfg) -> dict:
+        """The `tenants:` map, validated the way engram-config does, or {} for an install
+        without tenants (absent, null or empty). Anything malformed is an error, never a
+        silent fall back to "no tenancy": that would sync every store under projects/,
+        including ones no tenant owns. So is a slug two tenants claim."""
         tenants = cfg.get("tenants") if isinstance(cfg, dict) else None
-        return tenants if isinstance(tenants, dict) else {}
+        if tenants is None:
+            return {}
+        if not isinstance(tenants, dict):
+            raise SyncError("tenants: must be a mapping of tenant name to its settings; "
+                            "sync is off until the config is fixed", EXIT_USAGE)
+        owner = {}
+        for name, entry in tenants.items():
+            if not isinstance(name, str) or not name.strip():
+                raise SyncError("tenants: every tenant name must be a non-empty string", EXIT_USAGE)
+            if entry is not None and not isinstance(entry, dict):
+                raise SyncError("tenants.%s must be a mapping" % name, EXIT_USAGE)
+            slugs = (entry or {}).get("slugs")
+            if slugs is None:
+                continue
+            if not isinstance(slugs, list) or not all(isinstance(slug, str) for slug in slugs):
+                raise SyncError("tenants.%s.slugs must be a list of store names" % name, EXIT_USAGE)
+            for slug in slugs:
+                slug = slug.strip()
+                if slug in owner and owner[slug] != name:
+                    raise SyncError("store %s is claimed by tenants %s and %s; a store has one owner"
+                                    % (slug, owner[slug], name), EXIT_USAGE)
+                owner[slug] = name
+        return tenants
 
     def _stores(self, cfg, wanted):
         """[(tenant label, slug)] the run covers, tenants in name order."""

@@ -413,6 +413,13 @@ def test_config_errors(tmp):
         ("password in an ssh url", {"sync": {"remote": "ssh://git:hunter2@example.test/r.git"}},
          "must not embed credentials"),
         ("unsupported scheme", {"sync": {"remote": "ftp://example.test/r.git"}}, "not supported"),
+        # malformed tenancy never falls back to "no tenants" (which would sync every store)
+        ("tenants a string", {"tenants": "broken"}, "tenants: must be a mapping"),
+        ("tenants a list", {"tenants": []}, "tenants: must be a mapping"),
+        ("a tenant not a mapping", {"tenants": {"alpha": "x"}}, "tenants.alpha must be a mapping"),
+        ("slugs not a list", {"tenants": {"alpha": {"slugs": "-s1"}}}, "slugs must be a list"),
+        ("a store with two owners", {"tenants": {"alpha": {"slugs": ["-s1"]}, "beta": {"slugs": ["-s1"]}}},
+         "claimed by tenants alpha and beta"),
     ]
     for name, override, needle in cases:
         box = Box(tmp)
