@@ -1,5 +1,62 @@
 # Changelog
 
+## 2.1.0 — three new add-on kinds, an embedded vector store, recall fixes
+
+**In short:** 2.1 adds a reranker, recall telemetry, an embedded SQLite vector store and an
+off-box git sync of the memory stores, each as an opt-in add-on, plus recall and dashboard
+fixes. Every new behaviour is off by default: a 2.0 config loads unchanged and recalls exactly
+as before. New registry kinds `rerank`, `observe` and `sync`, and a second `vector` add-on,
+are appended after the 2.0 rows.
+
+- **Reranker (`rerank/llama_cpp`).** `addons.rerank: llama_cpp` re-scores the top fused recall
+  candidates with a cross-encoder (`llama-server --reranking`, or any Jina/Cohere-style
+  `/v1/rerank` server) and reorders them; `rerank.min_score` can drop weak ones. Pipeline: fuse →
+  rerank the top `rerank.candidates` → min_score → the hook's cosine floor → take `k`. A timeout,
+  HTTP error or malformed reply falls back to the fused order and says why in `legs.rerank`; in
+  the hook the call keeps 300 ms of the prompt budget for what follows it. Results gain
+  `rerank_score`; the shadow floor log records each candidate's score. New `rerank:` block (url,
+  model, api_key, candidates, timeout_ms, min_score, doc_chars). `tests/recall_eval/rerank_sim.py`
+  simulates the pipeline offline. Not yet measured against a real reranker.
+- **Recall health (`observe/log`, `observe/prometheus`).** `addons.observe: [log, prometheus]`.
+  `log` appends one content-free JSON line per recall (hook, MCP, API) to
+  `logs/observe/recall.jsonl`: per-leg status, latency and hits, floor verdicts, injected counts;
+  never the prompt or any memory text. `prometheus` serves `GET /metrics` on `engram-app` (same
+  bearer token), derived from that log. Atlas gains a **Recall health** page
+  (`GET /api/atlas/recall-health`): per-leg p50/p95, timeout and error rates, the share of unknown
+  floor decisions, recalls per hour, the commonest failure.
+- **Embedded vector store (`vector/sqlite`).** `addons.vector: qdrant | sqlite` (default `qdrant`).
+  The SQLite store needs no Qdrant, venv, container or MCP server: one WAL file per tenant and
+  corpus under `index/vector-<collection>.db`, brute-force cosine (~5 ms for 1 000 × 1 024-dim
+  vectors). `engram-vector` gains the `MemoryVectors` / `WikiVectors` traits with Qdrant and SQLite
+  behind one holder; searches run off the async runtime in one read snapshot. Switching is a
+  re-index (`engram-index --rebuild`, `engram-wiki-index --rebuild`). The Python vector tooling
+  and auto-curate are Qdrant-only and say so. Installer: `--vector-addon sqlite` on fresh installs.
+- **Store sync (`sync/git`).** `addons.sync: git` plus a `sync:` block: the daemon's `sync` task
+  (daily) commits every owned store to a git remote you own. `engram_sync.py push | status |
+  restore`. Files the secret scanner flags are refused (path and line, never the value), and the
+  staged blobs are scanned again before every commit; history is never rewritten (a moved remote
+  stops the run); URL userinfo is never printed or stored. The remote is not trusted: a tree with
+  symlinks or submodules is refused before checkout, sources and destinations are read and written
+  without following links, a symlinked store is read only as an alias of the same tenant's store,
+  and `restore` writes only what `push` could have written (non-hidden `.md`). `restore` writes
+  into an empty directory, or into the live store only when it is empty or after an
+  `engram_backup` backup.
+- **Recall.** `recall.vector.max_query_chars` caps the text sent to the embedder (hook and full
+  recall), so a long prompt no longer misses the hook's vector deadline on a slow embedder; the
+  keyword leg keeps the whole prompt. Default 0 (no cap).
+- **Wiki.** `recall.wiki_max_chunks_per_page` limits chunks per page in `wiki_search`, backfilled
+  to `k`; `vector_store.recall.wiki_threshold` sets a score floor for wiki chunks (Qdrant
+  `score_threshold`, and the same floor in the SQLite store). Both off by default.
+- **Graphiti.** `recall.graphiti_file_rank: best` orders files by their best edge rank instead
+  of fact count (default `count`).
+- **Add-ons page and registry.** An embed row per `embed.provider` (`llama_cpp`, `ollama`,
+  `fastembed`) with `selected` following the config. Agent rows report `connected` and `wiring`
+  (read-only, from each client's config files; no value is read out). Atlas's Tenants page lists
+  memory stores no tenant owns (`GET /api/atlas/unassigned-stores`).
+- **Tests.** The hook and rerank end-to-end tests run on tmpfs when there is one (SQLite fsync
+  stalls on a busy disk-backed `/tmp` outlasted the keyword deadline). Matrix at release:
+  470 / 516 (graphiti) / 493 (neo4j) / 539 (both) passed, 0 failed; Python 79 passed.
+
 ## 2.0.0 — a modular core with add-ons
 
 Built on upstream 1.9.2, with this fork's local carries merged in.

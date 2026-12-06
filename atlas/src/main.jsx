@@ -4,7 +4,7 @@ import cytoscape from "cytoscape";
 import fcose from "cytoscape-fcose";
 import {
   Activity, AlertTriangle, BookOpen, Boxes, BrainCircuit, ChevronLeft,
-  ChevronRight, CircleDot, Database, ExternalLink, Filter, Focus, GitBranch,
+  ChevronRight, CircleDot, Database, ExternalLink, Filter, Focus, Gauge, GitBranch,
   HeartPulse, HelpCircle, Info, Layers3, List, LocateFixed, Menu, Network,
   Network as GraphIcon, PanelLeftClose, Puzzle, PanelRightClose, RefreshCw, ScrollText,
   Search, Server, Settings2, Sparkles, X, ZoomIn, ZoomOut,
@@ -34,7 +34,12 @@ const HINTS = {
   digest: "Short identifier for detecting identical prompts; prompt text is not shown.",
   genWindow: "Counted from the latest 300 audit events; a busy 5-minute window may be truncated.",
   addonBuilt: "Built: these binaries were compiled with this add-on. A Cargo-feature add-on that is not built needs a rebuild (install.sh) before it can be selected.",
+  unassigned: "A memory store (a directory under ~/.claude/projects) whose slug is in no tenant's slugs: list. On a tenanted install it is refused, never adopted, so nothing recalls, indexes or graphs it.",
+  addonConnected: "Read-only check of the client's own config files for the entries install.sh writes: the MCP server and the recall hook (or plugin). Connected means every piece is present; Not detected means the client has no config here (not installed, or Atlas runs under another HOME).",
   addonContract: "The version of the interface the add-on implements. 0 means a registry entry only, with no versioned interface yet.",
+  recallRuns: "Recalls where the leg actually ran: answered, timed out or failed. A leg that is switched off or had nothing to do is counted separately and has no latency.",
+  recallUnknown: "Floor decisions with no cosine to judge by, because the vector leg failed or timed out, or the memory is not indexed yet. A high share means the relevance floor cannot work and the vector leg is not.",
+  recallTimeout: "Share of the leg's runs that hit its own deadline (2/5 of the hook's budget for the vector and graph legs, 3/5 for keyword).",
   scope: "Scope filters Atlas and Memories. Pending jobs covers all stores; Recall searches the -root store.",
 };
 const NAV = [
@@ -45,6 +50,7 @@ const NAV = [
   ["llm", "LLM Calls", ScrollText],
   ["tenants", "Tenants", Boxes],
   ["addons", "Add-ons", Puzzle],
+  ["recall-health", "Recall health", Gauge],
   ["wiki", "Wiki", ExternalLink],
   ["system", "System", Server],
   ["models", "Models", BrainCircuit],
@@ -629,8 +635,8 @@ function SystemPage() {
   useEffect(() => {load();}, [load]);
   if (err) return <div className="page-content"><InlineError message={err} onRetry={load}/></div>;
   if (!health) return <Spinner label="Checking Engram services…"/>;
-  const services = [["Generation", health.generate, health.backend], ["Embeddings", health.embed, health.embed_dim ? `${health.embed_dim} dimensions` : "Unavailable"], [`Graph · ${stats?.data?.addon || health.graph || "unknown"}`, stats ? stats.ok : null, !stats ? "Checking…" : stats.ok ? `${stats.data.totals.entities} entities · ${stats.data.totals.facts} facts · ${stats.data.totals.episodes} episodes` : stats.reason], ["Qdrant", vector?.reachable, vector?.reachable ? `${vector.points} points` : "Unavailable"]];
-  return <div className="page-content"><div className="service-grid">{services.map(([name, ok, detail]) => <div className="service-card" key={name}><div className="card-head"><span className="card-title"><HeartPulse size={18}/>{name}</span><Badge tone={ok === null ? "neutral" : ok ? "ok" : "danger"}>{ok === null ? "Checking" : ok ? "Healthy" : "Down"}</Badge></div><p>{detail}</p></div>)}</div><section className="panel"><div className="section-heading"><h3>Installed skills</h3><span>{skills?.installed?.length || 0} available</span></div><div className="skills-grid">{skills ? skills.installed.map(skill => <div key={skill.name}><strong>/{skill.name}</strong><p>{skill.description}</p></div>) : <Spinner/>}</div></section></div>;
+  const services = [["Generation", health.generate, health.backend], ["Embeddings", health.embed, health.embed_dim ? `${health.embed_dim} dimensions` : "Unavailable"], [`Graph · ${stats?.data?.addon || health.graph || "unknown"}`, stats ? stats.ok : null, !stats ? "Checking…" : stats.ok ? `${stats.data.totals.entities} entities · ${stats.data.totals.facts} facts · ${stats.data.totals.episodes} episodes` : stats.reason], vector?.addon && vector.addon !== "qdrant" ? [`Vector · ${vector.addon}`, null, "Served by the Rust indexers and recall; no service to probe.", "Embedded"] : ["Qdrant", vector?.reachable, vector?.reachable ? `${vector.points} points` : "Unavailable"]];
+  return <div className="page-content"><div className="service-grid">{services.map(([name, ok, detail, idle]) => <div className="service-card" key={name}><div className="card-head"><span className="card-title"><HeartPulse size={18}/>{name}</span><Badge tone={ok === null ? "neutral" : ok ? "ok" : "danger"}>{ok === null ? (idle || "Checking") : ok ? "Healthy" : "Down"}</Badge></div><p>{detail}</p></div>)}</div><section className="panel"><div className="section-heading"><h3>Installed skills</h3><span>{skills?.installed?.length || 0} available</span></div><div className="skills-grid">{skills ? skills.installed.map(skill => <div key={skill.name}><strong>/{skill.name}</strong><p>{skill.description}</p></div>) : <Spinner/>}</div></section></div>;
 }
 
 function ModelsPage() {
@@ -695,6 +701,32 @@ function ConfigPage() {
   return <div className="page-content config-page"><span className="eyebrow">Configuration</span><h2>Models and retrieval</h2>{data.error && <Notice tone="danger">engram.yaml does not load: {data.error}. The form below shows defaults, not your file; fix the file by hand. Validate and Save are disabled until it loads.</Notice>}<Notice tone="info">Saved changes keep a local backup, use revision protection, and never expose secrets. Model-process restarts are required after saving.</Notice><section className="panel config-form"><div className="section-heading"><h3>{data.path}</h3><Badge>Revision {data.revision}</Badge></div><label>Generation backend<select value={draft.backend} onChange={event => update(null, "backend", event.target.value)}><option value="llama_cpp">llama.cpp</option><option value="ollama">Ollama</option><option value="claude">Claude CLI</option><option value="ccg">cc-gateway</option></select></label><h3>Reasoning model</h3><label>OpenAI-compatible endpoint<input value={draft.llama_cpp.url} onChange={event => update("llama_cpp", "url", event.target.value)} placeholder="http://host:port/v1"/></label><label>Model alias<input value={draft.llama_cpp.model} onChange={event => update("llama_cpp", "model", event.target.value)}/></label><label>Timeout seconds<input type="number" min="1" value={draft.llama_cpp.timeout_seconds} onChange={event => updateNumber("llama_cpp", "timeout_seconds", event.target.value)}/></label><h3>Embedding model</h3><label>Provider<select value={draft.embed.provider} onChange={event => update("embed", "provider", event.target.value)}><option value="llama_cpp">llama.cpp / OpenAI-compatible</option><option value="ollama">Ollama</option><option value="fastembed">FastEmbed</option></select></label><label>Embedding endpoint<input value={draft.embed.url} onChange={event => update("embed", "url", event.target.value)} placeholder="http://host:port/v1"/></label><label>Model alias<input value={draft.embed.model} onChange={event => update("embed", "model", event.target.value)}/></label><label>Vector dimension<input type="number" min="1" value={draft.embed.dim} onChange={event => updateNumber("embed", "dim", event.target.value)}/></label><h3>Graph recall</h3><label>Graph add-on<select value={draft.graph.backend} disabled={!graphAddons || blocked} onChange={event => {update("graph", "backend", event.target.value); setConfirmSwitch(false);}}>{graphRows.map(row => <option key={row.name} value={row.name} title={row.summary}>{graphLabel(row)}</option>)}{(!graphAddons || !graphKnown.has(graphFrom)) && <option value={graphFrom}>{graphFrom}</option>}</select></label>{!graphAddons && <Notice tone="info">Restart engram-api to change the graph add-on: the running API does not offer the choice.</Notice>}{switching && <Notice tone="danger">Switching the graph add-on from <b>{graphFrom}</b> to <b>{draft.graph.backend}</b>. Nothing is copied between graphs: the old graph is left untouched, and the new one is whatever it already holds (the built-in SQLite graph starts empty until the daemon syncs). Restart engram-api and the daemon after saving.{graphTarget && !graphTarget.compiled && ` ${draft.graph.backend} is not built into this engram: the switch takes effect after install.sh rebuilds with feature ${graphTarget.feature}; until then the graph leg is off.`}<label className="confirm-switch"><input type="checkbox" checked={confirmSwitch} onChange={event => setConfirmSwitch(event.target.checked)}/> I understand, switch to {draft.graph.backend}</label></Notice>}<div className="form-actions"><button className="action-button" onClick={validate} disabled={blocked}>Validate change</button><button className="action-button primary" onClick={save} disabled={saving || blocked || (switching && !confirmSwitch)}>{saving ? "Saving…" : "Save configuration"}</button></div></section>{preview && <Notice tone={preview.requiresReindex ? "warning" : "info"}>{[preview.saved ? `Saved. Backup: ${preview.backup}` : "Configuration is valid.", preview.requiresReindex ? "Embedding space changed: rebuild Qdrant and Neo4j before relying on recall." : "No index migration is required.", ...(preview.warnings || [])].join(" ")}</Notice>}<section className="panel"><div className="section-heading"><h3>Full configuration</h3><Badge>Secrets redacted</Badge></div><pre className="config-json">{JSON.stringify(data.config, null, 2)}</pre></section></div>;
 }
 
+// Stores under the projects dir that no tenant claims: refused by recall, the indexer and the graph,
+// so they appear nowhere else. Read-only; the hint says how to assign one (CONFIG.md, Tenants).
+function UnassignedStores() {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {api("/api/atlas/unassigned-stores").then(setData).catch(error => setError(error.message));}, []);
+  if (error) return <Notice>Could not list unassigned stores: {error}</Notice>;
+  if (!data || !data.enabled) return null;
+  return <section className="panel unassigned-stores">
+    <div className="section-heading"><h3>Unassigned stores<Hint text={HINTS.unassigned} label="Unassigned stores"/></h3><Badge tone={data.count ? "stale" : "indexed"}>{data.count}</Badge></div>
+    {data.count === 0
+      ? <p className="panel-hint">Every memory store under the projects directory belongs to a tenant.</p>
+      : <>
+        <p className="panel-hint">{data.count} {data.count === 1 ? "store has" : "stores have"} no tenant ({data.memories} {data.memories === 1 ? "memory" : "memories"} in total). Recall, indexing and the graph skip {data.count === 1 ? "it" : "them"} on a tenanted install. {data.hint}</p>
+        <div className="llm-table-wrap"><table className="llm-table">
+          <thead><tr><th>Store</th><th className="num">Memories</th><th>Last modified</th></tr></thead>
+          <tbody>{data.stores.map(store => <tr key={store.slug}>
+            <td><span className="llm-mono">{store.slug}</span></td>
+            <td className="num">{store.count}</td>
+            <td>{store.modified ? <span className="tip" tabIndex={0} data-tip={new Date(store.modified * 1000).toLocaleString()} title={new Date(store.modified * 1000).toLocaleString()}>{fmtAgo(store.modified)}</span> : "—"}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </>}
+  </section>;
+}
+
 function TenantsPage() {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -721,6 +753,7 @@ function TenantsPage() {
       <div className="tenant-slugs"><span>Stores<Hint text={HINTS.slug} label="Store"/></span>{tenant.slugs.length ? tenant.slugs.map(slug => <Badge key={slug} tone="neutral">{slug}</Badge>) : <em>none</em>}</div>
       {tenant.wiki_url && <a className="action-button" href={tenant.wiki_url} target="_blank" rel="noopener noreferrer"><ExternalLink size={15}/>Open wiki</a>}
     </article>)}</div>
+    <UnassignedStores/>
   </div>;
 }
 
@@ -728,14 +761,21 @@ function TenantsPage() {
 const ADDON_KINDS = [
   ["graph", "Graph", "Exactly one is selected, by addons.graph (graph.backend is still read as an alias)."],
   ["wiki", "Wiki", "On where addons.wiki allows it and the tenant declares a vault."],
-  ["vector", "Vector index", "Selected by vector_store.enabled."],
-  ["embed", "Embeddings", "A Cargo feature; the embedding provider itself is chosen by embed.provider."],
+  ["vector", "Vector index", "Serves the vector leg while vector_store.enabled is on; addons.vector picks Qdrant (default) or the embedded SQLite store."],
+  ["embed", "Embeddings", "The provider is selected by embed.provider; onnx is the engram-embed server (a Cargo feature), which no key selects."],
   ["llm", "Model backend", "Selected by the top-level backend: key."],
-  ["agent", "Agent clients", "The agents engram wires its hooks and MCP into; there is no selection key."],
+  ["agent", "Agent clients", "The agents engram wires its hooks and MCP into; there is no selection key. Connected is read from each client's own config files."],
+  ["rerank", "Reranker", "Off unless addons.rerank selects it; re-scores the fused recall candidates (rerank: block)."],
+  ["sync", "Store sync", "Off unless addons.sync: git (plus a sync: block with a remote)."],
 ];
 
 function addonState(addon) {
   if (!addon.compiled) return ["Not built", "stale"];
+  if (addon.kind === "agent") {
+    if (addon.connected === true) return ["Connected", "ok"];
+    if (addon.connected === false) return ["Not connected", "stale"];
+    return ["Not detected", "neutral"];
+  }
   if (addon.selected === true) return ["In use", "ok"];
   if (addon.selected === false) return ["Available", "neutral"];
   return ["Built", "neutral"];
@@ -743,12 +783,13 @@ function addonState(addon) {
 
 function AddonCard({addon}) {
   const [label, tone] = addonState(addon);
-  return <article className={`tenant-card addon-card ${addon.selected ? "addon-selected" : ""}`}>
+  return <article className={`tenant-card addon-card ${addon.selected || addon.connected ? "addon-selected" : ""}`}>
     <div className="section-heading"><div><span className="eyebrow">{addon.kind}</span><h3 className="llm-mono">{addon.name}</h3></div><Badge tone={tone}>{label}</Badge></div>
     <p className="addon-summary">{addon.summary}</p>
     <dl className="metadata">
       <div><dt>Contract<Hint text={HINTS.addonContract} label="Contract"/></dt><dd>v{addon.contract_version}</dd></div>
       <div><dt>Cargo feature<Hint text={HINTS.addonBuilt} label="Built"/></dt><dd>{addon.feature || "— (always built)"}</dd></div>
+      {addon.wiring && <div><dt>Wired<Hint text={HINTS.addonConnected} label="Wired"/></dt><dd>{Object.entries(addon.wiring).map(([piece, present]) => `${piece} ${present ? "✓" : "✗"}`).join(" · ")}</dd></div>}
       {addon.aliases.length > 0 && <div><dt>Aliases</dt><dd>{addon.aliases.join(", ")}</dd></div>}
       <div><dt>Services</dt><dd>{addon.services.length ? addon.services.map(s => `${s.name} (${s.config_key})`).join(", ") : "none"}</dd></div>
       {addon.install_deps.length > 0 && <div><dt>Installs</dt><dd>{addon.install_deps.map(d => d.type === "uv_venv" ? `uv venv ${d.dir}` : `${d.type} ${d.file || d.dir || ""}`.trim()).join(", ")}</dd></div>}
@@ -783,7 +824,9 @@ function AddonsPage() {
     <Notice tone="info">What the installed binaries ({data.binary}) were built with, and what engram.yaml selects. Shown read-only: change the selection in engram.yaml or on the Configuration page, and rebuild with install.sh to add a Cargo-feature add-on.</Notice>
     {cfg && !cfg.loaded && <Notice>engram.yaml does not load ({cfg.path}): {cfg.error}. Nothing is marked as in use.</Notice>}
     {cfg?.graph && <Notice tone="info">Graph: {cfg.graph.addon || `unknown add-on "${cfg.graph.raw}"`} (set by {cfg.graph.source === "graph_backend" ? "graph.backend" : cfg.graph.source === "addons" ? "addons.graph" : cfg.graph.source === "env" ? "ENGRAM_GRAPH_BACKEND" : "the default"}){cfg.graph.ignored_graph_backend ? `; graph.backend: ${cfg.graph.ignored_graph_backend} is ignored` : ""}. Wiki: addons.wiki is {cfg.wiki?.raw ?? "unknown"}, {cfg.wiki?.effective ? `on for ${Object.values(cfg.wiki.tenants || {}).filter(Boolean).length} of ${Object.keys(cfg.wiki.tenants || {}).length} tenants` : "off"}{cfg.wiki?.problem ? `. ${cfg.wiki.problem}` : ""}.</Notice>}
+    {cfg?.rerank && <Notice tone="info">Reranker: addons.rerank is {cfg.rerank.raw}{cfg.rerank.source === "default" ? " (the default)" : ""}, {cfg.rerank.effective ? `reranking the top ${cfg.rerank.candidates} candidates${cfg.rerank.min_score != null ? `, dropping scores below ${cfg.rerank.min_score}` : ""}` : "recall is not reranked"}{cfg.rerank.problem ? `. ${cfg.rerank.problem}` : ""}.</Notice>}
     {cfg?.unknown_keys?.length > 0 && <Notice>Unknown keys under addons: {cfg.unknown_keys.join(", ")} (this build ignores them).</Notice>}
+    {cfg?.sync?.problem && <Notice>{cfg.sync.problem}</Notice>}
     {kinds.map(([kind, title, detail]) => {
       const rows = addons.filter(a => a.kind === kind);
       if (!rows.length) return null;
@@ -792,6 +835,85 @@ function AddonsPage() {
         <div className="tenant-grid addon-grid">{rows.map(addon => <AddonCard key={`${addon.kind}/${addon.name}`} addon={addon}/>)}</div>
       </section>;
     })}
+  </div>;
+}
+
+// ---- Recall health: what the `log` observe add-on records about every recall. ----
+const RECALL_WINDOWS = [["1h", "Last hour"], ["6h", "Last 6 hours"], ["24h", "Last 24 hours"], ["7d", "Last 7 days"]];
+const LEG_LABELS = {keyword: "Keyword", vector: "Vector", graph: "Graph"};
+const pct = value => value == null ? "—" : `${(value * 100).toFixed(value > 0 && value < 0.1 ? 1 : 0)}%`;
+const ms = value => value == null ? "—" : value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${Math.round(value)} ms`;
+
+function RecallSeries({series, bucket}) {
+  const top = Math.max(1, ...series.map(point => point.recalls));
+  const label = point => new Date(point.ts * 1000).toLocaleString([], bucket >= 86400 ? {month: "short", day: "numeric"} : {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+  return <div className="recall-series" role="img" aria-label={`Recalls per ${bucket >= 3600 ? `${bucket / 3600} h` : `${bucket / 60} min`}, degraded ones highlighted`}>
+    {series.map(point => <div className="recall-bar" key={point.ts} title={`${label(point)}: ${point.recalls} recalls, ${point.degraded} with a timeout or error`}>
+      <span className="recall-bar-ok" style={{height: `${((point.recalls - point.degraded) / top) * 100}%`}}/>
+      <span className="recall-bar-bad" style={{height: `${(point.degraded / top) * 100}%`}}/>
+    </div>)}
+  </div>;
+}
+
+function RecallHealthPage() {
+  const [range, setRange] = useState("24h");
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const load = useCallback(() => {setData(null); setError(""); api(`/api/atlas/recall-health?window=${encodeURIComponent(range)}`).then(setData).catch(error => setError(error.message));}, [range]);
+  useEffect(load, [load]);
+  const picker = <label className="filter-control"><Gauge size={15}/><select value={range} onChange={event => setRange(event.target.value)} aria-label="Time window">{RECALL_WINDOWS.map(([id, text]) => <option key={id} value={id}>{text}</option>)}</select></label>;
+  if (error) return <div className="page-content"><InlineError message={error} onRetry={load}/></div>;
+  if (!data) return <Spinner label="Loading recall health…"/>;
+  if (!data.available) return <div className="page-content tenant-page">
+    <div className="section-heading"><div><span className="eyebrow">Recall health</span><h3>No recall telemetry</h3></div>{picker}</div>
+    <Notice tone="info">{data.hint}</Notice>
+    {data.skipped_lines > 0 && <Notice>{data.skipped_lines} lines in the log were not readable records.</Notice>}
+    <button className="action-button" onClick={load}><RefreshCw size={15}/>Retry</button>
+  </div>;
+  const vector = data.legs.vector;
+  const slow = vector.timeout_rate != null && vector.timeout_rate >= 0.2;
+  const unknownBad = data.floor.unknown_rate != null && data.floor.unknown_rate >= 0.3;
+  const cards = [
+    {label: "Recalls", value: data.recalls, tone: "indexed"},
+    {label: "Per hour", value: data.per_hour, tone: "indexed"},
+    {label: "Vector timeouts", value: pct(vector.timeout_rate), tone: slow ? "stale" : "indexed", hint: HINTS.recallTimeout},
+    {label: "Floor unknown", value: pct(data.floor.unknown_rate), tone: unknownBad ? "stale" : "indexed", hint: HINTS.recallUnknown},
+    {label: "Total p95", value: ms(data.total_ms.p95), tone: "indexed"},
+    {label: "Hook budget hit", value: data.outcomes.timeout, tone: data.outcomes.timeout ? "stale" : "indexed"},
+  ];
+  const top = data.top_failure;
+  return <div className="page-content tenant-page">
+    <div className="section-heading"><div><span className="eyebrow">Recall health · {data.window}</span><h3>{data.recalls} recalls, {data.per_hour} per hour</h3></div>
+      <div className="llm-refresh-bar">{picker}<button className="action-button" onClick={load}><RefreshCw size={15}/>Refresh</button></div></div>
+    <div className="metric-grid recall-cards">{cards.map(card => <div className="metric-card" key={card.label}><i className={`dot ${card.tone}`}/><span>{card.label}{card.hint && <Hint text={card.hint} label={card.label}/>}</span><strong>{card.value}</strong></div>)}</div>
+    {slow && <Notice>The vector leg timed out on {pct(vector.timeout_rate)} of the recalls where it ran. Those recalls were answered by the keyword and graph legs alone, with no cosine for the relevance floor.</Notice>}
+    {top && <Notice tone={top.status === "timeout" || top.status === "error" ? "warning" : "info"}>Most common failure: {top.leg === "recall" ? "the whole recall" : `the ${top.leg} leg`} — {top.status}{top.reason && top.reason !== top.status ? ` (${top.reason})` : ""}, {top.count} time{top.count === 1 ? "" : "s"} ({pct(top.share)} of recalls).</Notice>}
+    <section className="panel recall-panel">
+      <div className="sub-heading"><h4>Recalls over time</h4><span className="recall-legend"><i className="dot indexed"/>clean<i className="dot stale"/>a leg timed out or failed</span></div>
+      <RecallSeries series={data.series} bucket={data.bucket_seconds}/>
+    </section>
+    <div className="sub-heading"><h4>Per leg<Hint text={HINTS.recallRuns} label="Per leg"/></h4></div>
+    <div className="llm-table-wrap"><table className="llm-table">
+      <thead><tr><th>Leg</th><th className="num">Runs</th><th className="num">p50</th><th className="num">p95</th><th className="num">Timeouts</th><th className="num">Errors</th><th className="num">Skipped</th><th className="num">Disabled</th><th className="num">Avg hits</th></tr></thead>
+      <tbody>{Object.entries(data.legs).map(([name, leg]) => <tr key={name}>
+        <td>{LEG_LABELS[name] || name}</td><td className="num">{leg.runs}</td><td className="num">{ms(leg.p50_ms)}</td><td className="num">{ms(leg.p95_ms)}</td>
+        <td className="num">{leg.status.timeout ? <Badge tone="stale">{leg.status.timeout} · {pct(leg.timeout_rate)}</Badge> : 0}</td>
+        <td className="num">{leg.status.error ? <Badge tone="danger">{leg.status.error} · {pct(leg.error_rate)}</Badge> : 0}</td>
+        <td className="num">{leg.status.skipped}</td><td className="num">{leg.status.disabled}</td><td className="num">{leg.avg_hits ?? "—"}</td>
+      </tr>)}</tbody>
+    </table></div>
+    <div className="sub-heading"><h4>Failures</h4></div>
+    {data.failures.length ? <div className="llm-table-wrap"><table className="llm-table">
+      <thead><tr><th>Where</th><th>Status</th><th>Reason</th><th className="num">Count</th><th className="num">Share of recalls</th></tr></thead>
+      <tbody>{data.failures.map(f => <tr key={`${f.leg}/${f.status}/${f.reason}`}><td>{f.leg === "recall" ? "whole recall" : LEG_LABELS[f.leg] || f.leg}</td><td>{f.status}</td><td className="llm-mono">{f.reason}</td><td className="num">{f.count}</td><td className="num">{pct(f.share)}</td></tr>)}</tbody>
+    </table></div> : <Notice tone="info">No leg timed out or failed in this window.</Notice>}
+    <dl className="metadata recall-meta">
+      <div><dt>By source</dt><dd>{Object.entries(data.sources).map(([source, count]) => `${source} ${count}`).join(" · ")}</dd></div>
+      <div><dt>Floor decisions<Hint text={HINTS.recallUnknown} label="Floor decisions"/></dt><dd>{data.floor.recalls ? `${data.floor.kept} kept · ${data.floor.dropped} dropped · ${data.floor.unknown} unknown (${pct(data.floor.unknown_rate)}) over ${data.floor.recalls} recalls` : "the relevance floor is not configured (recall.inject.min_cosine)"}</dd></div>
+      <div><dt>Results without a cosine</dt><dd>{pct(data.unscored_rate)}</dd></div>
+      <div><dt>Covers</dt><dd>{Math.round(data.span_seconds / 60)} min of log{data.skipped_lines > 0 ? ` · ${data.skipped_lines} unreadable lines skipped` : ""}</dd></div>
+      <div><dt>Log</dt><dd className="llm-mono">{data.path}</dd></div>
+    </dl>
   </div>;
 }
 
@@ -835,6 +957,7 @@ function App() {
       {snapshot && url.view === "llm" && <LlmPage/>}
       {snapshot && url.view === "tenants" && <TenantsPage/>}
       {snapshot && url.view === "addons" && <AddonsPage/>}
+      {snapshot && url.view === "recall-health" && <RecallHealthPage/>}
       {snapshot && url.view === "system" && <SystemPage/>}
       {snapshot && url.view === "models" && <ModelsPage/>}
       {snapshot && url.view === "config" && <ConfigPage/>}

@@ -250,6 +250,23 @@ embed:
 # A fresh install selects sqlite explicitly, so a later build that includes another graph
 # add-on never changes what a new install uses.
 #
+# addons.vector picks the store behind the vector leg (the memory corpus and the wiki
+# chunks) when vector_store.enabled is on:
+#   qdrant    a Qdrant server (vector_store.url below). The default, and what every
+#             install before 2.1 runs. Needs Docker or a Qdrant you already have.
+#   sqlite    the embedded store: one SQLite file per tenant and corpus under
+#             <engram home>/index/ (vector-engram_memory__<tenant>.db, ...), brute-force
+#             cosine in the process. No service, no venv, no container; right for the
+#             sizes engram stores are (hundreds of memories, thousands of wiki chunks).
+#             Needs the Rust indexers (engram-index, engram-wiki-index) and an
+#             OpenAI-compatible embedding endpoint, as the wiki always did; the Python
+#             vector tooling and the weekly auto-curate are Qdrant-only and skip with a
+#             reason. Same-dimension and same-model rules as Qdrant.
+# Switching is a re-index, not a migration: set the key, then `engram-index --rebuild`
+# (and `engram-wiki-index --rebuild` per wiki tenant), or let the daemon refill it. The
+# old store is left alone. A fresh install can start on sqlite with --vector-addon sqlite.
+# Unknown values load and turn the vector leg off with a hint. No environment override.
+#
 # addons.wiki is the wiki add-on's switch: auto | true | false (an unquoted yes/on/no/off
 # reads as the matching word; anything else loads with the wiki off and `addons list`
 # reports it). The wiki is served for a tenant when the switch is not false AND the
@@ -261,9 +278,56 @@ embed:
 # nothing is deleted: vaults, `engram_wiki__*` collections, running editors and an
 # installed engram-wiki-index stay where they are. An install with no tenants has no
 # vault, so auto leaves the wiki off. An engram 1.9.x ignores this key.
+#
+# addons.rerank re-scores the fused recall candidates with a cross-encoder reranker (for
+# example bge-reranker-v2-m3 behind `llama-server --reranking`) so a prompt injects fewer,
+# better memories. none (the default) leaves recall exactly as it was; llama_cpp needs the
+# `rerank:` block below. Any other value loads with reranking off and `addons list`
+# reports it. A slow, down or malformed server never fails a recall: it falls back to the
+# fused order and says why in `legs.rerank`. See CONFIG.md "Reranking".
+#
+# addons.observe is a SET of observability add-ons, off unless listed (default: none):
+#   log         one JSON line per recall (hook, MCP, API) in <log dir>/observe/recall.jsonl:
+#               per-leg status/latency/hits, floor counts, injected counts; never the prompt
+#               or any memory text. Atlas shows it as "Recall health".
+#   prometheus  GET /metrics on engram-app (bearer token required), derived from that log.
+# A list, one name, or "log, prometheus"; none/false/[] mean none. A name that is not an
+# observe add-on is ignored and reported by `addons list`. See CONFIG.md, "Recall health".
 addons:
   graph: sqlite
   wiki: auto
+  # vector: qdrant               # qdrant (default) | sqlite (embedded, no Qdrant); see above
+  # rerank: llama_cpp           # none (default) | llama_cpp; needs the rerank: block below
+  # observe: [log, prometheus]
+  # sync: git   # store sync, off by default (none | git); needs the `sync:` block below
+
+# The reranker's server and limits. Read only when addons.rerank selects llama_cpp.
+# rerank:
+#   url: http://127.0.0.1:8082      # llama-server --reranking --pooling rank -m bge-reranker-v2-m3-*.gguf
+#                                   # (a base URL, .../v1 or the full .../v1/rerank; the query and the
+#                                   # candidates' redacted text are sent there)
+#   model: bge-reranker-v2-m3       # the request's `model`; llama-server ignores it
+#   api_key: ""                     # Bearer token, for hosted servers
+#   candidates: 12                  # fused results to rerank (1-50)
+#   timeout_ms: 800                 # the call's deadline; in the hook also capped by inject.timeout_ms
+#   min_score: -2.0                 # drop candidates scoring below this; unset = drop nothing.
+#                                   # The scale is the server's (llama-server: raw logits; Jina-style:
+#                                   # 0..1): read rerank_score in logs/rust-recall-inject/floor.jsonl first
+#   doc_chars: 1800                 # cap on each candidate's text (name + description + body start)
+
+# Store sync (the sync/git add-on): an off-box, versioned copy of the memory stores in a git
+# remote you own, with a safe restore. Off unless `addons.sync: git` above. See CONFIG.md "Store
+# sync". Authentication is your ssh key / agent or git credential helper: NEVER put a token in
+# the URL (it is refused). The graph and vector indexes are derived and are not copied; files the
+# secret scanner flags are refused (reported by path and line, never the value).
+#   engram_sync.py push | status | restore --tenant T --slug S --to <empty dir>
+# sync:
+#   remote: git@github.com:me/engram-memory.git   # REQUIRED when on: ssh/https/git/file URL or a path
+#   branch: main
+#   interval_seconds: 79200      # a floor between daemon runs (the shipped timer ticks once a day)
+#   include_staging: false       # also copy each store's .staging/ candidates
+#   tenants: []                  # default (omit): every tenant; or a list of tenant names
+#   author: { name: engram sync, email: engram-sync@localhost }
 
 graph:
   # Legacy selector, from before add-ons: sqlite | native | graphiti_compat. Leave it
@@ -397,9 +461,13 @@ session_curate:
 # breaks. Embeddings reuse engram_llm.embed() (768-dim nomic), so the vector space
 # matches the graph exactly. Enable with `./install.sh --vector`, then start Qdrant:
 #   cd ~/.claude/vector && docker compose up -d
+# Or skip Qdrant altogether: `addons.vector: sqlite` (see the addons block above) keeps
+# the index in a local SQLite file. `url`, `api_key`, `on_disk` and `timeout_seconds`
+# below are Qdrant's and are ignored by it; `enabled`, `collection`/`wiki_collection`
+# (they name the files) and `recall.threshold` apply to both.
 vector_store:
   enabled: false                 # master switch (parallels the optional --graph)
-  provider: qdrant               # qdrant (only backend for now)
+  provider: qdrant               # read by the Python tooling, which is Qdrant-only; the store is addons.vector
   url: "http://127.0.0.1:6333"   # loopback Qdrant
   api_key: ""                    # for Qdrant Cloud; blank for local
   collection: "engram_memory"    # base name; per tenant it becomes engram_memory__<tenant>
@@ -418,6 +486,9 @@ vector_store:
                                  # floor between the two top scores. On the reference store
                                  # (nomic-embed-v1.5, ~900 memories) no-match prompts topped out at
                                  # 0.57-0.66 and real matches at 0.68-0.73, so 0.67 separates them.
+    # Minimum cosine for a WIKI chunk (wiki_search), sent to Qdrant as score_threshold.
+    # Unset = no threshold, as before; `threshold` above never applied to the wiki.
+    # wiki_threshold: 0.5
 
   duplicate_finder:
     use_vector_store: true       # light pass uses Qdrant ANN instead of O(n^2) cosine when enabled
@@ -465,6 +536,18 @@ recall:
   # graphiti add-on only: fuse Graphiti's ranking with the keyword and vector legs,
   # so memories Graphiti has not extracted yet are still recalled (CONFIG.md).
   graphiti_fuse: false
+  # graphiti add-on: how files are ordered. count = by how many facts name the file (the
+  # default); best = by the file's best (lowest) edge rank, ties by count (CONFIG.md).
+  graphiti_file_rank: count
+  # wiki_search: at most this many chunks of one page in an answer, backfilled from deeper
+  # candidates so k hits still come back. 0 = no cap.
+  wiki_max_chunks_per_page: 0
+  vector:
+    # Longest query (characters) the vector leg sends to the embedder, hook and full
+    # recall alike; the keyword leg keeps the whole prompt. 0 = no cap. On a CPU embedder
+    # (bge-m3 on llama-server, ~110 tok/s) ~300 keeps the hook's vector leg inside its
+    # deadline; longer prompts otherwise time out and the relevance floor sees "unknown".
+    max_query_chars: 0
 
 # Local MCP servers wired into interactive sessions. Recall lives on `engram-rust`
 # (the Rust engram-mcp binary); `engram-graph` (graph/mg_mcp_server.py) and the

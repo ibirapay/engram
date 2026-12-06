@@ -1,6 +1,6 @@
 use clap::Parser;
 use engram_models::OpenAiCompatibleClient;
-use engram_vector::{QdrantClient, Scope};
+use engram_vector::{MemoryVectors, QdrantStore, Scope};
 
 #[derive(Parser)]
 struct Args {
@@ -37,7 +37,7 @@ async fn main() {
             Some(slug) => Scope::slug(&args.space, slug),
             None => Scope::space(&args.space),
         };
-        let hits = QdrantClient::new(args.qdrant_url, args.collection)
+        let hits = QdrantStore::new(args.qdrant_url, args.collection)
             .search(vector, 6, scope)
             .await?;
         Ok::<_, Box<dyn std::error::Error>>(hits)

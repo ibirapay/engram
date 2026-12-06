@@ -20,6 +20,7 @@ Tasks + default intervals (s), override via engram.yaml `daemon.intervals`:
   logs        79200   rotate ~/.claude/logs/*.log over logs.max_mb (8) into .N.gz, keep logs.keep (3)
   export      79200   graphiti only: graph_sync.py --export --verify (round-trip drift report); skipped otherwise
   reconcile   79200   graphiti only: graph_sync.py --reconcile (superseded-fact report); skipped otherwise
+  sync        79200   addons.sync = git only: engram_sync.py push (off-box git copy of the stores); skipped otherwise
 
 Paths are resolved from env (the installer / container set these):
   ENGRAM_BIN   engine dir (default ~/.claude)        ENGRAM_GRAPH_DB  graph file (default $ENGRAM_BIN/index/graph.db)
@@ -65,11 +66,13 @@ except Exception:
 DEFAULT_INTERVALS = {"health": 300, "approvals": 300, "harvest": 3600,
                      "graph": 1800, "vector": 1800, "wiki": 1800, "maintenance": 79200,
                      "backup": 79200, "curate": 604800, "export": 79200, "reconcile": 79200,
-                     "logs": 79200}
+                     "logs": 79200, "sync": 79200}
 ORDER = ["health", "approvals", "harvest", "graph", "vector", "wiki", "maintenance",
-         "backup", "curate", "export", "reconcile", "logs"]
+         "backup", "curate", "export", "reconcile", "logs", "sync"]
 # engram-wiki-index's exit code for "the wiki is off for this tenant" (Tenant::wiki_gate).
 WIKI_REFUSED = 4
+# engram_sync.py push: it pushed, and the secret scanner refused some files (see its docs).
+SYNC_REFUSED = 4
 
 
 def cfg():
@@ -239,6 +242,12 @@ def _rust(name: str):
 
 def intervals():
     iv = dict(DEFAULT_INTERVALS)
+    # sync.interval_seconds is the add-on's own cadence key; daemon.intervals.sync, the
+    # general mechanism, wins when both are written.
+    block = cfg().get("sync")
+    seconds = block.get("interval_seconds") if isinstance(block, dict) else None
+    if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0:
+        iv["sync"] = seconds
     iv.update((cfg().get("daemon", {}) or {}).get("intervals", {}) or {})
     return iv
 
@@ -322,6 +331,22 @@ def _graph_python():
 def _vector_enabled() -> bool:
     return bool(memory_ai and memory_ai.vector_enabled(cfg()))
 
+def _vector_addon():
+    """The vector add-on the config selects, canonical (`qdrant`, `sqlite`), or None for a
+    name this daemon does not know. engram_addons is pinned to the Rust resolver by the
+    shared fixture; `qdrant` is what a config that never says anything runs."""
+    return engram_addons.vector_addon(cfg())
+
+
+def _vector_blocked() -> str:
+    """Why the vector leg's tasks must not run on this `addons.vector`, or ''. Only an
+    unknown name blocks: it is the Rust side's refusal too (the indexers would not open
+    it), so the daemon logs the hint once per run instead of spawning them to fail."""
+    if engram_addons.config_error(cfg()):
+        return "engram.yaml does not load: %s" % engram_addons.config_error(cfg())
+    return engram_addons.vector_refusal(cfg()) or ""
+
+
 def _qdrant_up() -> bool:
     url = (cfg().get("vector_store", {}) or {}).get("url", "http://127.0.0.1:6333")
     p = urlparse(url)
@@ -368,7 +393,14 @@ def task_health():
     if wiki_problem:
         h["wiki_problem"] = wiki_problem
     if _vector_enabled():
-        h["qdrant"] = _qdrant_up()
+        # Qdrant is probed only when it is the selected store: with addons.vector: sqlite
+        # there is no service to be down, and a "qdrant: false" would read as an outage.
+        if _vector_addon() == "qdrant":
+            h["qdrant"] = _qdrant_up()
+        else:
+            h["vector"] = engram_addons.vector_raw(cfg())
+        if _vector_blocked():
+            h["vector_problem"] = _vector_blocked()
     log(f"health: {json.dumps(h)}")
 
 def _graph_sync_limit() -> int:
@@ -541,6 +573,25 @@ def task_reconcile():
 def task_vector():
     if not _vector_enabled():
         return  # optional + off -> pure-markdown; nothing to do
+    blocked = _vector_blocked()
+    if blocked:
+        log("vector: %s" % blocked)
+        return None  # a permanent skip until the config is fixed, never a failure
+    if _vector_addon() == "sqlite":
+        # The embedded store has no service to probe, and only the Rust indexer writes it:
+        # the Python vector_sync.py is Qdrant-only, so there is no fallback to run.
+        rust_index = _rust("engram-index")
+        if not rust_index:
+            log("vector: addons.vector is sqlite but engram-index is not installed (%s); run "
+                "install.sh" % (ENGRAM_BIN / "rust" / "engram-index"))
+            return False
+        if not rust_embedding_supported():
+            log("vector: addons.vector is sqlite, whose indexer (engram-index) needs an "
+                "OpenAI-compatible embedding endpoint; the configured embedding provider "
+                "cannot be served — skipping (the Python indexer is Qdrant-only)")
+            return None
+        return _per_tenant("vector", lambda tenant, slug: _run(_scoped(
+            [str(rust_index), "--config", str(ENGRAM_CONFIG)], tenant, slug)) == 0)
     if not _qdrant_up():
         log("vector: Qdrant down — skipping insert")
         return False
@@ -593,12 +644,17 @@ def task_wiki():
         return None
     if not _vector_enabled() or not rust_embedding_supported():
         return None
+    blocked = _vector_blocked()
+    if blocked:
+        log("wiki: %s" % blocked)
+        return None
     rust_wiki = _rust("engram-wiki-index")
     if not rust_wiki:
         log("wiki: the wiki is on for %d tenant(s) but engram-wiki-index is not installed "
             "(%s); run install.sh" % (len(names), ENGRAM_BIN / "rust" / "engram-wiki-index"))
         return False
-    if not _qdrant_up():
+    # Only the Qdrant store is a service to probe; the embedded one is a file.
+    if _vector_addon() == "qdrant" and not _qdrant_up():
         log("wiki: Qdrant down — skipping")
         return False
     results = []
@@ -650,6 +706,49 @@ def task_backup():
     # inside a task (tick() rewrites it wholesale at the end of the tick).
     return _run([sys.executable, str(script), "backup",
                  "--check-every-days", str(check_every)], timeout=3600) == 0
+
+
+def task_sync():
+    """Push the memory stores to the git remote, when `addons.sync: git`.
+
+    The selection is engram_addons.sync_enabled (the Rust resolver's twin, pinned by a
+    shared fixture): off, or a value that is not a mode, is a PERMANENT skip (None,
+    stamped, nothing spawned, no directory made); an unrecognised value is logged once
+    per run. On, the work is `engram_sync.py push`, a child with its own per-git-command
+    timeouts, so a dead remote cannot hang the daemon; the 3600 s cap here is the
+    outer bound, as for backup.
+
+    Returns (tick() stamps anything but False): True for a clean push and for exit 4 (it
+    pushed; the secret scanner refused some files, which the child names, never their
+    values); False for anything else: exit 3 (the remote moved: needs a human, the child
+    says how), an unreachable remote, a missing script or a config that does not load. A
+    False is retried next tick and shows the unit as failed; nothing here raises.
+    """
+    try:
+        config = cfg()
+        if engram_addons.sync_mode(config) != "git":
+            problem = engram_addons.sync_problem(config)
+            if problem:
+                log("sync: %s" % problem)
+            return None
+        error = engram_addons.config_error(config)
+        if error:
+            # As task_graph: nothing Rust runs would honour this file.
+            log("sync: %s" % error)
+            return False
+        script = ENGRAM_BIN / "engram_sync.py"
+        if not script.is_file():
+            log("sync: addons.sync is git but engram_sync.py is not installed (%s); run install.sh" % script)
+            return False
+        rc = _run([sys.executable, str(script), "push"], timeout=3600)
+        if rc == SYNC_REFUSED:
+            log("sync: pushed, but the secret scanner refused file(s): `engram_sync.py status` lists them "
+                "(paths and line numbers, never the values)")
+            return True
+        return rc == 0
+    except Exception as error:
+        log("sync: failed: %s" % error)
+        return False
 
 
 def _generate_available() -> bool:
@@ -718,6 +817,12 @@ def task_curate():
     Uses the vector venv (qdrant-client) for the ANN clustering."""
     if not (cfg().get("auto_curate") or {}).get("enabled"):
         return
+    if _vector_enabled() and _vector_addon() != "qdrant":
+        # The near-duplicate finder is Qdrant's ANN search (memory_auto_curate.py); the
+        # embedded store has no Python reader, so say so rather than fail every week.
+        log("curate: auto-consolidation needs the Qdrant index and addons.vector is %s — "
+            "skipping (set addons.vector: qdrant to use it)" % engram_addons.vector_raw(cfg()))
+        return None
     if not _generate_available():
         log("curate: no generate backend — deferring auto-consolidation")
         return False
@@ -742,7 +847,8 @@ def task_approvals():
 # were append-only forever — daemon.log alone reached 13 MB, and the Telegram
 # gate re-reads all of pipeline.log on every activity check. Every writer opens
 # in append mode per write, so renaming a log away is safe: the next write
-# simply creates a fresh file. (llm_events.jsonl rotates itself.)
+# simply creates a fresh file. (llm_events.jsonl and observe/recall.jsonl rotate
+# themselves; this task only globs LOG_DIR/*.log.)
 LOG_ROTATE_DEFAULTS = {"max_mb": 8, "keep": 3}
 
 def rotate_log(path: Path, keep: int):
@@ -778,7 +884,7 @@ TASKS = {"health": task_health, "approvals": task_approvals, "harvest": task_har
          "graph": task_graph, "vector": task_vector, "wiki": task_wiki,
          "backup": task_backup, "maintenance": task_maintenance,
          "curate": task_curate, "export": task_export, "reconcile": task_reconcile,
-         "logs": task_logs}
+         "logs": task_logs, "sync": task_sync}
 
 
 def tick(force=None):

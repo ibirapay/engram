@@ -82,11 +82,11 @@ Every LLM/embedding call routes through one module so the same engine runs on an
 ## 4a. Add-ons and the graph seam
 An **add-on** is an optional piece of a build, named in one const registry
 (`crates/engram-addons`, a leaf crate with no engram dependencies). A row says what it is
-(`kind`: `graph`, `embed` or `wiki`), its canonical config name and legacy aliases, which Cargo
+(`kind`: `graph`, `embed`, `wiki` or `rerank`), its canonical config name and legacy aliases, which Cargo
 `feature` builds it, whether it is `compiled` in this binary, the `capabilities` it offers
 (`scope:slug`, `scope:tenant`, `fact_lookup`, `file_recall`, `native_write`, `writer_status`,
 `stats`, `neighbors`, `evidence`, and for graphiti `fact_search`, `entity_resolution`, `multi_hop`,
-`temporal`; for the wiki add-on `wiki_search`, `wiki_fetch`, `wiki_write`), its `services` and `install_deps`, and the `contract_version` of its
+`temporal`; for the wiki add-on `wiki_search`, `wiki_fetch`, `wiki_write`; for the rerank add-on `rerank`, `score_threshold`), its `services` and `install_deps`, and the `contract_version` of its
 out-of-process JSON contract (0 = none).
 Rows are always present, so an add-on that is not built in can still be listed and named in a
 hint. Two kinds of field depend on the build differently: `feature`, `services` and
@@ -102,20 +102,26 @@ add-on is a new row plus its code in the same PR, and the registry is closed at 
 | graph | `neo4j` | `native` | with the `neo4j` feature (off by default) |
 | graph | `graphiti` | `graphiti_compat` | with the `graphiti` feature (off by default) |
 | embed | `onnx` | | with the `embed-onnx` feature (on by default in `engram-app`) |
+| embed | `llama_cpp`, `ollama`, `fastembed` | `openai` (of `llama_cpp`) | always (descriptors only; one per `embed.provider`) |
 | wiki | `vault` | | always (`addons.wiki` switches it) |
-| vector | `qdrant` | | always (descriptor only) |
+| vector | `qdrant` | | always (the default) |
+| vector | `sqlite` | | always (`addons.vector` selects it; appended in 2.1) |
 | llm | `ollama`, `llama_cpp`, `claude`, `ccg` | | always (descriptors only) |
 | agent | `claude_code`, `codex`, `hermes`, `opencode` | | always (descriptors only) |
 
-`vector`, `llm` and `agent` are descriptors only: no trait, no Cargo feature, no
-capabilities, until a kind has a second implementation to dispatch between. `addons list`
-marks an llm row selected when `backend:` names it and the vector row when
-`vector_store.enabled` is true; agent rows have no selection (`null`).
+`llm` and `agent` are descriptors only: no trait, no Cargo feature, no capabilities, until a
+kind has a second implementation to dispatch between. `vector` got its second implementation in
+2.1 and with it a seam (section 4b): `addons.vector` picks `qdrant` (the default) or `sqlite`, both
+always built, neither with a capability. `addons list` marks an llm row selected when `backend:`
+names it, a vector row when it is the one `addons.vector` names and `vector_store.enabled` is
+true, and an embed provider row when `Config::embed_provider()` names it (`onnx` has no key);
+agent rows have no selection (`null`) but carry `connected` / `wiring`, a read-only look at each
+client's config files (`crates/engram-app/src/connected.rs`, CONFIG.md).
 
 - **Selection** is `ENGRAM_GRAPH_BACKEND` > `addons.graph` > `graph.backend` > `sqlite`,
   resolved by `Config::graph_selection` (never fails: an unknown name comes back as data).
   Python reads the same rule through `bin/engram_addons.py`; a shared fixture
-  (`tests/fixtures/addon_aliases.json`) keeps the two copies equal. See CONFIG.md.
+  (`tests/fixtures/addon_aliases.json`; `embed_providers.json` for the embed rows) keeps the two copies equal. See CONFIG.md.
 - **The graph seam** is three traits in `engram-graph` (`GraphRead`, `GraphWrite`,
   `WriterStatus`) that `SqliteGraph` and `Neo4jGraph` implement. Callers hold a `GraphClient`, a facade over
   a private enum, and get one with `GraphClient::connect(&config, config_path)`, the single
@@ -314,14 +320,46 @@ helper, `bin/engram_graph_query.py`, so the scoped reads have a single implement
   `$CLAUDE_MEMORY_SLUG`, else the slug derived from `HOME` (`_slug()`), so that environment chooses
   the store and tenant `/api/graph/stats` answers for; Atlas names stores explicitly.
 
-## 4b. The vector index (Qdrant) — OPTIONAL
+## 4b. The vector index (Qdrant or embedded SQLite) — OPTIONAL
 A second, independent index over the same `.md` store, for dense semantic search and
 fast (ANN) dedup. **Off by default**; enable with `./install.sh --vector`. With it
-disabled or Qdrant unreachable, engram falls back to pure markdown (the in-memory
+disabled or its store unreachable, engram falls back to pure markdown (the in-memory
 cosine duplicate finder + graph recall) — nothing breaks.
+
+**The seam (`engram-vector`).** Two traits split by corpus, both extending `VectorBackend`
+(identity and `ensure`, the dimension-checked create): `MemoryVectors` (`search`, `upsert`,
+`delete`, `is_current`, `files`, `count`; one point per memory file) and `WikiVectors`
+(`upsert_chunks`, `prune_chunks`, `wiki_documents`, `delete_document`, `search_chunks`; N chunks
+per document). They are declared with `-> impl Future + Send` and implemented with `async fn`,
+the way the graph's traits are: the backend set is closed and compiled in, so there is no
+`dyn` and no `async_trait`. `QdrantStore` is the reqwest client engram always had, behaviour
+unchanged; `SqliteStore` is the embedded one. Callers never name either: `VectorStore` is a
+holder over a private enum, built by `VectorStore::connect(config, config_path, tenant, corpus)`
+from `addons.vector`, which forwards every call to the trait method of whichever it holds. One
+holder addresses one tenant's one corpus, so the tenant boundary stays "name the collection (or
+the file), do not forget a filter". The legacy ops that only Qdrant has (`migrate_points`, for
+the 1.x tenancy migration) stay inherent on `QdrantStore`.
+
+**`SqliteStore`** is a brute-force cosine over f32 BLOBs, because engram stores are small
+(hundreds of memories; a vault of a few thousand chunks): vectors are stored L2-normalised
+little-endian, so a cosine is a dot product streamed straight out of the page cache with no
+decode, and the top hits are picked with a partial sort. There is no ANN index, no extension and
+no new dependency (the workspace already bundles `rusqlite`). One file per tenant and corpus
+(`index/vector-<collection>.db`, the collection name percent-encoded; `engram_paths::vector_db_path`
+and the Python twin `engram_addons.vector_db_name` are pinned equal by the shared fixture); WAL, a
+`schema_version` table (a newer file is refused untouched) and a `meta` table holding the corpus
+and the dimension. The store opens lazily: a read of a file that does not exist answers empty and
+creates nothing, the first write lays everything out. The guards are Qdrant's (dimension refusal
+until `--rebuild`, the embedding-space filter on every search, slug scope, the cosine floor, the
+caller's 64-hit score window), pinned by one conformance suite that runs the same scenarios
+against both stores (`crates/engram-vector/tests/conformance.rs`; the Qdrant half runs when
+`ENGRAM_TEST_QDRANT_URL` is set, as the Neo4j suite does for its server). The SQLite store has
+no Python reader, so the Python vector tooling is Qdrant-only and reports it (CONFIG.md, "Vector
+add-ons").
+
 - **Qdrant** (loopback, via `vector/docker-compose.yml`), driven natively by
-  `qdrant-client`. Embeddings route through `engram_llm.embed()` (768-dim), the *same*
-  space as the graph — so there is one embedding stack, not two.
+  `qdrant-client` on the Python side. Embeddings route through `engram_llm.embed()` (768-dim), the
+  *same* space as the graph — so there is one embedding stack, not two.
 - `vector_store.py` (`EngramVectorStore`) maps one `.md` → one point with a deterministic
   uuid5 id (re-insert upserts, never duplicates); payload carries `{file, name,
   description, type, slug, sha}` for filtered search/delete and staleness checks.
@@ -357,6 +395,34 @@ them into one ranking with **RRF** (`bin/memory_fusion.py`): each memory scores
   vector store or graph simply drops out of the fusion; keyword is effectively always there.
 - **Config**: `recall.hybrid` (`k_rrf`, `default_k`, per-ranker `weights`) +
   `recall.scope_to_slug` in `engram.yaml`.
+- **Reranking (optional, `addons.rerank`)**: RRF is rank-only, so it cannot say that nothing
+  is relevant. With the `rerank/llama_cpp` add-on selected, the fusion is sized for
+  `max(k, rerank.candidates)`, the top `candidates` fused memories are sent with the prompt to
+  a cross-encoder (`POST /v1/rerank`, `engram-models::rerank`; llama-server `--reranking`
+  serving bge-reranker-v2-m3 is the reference) and come back sorted by their relevance score
+  (`results[].rerank_score`); `rerank.min_score` can then drop the weak ones. The pipeline is
+  fuse -> rerank -> min_score -> the hook's cosine floor -> take `k` (`engram-hybrid`
+  `rerank.rs`; the hook takes `k` after the floor, via `recall_fast_pool`). The stage is
+  advisory: a timeout (its own deadline, also capped by what the prompt hook's
+  `inject.timeout_ms` has left after the legs), an HTTP error or a reply that does not score
+  every candidate keeps the fused order and records the reason in `legs.rerank`; with the
+  add-on off nothing in the output changes. The shadow floor log (`floor.jsonl`) carries each
+  item's `rerank_score` and whether it was injected, so the effect can be measured offline
+  (`tests/recall_eval/rerank_sim.py`).
+
+## 4c-bis. Recall telemetry (the `observe` add-ons)
+A recall that silently degrades (a vector leg timing out, a graph that was never built) still
+returns something, so it needs its own trace. The `observe` add-on kind (`addons.observe`, a set,
+default empty) adds two pieces. `log` has each recall measure itself (`Output::trace`: per-leg
+latency and hit counts; `observe::classify_leg` turns the free-text leg statuses into
+`ok|timeout|error|skipped|disabled` plus a closed reason) and the caller (the hook, `engram-mcp`,
+`GET /api/v1/recall`) append one content-free JSON line to `<log dir>/observe/recall.jsonl`:
+counts and closed words, never prompt or memory text, best effort and never failing the recall.
+`prometheus` serves `GET /metrics` on `engram-app` by reading that file back, because the hook
+and the MCP server are separate short-lived processes that no in-process counter could see.
+Atlas's **Recall health** page summarises the same file. Code: `crates/engram-hybrid/src/observe.rs`
+and `observe/metrics.rs`; selection: `Config::observe_selection`, mirrored by `bin/engram_addons.py`
+and pinned by `tests/fixtures/observe_cases.json`.
 
 ## 4d. The wiki corpus (Obsidian) — OPTIONAL
 
@@ -382,7 +448,8 @@ a 4,000-word runbook is simply not indexed.
   Chunking is heading-aware and every chunk carries its breadcrumb
   (`Page > Section > Subsection`) into the embedding, because a chunk is retrieved
   alone and needs to say what it is about.
-- Its own Qdrant collection per tenant (`engram_wiki__<tenant>`), never shared with
+- Its own Qdrant collection per tenant (`engram_wiki__<tenant>`; under `addons.vector: sqlite`
+  its own file, `index/vector-engram_wiki__<tenant>.db`), never shared with
   memories: a 40-chunk page would otherwise outvote every memory in one ranking,
   and the prompt hook injects from memory recall on every prompt.
 - Authority model: **vault-authoritative and rebuildable**, like Qdrant for
@@ -427,7 +494,8 @@ memory or wiki page.
 
 - Qdrant: a collection per tenant, named from the resolved tenant, so reaching
   another identity's vectors requires *naming* its collection rather than
-  forgetting a filter.
+  forgetting a filter. The SQLite vector store keeps the property physical: a file
+  per tenant and corpus, named from the same collection name.
 - The SQLite graph: `tenant` and `slug` columns on every table, in every query.
 - The markdown store is read off disk, where no database filter would help, so a
   slug belonging to another identity is refused rather than filtered.
@@ -454,13 +522,26 @@ hooks in `settings.json`. **Codex** gets the same recall through
 The isolation rule is unchanged: Codex can only ever land on a store some tenant
 claims, so the tenant still follows the store. See CONFIG.md → Codex CLI.
 
+## 4g. Store sync (`sync/git`) — OPTIONAL
+The stores are the source of truth; everything else is derived. `addons.sync: git` (off by default)
+adds an off-box, versioned copy of them: `bin/engram_sync.py` mirrors each owned store into a local
+working repo (`~/.claude/sync/repo`, `<tenant>/<slug>/<file>.md`), refuses every file the secret
+scanner flags (the gate `memory_stage_apply` uses; reported by path and line, never the value),
+commits when something changed and pushes. It never force-pushes: if the remote moved it stops before
+touching anything (exit 3) and leaves the choice to a human. `restore` writes one store, at any
+commit, into an empty directory, or into the live store only when that is empty or after an
+`engram_backup` backup. It sits beside the restic backup (encrypted, whole system, opaque) and the
+graphiti add-on's `export/` (a local derived copy of one graph group): sync is the readable, diffable
+history of the memories themselves, and the graph and vector indexes are rebuilt from it, not copied.
+The daemon runs it as the `sync` task (79200 s).
+
 ## 5. The daemon (24/7) — `daemon/engram-daemon.py`
 A supervisor that runs tasks on independent cadences (a due-check against
 `daemon_state.json` means one timer yields per-task intervals):
-`health` (backend + Qdrant when enabled, Neo4j under graphiti) · `graph` (the selected add-on's
+`health` (backend + Qdrant when it is the selected store, Neo4j under graphiti) · `graph` (the selected add-on's
 writer: `engram-native-graph-sync`, or `graph_sync.py --insert` under graphiti) ·
-`vector` (`vector_sync --insert`, when enabled) · `maintenance` (light pass + pipeline,
-gated) · `backup` · `curate` · `export` / `reconcile` (graphiti only: a silent permanent
+`vector` (`engram-index`, or `vector_sync --insert` on Qdrant without it; the embedded store takes `engram-index` only) · `maintenance` (light pass + pipeline,
+gated) · `backup` · `sync` (`addons.sync: git` only) · `curate` · `export` / `reconcile` (graphiti only: a silent permanent
 skip otherwise; `export` also needs `daemon.graphiti_export: true`) · `logs` (daily rotation of `~/.claude/logs/*.log`,
 `logs.max_mb`/`logs.keep`). Two shapes: **systemd** user timer (`--once`)
 or the **claude-only loop container** (`--loop`, `daemon/docker-compose.yml`).

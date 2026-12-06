@@ -9,6 +9,12 @@ unreachable engram falls back to pure markdown (the in-memory cosine duplicate f
 Embeddings reuse `engram_llm.embed()` (768-dim `nomic`, Ollama → fastembed fallback),
 so the vector space matches the graph's exactly — no second embedding stack.
 
+> **Qdrant only.** This directory is the Python tooling for the Qdrant store. With
+> `addons.vector: sqlite` (the embedded store, no Qdrant) none of it runs: `vector_sync.py`,
+> `vector_store.py` and the `engram-vector` MCP server report "Qdrant-only" and skip, and the
+> Rust indexers (`engram-index`, `engram-wiki-index`) fill the SQLite store. See CONFIG.md,
+> "Vector add-ons".
+
 ## Layout
 - `vector_config.py` — resolve `engram.yaml vector_store.*` (+ env) and build a lazy
   `QdrantClient`. Raises `VectorUnavailable` when off/unreachable so callers fall back.

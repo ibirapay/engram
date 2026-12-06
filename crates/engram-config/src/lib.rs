@@ -11,7 +11,8 @@
 mod secret;
 pub use secret::Secret;
 
-use engram_addons::{GraphAddon, WikiMode};
+pub use engram_addons::ObserveAddon;
+use engram_addons::{GraphAddon, RerankAddon, SyncMode, VectorAddon, WikiMode};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -68,6 +69,10 @@ pub struct Config {
     pub addons: Addons,
     #[serde(default)]
     pub recall: Recall,
+    /// The `rerank:` block: where the cross-encoder lives and how many candidates it
+    /// scores. Read only when `addons.rerank` selects an add-on; see [`Rerank`].
+    #[serde(default, skip_serializing_if = "Rerank::is_default")]
+    pub rerank: Rerank,
     /// The languages the stores under this config are written in.
     ///
     /// Declared, never detected: no part of recall looks at a prompt's language,
@@ -102,18 +107,36 @@ pub struct Config {
 /// [`Addons::unknown`]. That is what lets a config written by a later 2.x still load
 /// here, and is why this type has a hand-written `Deserialize` (a derive would drop
 /// the unknown names, and `deny_unknown_fields` would turn them into a failed load
-/// for recall, the hook and the MCP server). `addons.graph` stays strictly typed (a
-/// non-string does not load); `addons.wiki` is deliberately not.
+/// for recall, the hook and the MCP server). `addons.graph` and `addons.vector` stay
+/// strictly typed (a non-string does not load); `addons.wiki` is deliberately not.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Addons {
     /// `sqlite`, `neo4j` or `graphiti`; the legacy spellings `native` and
     /// `graphiti_compat` are accepted as aliases. Not checked at load time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<String>,
+    /// `qdrant` or `sqlite`: which store serves the vector leg when
+    /// `vector_store.enabled` is on. Absent means `qdrant`. Not checked at load time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<String>,
     /// `addons.wiki` as written, kept verbatim so a save round-trips it. `None` is
     /// absent or null. Any YAML value loads; [`Config::wiki_selection`] reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wiki: Option<serde_yaml::Value>,
+    /// `addons.rerank` as written, kept verbatim so a save round-trips it. Like the
+    /// wiki, any YAML value loads and [`Config::rerank_selection`] reads it: a name this
+    /// binary does not know leaves reranking off and is reported, never a failed load
+    /// (an unloadable config turns the whole prompt hook off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank: Option<serde_yaml::Value>,
+    /// `addons.observe` as written, kept verbatim so a save round-trips it. `None` is
+    /// absent or null. Any YAML value loads; [`Config::observe_selection`] reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observe: Option<serde_yaml::Value>,
+    /// `addons.sync` as written, kept verbatim so a save round-trips it. `None` is
+    /// absent or null. Any YAML value loads; [`Config::sync_selection`] reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<serde_yaml::Value>,
     /// Keys under `addons:` this binary does not know, sorted. Reported, never fatal.
     #[serde(skip)]
     pub unknown: Vec<String>,
@@ -122,7 +145,14 @@ pub struct Addons {
 impl Addons {
     /// True when the block holds nothing: absent, `{}` or null.
     pub fn is_empty(&self) -> bool {
-        self.graph.is_none() && self.wiki.is_none() && self.unknown.is_empty()
+        self.graph.is_none()
+            && self.wiki.is_none()
+            && self.rerank.is_none()
+            && self.observe.is_none()
+            && self.vector.is_none()
+            && self.wiki.is_none()
+            && self.sync.is_none()
+            && self.unknown.is_empty()
     }
 }
 
@@ -142,14 +172,40 @@ impl<'de> Deserialize<'de> for Addons {
             Some(serde_yaml::Value::String(value)) => Some(value),
             Some(_) => return Err(D::Error::custom("addons.graph must be a string")),
         };
+        // `vector` is typed like `graph`: null is unset, a non-string is a type error,
+        // and an unknown name loads and is reported by `vector_selection`.
+        let vector = match map.remove("vector") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(serde_yaml::Value::String(value)) => Some(value),
+            Some(_) => return Err(D::Error::custom("addons.vector must be a string")),
+        };
         // `wiki` takes any value: an unrecognised one is reported, never a load error.
         let wiki = match map.remove("wiki") {
             None | Some(serde_yaml::Value::Null) => None,
             Some(value) => Some(value),
         };
+        let rerank = match map.remove("rerank") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(value),
+        };
+        // `observe` takes any value too: a name this build does not know is reported
+        // and ignored, never a load error.
+        let observe = match map.remove("observe") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(value),
+        };
+        // `sync` likewise: any value loads, an unrecognised one is reported.
+        let sync = match map.remove("sync") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(value),
+        };
         Ok(Self {
             graph,
+            vector,
             wiki,
+            rerank,
+            observe,
+            sync,
             unknown: map.into_keys().collect(),
         })
     }
@@ -180,6 +236,38 @@ pub struct GraphSelection {
     pub source: GraphSource,
 }
 
+/// Where [`Config::vector_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorSource {
+    /// `addons.vector`, with a value.
+    Addons,
+    /// Absent, null or blank: nothing was said, so the store is Qdrant as before 2.1.
+    Default,
+}
+
+/// The vector add-on a config selects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorSelection {
+    /// `Err(raw)` is a name this binary does not know.
+    pub addon: Result<VectorAddon, String>,
+    /// The value as written, trimmed.
+    pub raw: String,
+    pub source: VectorSource,
+}
+
+impl VectorSelection {
+    /// Why this selection cannot be opened, or `None` when it can: the operator hint for
+    /// an unknown name, shared by recall, the indexers and `engram-app addons list`.
+    pub fn refusal(&self) -> Option<String> {
+        let Err(raw) = &self.addon else { return None };
+        Some(format!(
+            "unknown vector add-on '{raw}' (known: {}); set addons.vector: sqlite or \
+             addons.vector: qdrant. The vector leg is off until then",
+            VectorAddon::ALL.map(VectorAddon::name).join(", ")
+        ))
+    }
+}
+
 /// Where [`Config::wiki_selection`] found its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WikiSource {
@@ -200,6 +288,88 @@ pub struct WikiSelection {
     /// otherwise the trimmed text, a number as text, or `(a list)` / `(a mapping)`.
     pub raw: String,
     pub source: WikiSource,
+}
+
+/// Where [`Config::rerank_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RerankSource {
+    /// `addons.rerank`, with a value.
+    Addons,
+    /// Absent, null or a blank string: nothing was said.
+    Default,
+}
+
+/// What `addons.rerank` says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RerankSelection {
+    /// `Err(raw)` is a value that names no rerank add-on.
+    pub addon: Result<RerankAddon, String>,
+    /// The canonical word whenever the value is recognised (YAML `false` is `none`),
+    /// otherwise the trimmed text, a number as text, or `(a list)` / `(a mapping)`.
+    pub raw: String,
+    pub source: RerankSource,
+}
+
+/// Whether recall reranks, resolved from `addons.rerank` and the `rerank:` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RerankState {
+    /// `none`: recall is exactly what it was.
+    Off,
+    /// An add-on is selected and has a URL.
+    On,
+    /// Selected, but it cannot run; the text says why. Recall is not reranked and
+    /// reports the text in `legs.rerank`.
+    Broken(String),
+}
+
+/// What `addons.observe` says: which observe add-ons are on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObserveSelection {
+    /// The add-ons that are on, in registry order, without duplicates.
+    pub enabled: Vec<ObserveAddon>,
+    /// Entries that are not an observe add-on, as written (trimmed; a non-string entry
+    /// as its text, `(a mapping)` and the like). Ignored, and reported by
+    /// [`Config::observe_problem`].
+    pub unknown: Vec<String>,
+    /// `addons.observe` had a value (anything but absent, null or blank).
+    pub source: ObserveSource,
+}
+
+impl ObserveSelection {
+    pub fn has(&self, addon: ObserveAddon) -> bool {
+        self.enabled.contains(&addon)
+    }
+}
+
+/// Where [`Config::observe_selection`] found its answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObserveSource {
+    /// `addons.observe`, with a value.
+    Addons,
+    /// Absent, null or a blank string: nothing was said, and nothing is on.
+    #[default]
+    Default,
+}
+
+/// Where [`Config::sync_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncSource {
+    /// `addons.sync`, with a value.
+    Addons,
+    /// Absent, null or a blank string: nothing was said, so sync is off.
+    Default,
+}
+
+/// What `addons.sync` says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncSelection {
+    /// `Err(raw)` is a value that is not a mode.
+    pub mode: Result<SyncMode, String>,
+    /// The canonical word (`none`, `git`) whenever the value is recognised, so every
+    /// reader prints the same text whichever YAML parser read the file; otherwise the
+    /// trimmed text, a number as text, `true`, or `(a list)` / `(a mapping)`.
+    pub raw: String,
+    pub source: SyncSource,
 }
 
 /// One agent identity: which memory stores it owns, and which vault it reads.
@@ -316,6 +486,12 @@ pub struct VectorRecall {
     /// nothing reads it in any leg.
     #[serde(default)]
     pub threshold: f64,
+    /// Minimum cosine for a wiki chunk, sent to Qdrant as `score_threshold`. Unset
+    /// (the default) sends none, which is the historical behaviour: `threshold`
+    /// above never applied to the wiki. A set value is honoured as written, `0`
+    /// included; a value that is not finite (`.nan`, `.inf`) counts as unset.
+    #[serde(default)]
+    pub wiki_threshold: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -377,6 +553,38 @@ pub struct Recall {
     /// recall. Off by default: the add-on's documented contract is Graphiti's order.
     #[serde(default)]
     pub graphiti_fuse: bool,
+    /// With the Graphiti add-on, how the files of a recall are ordered: `count` (the
+    /// default, the pre-2.1 order) ranks a file by how many facts name it; `best` by
+    /// its best (lowest) edge rank, ties by fact count. A string, read through
+    /// [`Recall::graphiti_file_rank_best`]: an unknown word means `count` instead of
+    /// a failed load (an unloadable config turns the hook off).
+    #[serde(default)]
+    pub graphiti_file_rank: String,
+    /// `recall.vector`: how the vector leg phrases its query.
+    #[serde(default)]
+    pub vector: RecallVector,
+    /// At most this many chunks of one wiki page in a `wiki_search` answer; the
+    /// answer is backfilled from deeper candidates so it still has `k` hits when the
+    /// vault allows. `0` (the default) = no cap.
+    #[serde(default)]
+    pub wiki_max_chunks_per_page: usize,
+}
+
+/// `recall.vector`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct RecallVector {
+    /// The longest query (in characters) the vector leg sends to the embedder; the
+    /// keyword leg always sees the whole prompt. `0` (the default) = no cap. A longer
+    /// query is cut at a word boundary (see [`Config::embed_query_text`]).
+    #[serde(default)]
+    pub max_query_chars: usize,
+}
+
+impl Recall {
+    /// Whether `recall.graphiti_file_rank` asks for the best-edge-rank order.
+    pub fn graphiti_file_rank_best(&self) -> bool {
+        self.graphiti_file_rank.trim() == "best"
+    }
 }
 
 impl Default for Recall {
@@ -387,6 +595,9 @@ impl Default for Recall {
             hybrid: Hybrid::default(),
             inject: Inject::default(),
             graphiti_fuse: false,
+            graphiti_file_rank: String::new(),
+            vector: RecallVector::default(),
+            wiki_max_chunks_per_page: 0,
         }
     }
 }
@@ -453,6 +664,112 @@ impl Inject {
             (floor, mode)
         })
     }
+}
+
+/// `rerank:` — the cross-encoder behind `addons.rerank: llama_cpp`.
+///
+/// Every key has a default that keeps today's behaviour (nothing is reranked until
+/// `addons.rerank` selects an add-on), and the numeric ones are read through the
+/// accessors, which turn a nonsense value (`0`, a NaN) into the default rather than a
+/// reranker that scores nothing.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Rerank {
+    /// The rerank server: its base URL (`http://host:8082`, `.../v1`) or the full
+    /// `.../v1/rerank` endpoint. Empty (the default) means none.
+    #[serde(default)]
+    pub url: String,
+    /// The model name sent in the request (`bge-reranker-v2-m3`). Servers that serve
+    /// one model ignore it (llama-server); hosted ones need it. Omitted when empty.
+    #[serde(default)]
+    pub model: String,
+    /// Sent as `Authorization: Bearer` when set.
+    #[serde(default)]
+    pub api_key: Secret,
+    /// How many of the fused results are reranked. Default 12.
+    #[serde(default = "default_rerank_candidates")]
+    pub candidates: usize,
+    /// The rerank call's own deadline, in milliseconds. In the prompt hook it is also
+    /// capped by what is left of `recall.inject.timeout_ms`. Default 800.
+    #[serde(default = "default_rerank_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Drop reranked candidates scoring below this. Unset (the default) drops
+    /// nothing. The scale is the server's own: llama-server returns raw logits
+    /// (negative for an unrelated pair), Jina-style servers 0..1.
+    #[serde(default)]
+    pub min_score: Option<f64>,
+    /// The cap on each candidate's text, in characters. The text is what the vector
+    /// indexer embeds (name, description and the start of the body). Default 1800.
+    #[serde(default = "default_rerank_doc_chars")]
+    pub doc_chars: usize,
+}
+
+impl Default for Rerank {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            model: String::new(),
+            api_key: Secret::default(),
+            candidates: default_rerank_candidates(),
+            timeout_ms: default_rerank_timeout_ms(),
+            min_score: None,
+            doc_chars: default_rerank_doc_chars(),
+        }
+    }
+}
+
+/// Most candidates one call may carry: more costs latency the hook cannot afford.
+pub const RERANK_MAX_CANDIDATES: usize = 50;
+/// The shortest candidate text worth scoring.
+pub const RERANK_MIN_DOC_CHARS: usize = 200;
+
+impl Rerank {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `candidates`, 1 to [`RERANK_MAX_CANDIDATES`]; `0` is the default.
+    pub fn candidates(&self) -> usize {
+        match self.candidates {
+            0 => default_rerank_candidates(),
+            count => count.min(RERANK_MAX_CANDIDATES),
+        }
+    }
+
+    /// `timeout_ms` as a duration; `0` is the default.
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(match self.timeout_ms {
+            0 => default_rerank_timeout_ms(),
+            ms => ms,
+        })
+    }
+
+    /// `doc_chars`, at least [`RERANK_MIN_DOC_CHARS`]; `0` is the default.
+    pub fn doc_chars(&self) -> usize {
+        match self.doc_chars {
+            0 => default_rerank_doc_chars(),
+            chars => chars.max(RERANK_MIN_DOC_CHARS),
+        }
+    }
+
+    /// `min_score` when it is a number (a YAML `.nan` is no threshold).
+    pub fn min_score(&self) -> Option<f64> {
+        self.min_score.filter(|score| score.is_finite())
+    }
+
+    /// The configured URL, trimmed.
+    pub fn endpoint_url(&self) -> &str {
+        self.url.trim()
+    }
+}
+
+fn default_rerank_candidates() -> usize {
+    12
+}
+fn default_rerank_timeout_ms() -> u64 {
+    800
+}
+fn default_rerank_doc_chars() -> usize {
+    1800
 }
 
 fn default_true() -> bool {
@@ -752,6 +1069,33 @@ impl Config {
         }
     }
 
+    /// The vector add-on this install selects: `addons.vector` (non-empty after
+    /// trimming), else `qdrant`. Pure and never fails: an unknown name comes back as
+    /// `addon: Err(raw)`, with the hint in [`VectorSelection::refusal`].
+    ///
+    /// This picks the STORE; whether there is a vector leg at all is still
+    /// `vector_store.enabled`. There is no environment override.
+    pub fn vector_selection(&self) -> VectorSelection {
+        let written = self
+            .addons
+            .vector
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty());
+        let (raw, source) = match written {
+            Some(raw) => (raw.to_string(), VectorSource::Addons),
+            None => (
+                VectorAddon::DEFAULT.name().to_string(),
+                VectorSource::Default,
+            ),
+        };
+        VectorSelection {
+            addon: VectorAddon::parse(&raw).ok_or_else(|| raw.clone()),
+            raw,
+            source,
+        }
+    }
+
     /// What `addons.wiki` selects. Pure and never fails: a value that is not a mode
     /// comes back as `mode: Err(raw)` and the wiki is off everywhere.
     ///
@@ -795,6 +1139,165 @@ impl Config {
         }
     }
 
+    /// What `addons.observe` selects. Pure and never fails.
+    ///
+    /// The value is a SET of add-on names, and the default is the empty set (today's
+    /// behaviour: no telemetry, no `/metrics`). Spellings: a YAML list
+    /// (`[log, prometheus]`), one name or a comma-separated string (`log,prometheus`),
+    /// and for none: absent, null, `[]`, a blank string, `false`, or one of
+    /// [`engram_addons::observe::NONE_WORD`]. A name that is not an observe add-on
+    /// (including `true`, a number or a mapping) is listed in `unknown` and ignored;
+    /// the names beside it still apply.
+    pub fn observe_selection(&self) -> ObserveSelection {
+        use serde_yaml::Value;
+        // PyYAML reads `yes` / `off` as booleans; both parsers report them so.
+        let describe_str = |text: &str| -> String {
+            match engram_addons::observe::yaml11_bool(text) {
+                Some(flag) => flag.to_string(),
+                None => text.trim().to_string(),
+            }
+        };
+        let describe = |value: &Value| -> String {
+            match value {
+                Value::String(text) => describe_str(text),
+                Value::Bool(flag) => flag.to_string(),
+                Value::Number(number) => number.to_string(),
+                Value::Null => "null".to_string(),
+                Value::Sequence(_) => "(a list)".to_string(),
+                Value::Mapping(_) => "(a mapping)".to_string(),
+                Value::Tagged(_) => "(a tagged value)".to_string(),
+            }
+        };
+        let mut entries: Vec<String> = Vec::new();
+        let source = match &self.addons.observe {
+            None | Some(Value::Null) => return ObserveSelection::default(),
+            Some(Value::Bool(false)) => ObserveSource::Addons,
+            Some(Value::String(text)) if text.trim().is_empty() => {
+                return ObserveSelection::default();
+            }
+            Some(Value::String(text)) => {
+                let nothing = text.trim() == engram_addons::observe::NONE_WORD
+                    || engram_addons::observe::yaml11_bool(text) == Some(false);
+                if !nothing {
+                    entries.extend(
+                        text.split(',')
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(describe_str),
+                    );
+                }
+                ObserveSource::Addons
+            }
+            Some(Value::Sequence(items)) => {
+                entries.extend(items.iter().map(describe));
+                ObserveSource::Addons
+            }
+            Some(other) => {
+                entries.push(describe(other));
+                ObserveSource::Addons
+            }
+        };
+        let mut selection = ObserveSelection {
+            source,
+            ..ObserveSelection::default()
+        };
+        for entry in entries {
+            match ObserveAddon::parse(&entry) {
+                Some(addon) => {
+                    if !selection.enabled.contains(&addon) {
+                        selection.enabled.push(addon);
+                    }
+                }
+                None if !selection.unknown.contains(&entry) => selection.unknown.push(entry),
+                None => {}
+            }
+        }
+        selection
+            .enabled
+            .sort_by_key(|addon| ObserveAddon::ALL.iter().position(|each| each == addon));
+        selection
+    }
+
+    /// Why `addons.observe` does not do what it asks, or `None`: a name that is not an
+    /// observe add-on, or `prometheus` without `log` (the metrics are derived from the
+    /// log, so there would be nothing to report). The texts are the Python twin's, byte
+    /// for byte (`tests/fixtures/observe_cases.json`).
+    pub fn observe_problem(&self) -> Option<String> {
+        let selection = self.observe_selection();
+        if !selection.unknown.is_empty() {
+            let names: Vec<String> = selection
+                .unknown
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect();
+            return Some(format!(
+                "addons.observe: unrecognised {} (use log, prometheus, or none); {} ignored",
+                names.join(", "),
+                if names.len() == 1 {
+                    "it is"
+                } else {
+                    "they are"
+                }
+            ));
+        }
+        (selection.has(ObserveAddon::Prometheus) && !selection.has(ObserveAddon::Log)).then(|| {
+            "addons.observe has prometheus without log: /metrics is derived from the recall \
+             log, so it has nothing to report"
+                .to_string()
+        })
+    }
+
+    /// What `addons.sync` selects. Pure and never fails: a value that is not a mode
+    /// comes back as `mode: Err(raw)` and sync is off. A boolean `false` is `none`; a
+    /// boolean `true` is not a mode (`git` is the only way to turn it on). Absent, null
+    /// and a blank string are the default, `none`. The block's other keys (`remote`,
+    /// ...) are read by `bin/engram_sync.py`, not here.
+    pub fn sync_selection(&self) -> SyncSelection {
+        use serde_yaml::Value;
+        let known = |mode: SyncMode| SyncSelection {
+            mode: Ok(mode),
+            raw: mode.name().to_string(),
+            source: SyncSource::Addons,
+        };
+        let unknown = |raw: String| SyncSelection {
+            mode: Err(raw.clone()),
+            raw,
+            source: SyncSource::Addons,
+        };
+        let default = || SyncSelection {
+            mode: Ok(SyncMode::DEFAULT),
+            raw: SyncMode::DEFAULT.name().to_string(),
+            source: SyncSource::Default,
+        };
+        match &self.addons.sync {
+            None | Some(Value::Null) => default(),
+            Some(Value::Bool(false)) => known(SyncMode::None),
+            Some(Value::Bool(true)) => unknown("true".to_string()),
+            Some(Value::String(text)) if text.trim().is_empty() => default(),
+            Some(Value::String(text)) => match SyncMode::parse(text) {
+                Some(mode) => known(mode),
+                None => unknown(SyncMode::unknown_text(text)),
+            },
+            Some(Value::Number(number)) => unknown(number.to_string()),
+            Some(Value::Sequence(_)) => unknown("(a list)".to_string()),
+            Some(Value::Mapping(_)) => unknown("(a mapping)".to_string()),
+            Some(Value::Tagged(_)) => unknown("(a tagged value)".to_string()),
+        }
+    }
+
+    /// Why sync cannot do what `addons.sync` asks, or `None`: a value that is not a
+    /// mode. The text is pinned by the shared fixture (`sync_cases`) and is the Python
+    /// twin's, byte for byte.
+    pub fn sync_problem(&self) -> Option<String> {
+        match self.sync_selection().mode {
+            Err(raw) => Some(format!(
+                "addons.sync: unrecognised value '{raw}' (use none or git); \
+                 sync is off until it is fixed"
+            )),
+            Ok(_) => None,
+        }
+    }
+
     /// The tenants the wiki is on for, in name order: the mode is not off AND the
     /// tenant declares a non-blank `vault:`. Empty on an untenanted install and for a
     /// value that is not a mode. An existing but empty vault directory counts.
@@ -835,6 +1338,72 @@ impl Config {
         }
     }
 
+    /// What `addons.rerank` selects. Pure and never fails: a value that names no add-on
+    /// comes back as `addon: Err(raw)` and reranking is off.
+    ///
+    /// A string is trimmed and read exactly (`none`, `llama_cpp`); YAML `false` is
+    /// `none`; absent, null and a blank string are the default, `none`.
+    pub fn rerank_selection(&self) -> RerankSelection {
+        use serde_yaml::Value;
+        let known = |addon: RerankAddon| RerankSelection {
+            addon: Ok(addon),
+            raw: addon.name().to_string(),
+            source: RerankSource::Addons,
+        };
+        let unknown = |raw: String| RerankSelection {
+            addon: Err(raw.clone()),
+            raw,
+            source: RerankSource::Addons,
+        };
+        let default = || RerankSelection {
+            addon: Ok(RerankAddon::DEFAULT),
+            raw: RerankAddon::DEFAULT.name().to_string(),
+            source: RerankSource::Default,
+        };
+        match &self.addons.rerank {
+            None | Some(Value::Null) => default(),
+            Some(Value::Bool(false)) => known(RerankAddon::None),
+            Some(Value::Bool(true)) => unknown("true".to_string()),
+            Some(Value::String(text)) if text.trim().is_empty() => default(),
+            Some(Value::String(text)) => match RerankAddon::parse(text) {
+                Some(addon) => known(addon),
+                None => unknown(text.trim().to_string()),
+            },
+            Some(Value::Number(number)) => unknown(number.to_string()),
+            Some(Value::Sequence(_)) => unknown("(a list)".to_string()),
+            Some(Value::Mapping(_)) => unknown("(a mapping)".to_string()),
+            Some(Value::Tagged(_)) => unknown("(a tagged value)".to_string()),
+        }
+    }
+
+    /// Why `addons.rerank` cannot do what it asks, or `None`: a name no add-on has, or
+    /// `llama_cpp` with no `rerank.url`. The texts are pinned by the shared fixture
+    /// (`tests/fixtures/addon_rerank.json`) and are the Python twin's, byte for byte.
+    pub fn rerank_problem(&self) -> Option<String> {
+        match self.rerank_selection().addon {
+            Err(raw) => Some(format!(
+                "addons.rerank: unknown rerank add-on '{raw}' (known: {}); \
+                 reranking is off until it is fixed",
+                RerankAddon::ALL.map(RerankAddon::name).join(", ")
+            )),
+            Ok(RerankAddon::LlamaCpp) if self.rerank.endpoint_url().is_empty() => Some(
+                "addons.rerank is llama_cpp but rerank.url is not set; reranking is off \
+                 until it is"
+                    .to_string(),
+            ),
+            Ok(_) => None,
+        }
+    }
+
+    /// Whether recall reranks: [`RerankState::On`] only for a selected add-on with a URL.
+    pub fn rerank_state(&self) -> RerankState {
+        match (self.rerank_selection().addon, self.rerank_problem()) {
+            (_, Some(problem)) => RerankState::Broken(problem),
+            (Ok(RerankAddon::LlamaCpp), None) => RerankState::On,
+            _ => RerankState::Off,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.embed.dim == 0 {
             return Err(ConfigError::Invalid(
@@ -849,6 +1418,9 @@ impl Config {
         }
         if !self.vector_store.url.is_empty() {
             endpoint(&self.vector_store.url, "vector_store.url")?;
+        }
+        if !self.rerank.endpoint_url().is_empty() {
+            endpoint(self.rerank.endpoint_url(), "rerank.url")?;
         }
         // `embed_endpoint()` documents a fallback to `llama_cpp.url`, so require
         // the *effective* endpoint rather than `embed.url` specifically —
@@ -1199,6 +1771,14 @@ impl Config {
         format!("{}{}", self.embed.query_prefix, text)
     }
 
+    /// The text the vector leg sends to the embedder for `query`: the query prefix,
+    /// then the query cut to `recall.vector.max_query_chars` ([`truncate_query`]).
+    /// The prefix is not counted against the cap. Use this for recall's embedding
+    /// only; the keyword leg and the logs keep the whole prompt.
+    pub fn embed_query_text(&self, query: &str) -> String {
+        self.query_text(truncate_query(query, self.recall.vector.max_query_chars))
+    }
+
     pub fn profiles(&self) -> Vec<ModelProfile> {
         let generation = ModelProfile {
             role: "reasoning",
@@ -1215,6 +1795,35 @@ impl Config {
             expected_dimension: Some(self.embed.dim),
         };
         vec![generation, embedding]
+    }
+}
+
+/// `text` cut to at most `max_chars` characters, on a word boundary when the cut would
+/// split a word, and never inside a UTF-8 sequence (the cut is counted in `char`s).
+/// The head is kept: a prompt states its request first. `0`, or a text that already
+/// fits, comes back whole. Trailing whitespace is trimmed from a cut text. When the
+/// first `max_chars` characters hold no whitespace at all (one long token), the cut
+/// is made at `max_chars` exactly.
+pub fn truncate_query(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return text;
+    }
+    let Some((cut, _)) = text.char_indices().nth(max_chars) else {
+        return text; // at most `max_chars` characters
+    };
+    let head = &text[..cut];
+    // Cutting exactly before whitespace already ends on a word.
+    let on_boundary = text[cut..].chars().next().is_some_and(char::is_whitespace);
+    let kept = if on_boundary {
+        head
+    } else {
+        head.rfind(char::is_whitespace)
+            .map_or(head, |space| &head[..space])
+    };
+    // A text that starts with a long token after blanks must not become empty.
+    match kept.trim_end() {
+        "" => head,
+        kept => kept,
     }
 }
 
@@ -1632,6 +2241,67 @@ mod tests {
         }
     }
 
+    /// `addons.observe` is a set of names; the rows are the ones tests/test_observe_config.py
+    /// reads against `engram_addons.py`.
+    #[test]
+    fn observe_cases_match_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/observe_cases.json"))
+                .unwrap();
+        let strings = |value: &serde_json::Value| -> Vec<String> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.as_str().unwrap().to_string())
+                .collect()
+        };
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.observe_selection();
+            let enabled: Vec<String> = selection
+                .enabled
+                .iter()
+                .map(|addon| addon.name().to_string())
+                .collect();
+            assert_eq!(enabled, strings(&case["expected_enabled"]), "{name}");
+            assert_eq!(
+                selection.unknown,
+                strings(&case["expected_unknown"]),
+                "{name}"
+            );
+            let source = match selection.source {
+                ObserveSource::Addons => "addons",
+                ObserveSource::Default => "default",
+            };
+            assert_eq!(source, case["expected_source"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                config.observe_problem().as_deref(),
+                case["expected_problem"].as_str(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Off unless asked, and asking never makes a config unloadable.
+    #[test]
+    fn observe_defaults_to_nothing_and_round_trips() {
+        let config = from_yaml("backend: ollama\n");
+        assert_eq!(config.observe_selection(), ObserveSelection::default());
+        assert!(!config.observe_selection().has(ObserveAddon::Log));
+        assert_eq!(config.observe_problem(), None);
+        let config = from_yaml("backend: ollama\naddons: {observe: [log, prometheus]}\n");
+        assert!(!config.addons.is_empty());
+        assert!(config.addons.unknown.is_empty(), "observe is a known key");
+        let rendered = serde_yaml::to_string(&config).unwrap();
+        assert!(rendered.contains("observe"), "{rendered}");
+        let again: Config = serde_yaml::from_str(&rendered).unwrap();
+        assert_eq!(again.observe_selection(), config.observe_selection());
+    }
+
     /// The word table, the problem texts and the per-tenant result are pinned by the
     /// rows tests/test_addons_config.py reads against `engram_addons.py`.
     #[test]
@@ -1674,6 +2344,204 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    fn rerank_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../tests/fixtures/addon_rerank.json")).unwrap()
+    }
+
+    #[test]
+    fn rerank_cases_match_the_shared_fixture() {
+        let fixture = rerank_fixture();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 15, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.rerank_selection();
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                selection.addon.as_ref().ok().map(|addon| addon.name()),
+                case["expected_addon"].as_str(),
+                "{name}"
+            );
+            if let Err(raw) = &selection.addon {
+                assert_eq!(raw, &selection.raw, "{name}");
+            }
+            assert_eq!(
+                match selection.source {
+                    RerankSource::Addons => "addons",
+                    RerankSource::Default => "default",
+                },
+                case["expected_source"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                config.rerank_problem().as_deref(),
+                case["expected_problem"].as_str(),
+                "{name}"
+            );
+            // the state is the problem or the selection, nothing else
+            match (config.rerank_problem(), selection.addon) {
+                (Some(problem), _) => {
+                    assert_eq!(
+                        config.rerank_state(),
+                        RerankState::Broken(problem),
+                        "{name}"
+                    )
+                }
+                (None, Ok(RerankAddon::LlamaCpp)) => {
+                    assert_eq!(config.rerank_state(), RerankState::On, "{name}")
+                }
+                (None, _) => assert_eq!(config.rerank_state(), RerankState::Off, "{name}"),
+            }
+        }
+    }
+
+    /// Nothing changes for a config that never mentions reranking, and an `addons:`
+    /// block that does is kept as written when the config is saved.
+    #[test]
+    fn rerank_defaults_keep_todays_behaviour_and_round_trip() {
+        let config = from_yaml("backend: ollama\n");
+        assert_eq!(config.rerank_state(), RerankState::Off);
+        assert!(config.rerank.is_default());
+        assert_eq!(config.rerank.candidates(), 12);
+        assert_eq!(
+            config.rerank.timeout(),
+            std::time::Duration::from_millis(800)
+        );
+        assert_eq!(config.rerank.doc_chars(), 1800);
+        assert_eq!(config.rerank.min_score(), None);
+        // defaults are not written back out: a save leaves the file as it was
+        let saved = serde_yaml::to_string(&config).unwrap();
+        assert!(!saved.contains("rerank"), "{saved}");
+        assert!(config.addons.is_empty());
+
+        let config = from_yaml(
+            "backend: ollama\naddons: {rerank: llama_cpp}\n\
+             rerank: {url: 'http://127.0.0.1:8082', model: m, candidates: 8, timeout_ms: 300, \
+             min_score: -2.5, doc_chars: 900, api_key: sekrit}\n",
+        );
+        assert_eq!(config.rerank_state(), RerankState::On);
+        assert_eq!(config.rerank.candidates(), 8);
+        assert_eq!(
+            config.rerank.timeout(),
+            std::time::Duration::from_millis(300)
+        );
+        assert_eq!(config.rerank.doc_chars(), 900);
+        assert_eq!(config.rerank.min_score(), Some(-2.5));
+        let saved = serde_yaml::to_string(&config).unwrap();
+        assert!(saved.contains("rerank: llama_cpp"), "{saved}");
+        assert!(saved.contains("min_score: -2.5"), "{saved}");
+        assert!(!saved.contains("sekrit"), "the api key never serialises");
+        assert!(!format!("{:?}", config.rerank).contains("sekrit"));
+    }
+
+    /// A nonsense number is the default or the nearest sane value, never a reranker
+    /// that scores nothing; a bad URL is a load error like every other endpoint.
+    #[test]
+    fn rerank_numbers_are_clamped_and_the_url_is_validated() {
+        let config =
+            from_yaml("rerank: {candidates: 0, timeout_ms: 0, doc_chars: 0, min_score: .nan}\n");
+        assert_eq!(config.rerank.candidates(), 12);
+        assert_eq!(
+            config.rerank.timeout(),
+            std::time::Duration::from_millis(800)
+        );
+        assert_eq!(config.rerank.doc_chars(), 1800);
+        assert_eq!(config.rerank.min_score(), None);
+        let config = from_yaml("rerank: {candidates: 5000, doc_chars: 5}\n");
+        assert_eq!(config.rerank.candidates(), RERANK_MAX_CANDIDATES);
+        assert_eq!(config.rerank.doc_chars(), RERANK_MIN_DOC_CHARS);
+
+        for bad in ["not a url", "ftp://host/x", "http://user:pw@host:1"] {
+            let config: Config =
+                serde_yaml::from_str(&format!("rerank: {{url: '{bad}'}}\n")).unwrap();
+            assert!(config.validate().is_err(), "{bad}");
+        }
+        // the reranker's own url may be a bare host:port: no /v1 is required here
+        from_yaml("rerank: {url: 'http://127.0.0.1:8082'}\n");
+    }
+
+    /// An `addons.rerank` of any shape loads: the config is never unloadable for it.
+    #[test]
+    fn any_addons_rerank_value_loads() {
+        for value in ["3", "[a, b]", "{a: b}", "1.5", "true", "''", "~", "bogus"] {
+            let config = from_yaml(&format!("addons: {{rerank: {value}}}\n"));
+            assert!(matches!(
+                config.rerank_state(),
+                RerankState::Off | RerankState::Broken(_)
+            ));
+        }
+        let config = from_yaml("addons: {rerank: bogus, future_key: 1}\n");
+        assert_eq!(config.addons.unknown, ["future_key"]);
+    }
+
+    /// `addons.sync` is read from the same rows tests/test_addons_config.py reads against
+    /// `engram_addons.py`.
+    #[test]
+    fn sync_cases_match_the_shared_fixture() {
+        let fixture = alias_fixture();
+        let cases = fixture["sync_cases"].as_array().unwrap();
+        assert!(cases.len() >= 15, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.sync_selection();
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                selection.mode.as_ref().ok().map(|mode| mode.name()),
+                case["expected_mode"].as_str(),
+                "{name}"
+            );
+            if let Err(raw) = &selection.mode {
+                assert_eq!(raw, &selection.raw, "{name}");
+            }
+            let source = match selection.source {
+                SyncSource::Addons => "addons",
+                SyncSource::Default => "default",
+            };
+            assert_eq!(source, case["expected_source"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                config.sync_problem().as_deref(),
+                case["expected_problem"].as_str(),
+                "{name}"
+            );
+            // never a load error, never an unknown key
+            assert!(config.addons.unknown.is_empty(), "{name}");
+        }
+    }
+
+    /// The value is kept as written (a save round-trips it), and an absent or null
+    /// key adds nothing to the rendered config.
+    #[test]
+    fn the_sync_value_round_trips_as_written() {
+        for yaml in [
+            "addons: {sync: git}\n",
+            "addons: {sync: none}\n",
+            "addons: {sync: off}\n",
+            "addons: {sync: false}\n",
+            "addons: {sync: [a]}\n",
+            "addons: {graph: sqlite, wiki: auto, sync: git}\n",
+        ] {
+            let config = from_yaml(&format!("backend: ollama\n{yaml}"));
+            assert!(config.addons.sync.is_some(), "{yaml}");
+            assert!(!config.addons.is_empty(), "{yaml}");
+            let rendered = serde_yaml::to_string(&config).unwrap();
+            let again: Config = serde_yaml::from_str(&rendered).unwrap();
+            assert_eq!(again.addons, config.addons, "{yaml}");
+        }
+        let absent = from_yaml("backend: ollama\naddons: {sync: null}\n");
+        assert_eq!(absent.addons.sync, None);
+        assert!(absent.addons.is_empty());
     }
 
     /// Unknown never fails the load: the config loads, the wiki is off everywhere
@@ -1797,6 +2665,82 @@ mod tests {
                 .and_then(|config| config.validate().map_err(|e| e.to_string()));
             assert!(loaded.is_err(), "{name}: {yaml:?} must not load");
         }
+    }
+
+    /// `addons.vector` is typed like `addons.graph`, and an unknown name loads.
+    #[test]
+    fn the_shared_vector_cases_select_and_the_unloadable_ones_do_not_load() {
+        let fixture = alias_fixture();
+        let cases = fixture["vector_selection_cases"].as_array().unwrap();
+        assert!(cases.len() >= 8);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.vector_selection();
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                selection.addon.as_ref().ok().map(|addon| addon.name()),
+                case["expected_addon"].as_str(),
+                "{name}"
+            );
+            let source = match selection.source {
+                VectorSource::Addons => "addons",
+                VectorSource::Default => "default",
+            };
+            assert_eq!(source, case["expected_source"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                selection.refusal().is_some(),
+                selection.addon.is_err(),
+                "{name}"
+            );
+        }
+        for case in fixture["vector_unloadable_cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let yaml = case["yaml"].as_str().unwrap();
+            assert!(
+                serde_yaml::from_str::<Config>(yaml).is_err(),
+                "{name}: {yaml:?} must not load"
+            );
+        }
+    }
+
+    /// Nothing says anything about the vector store: it is Qdrant, as before 2.1, and the
+    /// config file is not rewritten with a vector key.
+    #[test]
+    fn the_vector_store_defaults_to_qdrant_and_round_trips() {
+        let config = from_yaml("backend: ollama\n");
+        let selection = config.vector_selection();
+        assert_eq!(selection.addon, Ok(VectorAddon::Qdrant));
+        assert_eq!(selection.source, VectorSource::Default);
+        assert!(!serde_yaml::to_string(&config).unwrap().contains("addons"));
+
+        let config = from_yaml("backend: ollama\naddons: {graph: neo4j, vector: sqlite}\n");
+        let again: Config = serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(again.addons, config.addons);
+        assert_eq!(again.vector_selection().addon, Ok(VectorAddon::Sqlite));
+        assert!(config.addons.unknown.is_empty());
+    }
+
+    /// The hint names the value as written and the two that work.
+    #[test]
+    fn an_unknown_vector_add_on_loads_and_says_what_to_write() {
+        let config = from_yaml("backend: ollama\naddons: {vector: pgvector}\n");
+        let selection = config.vector_selection();
+        assert_eq!(selection.addon, Err("pgvector".to_string()));
+        let hint = selection.refusal().unwrap();
+        assert!(hint.contains("unknown vector add-on 'pgvector'"), "{hint}");
+        assert!(hint.contains("known: qdrant, sqlite"), "{hint}");
+        assert!(hint.contains("addons.vector: sqlite"), "{hint}");
+        // byte for byte the text the Python twin prints (tests/test_addons_config.py)
+        let template = alias_fixture()["vector_unknown_hint"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(hint, template.replace("{raw}", "pgvector"));
     }
 
     #[test]
@@ -1999,6 +2943,97 @@ mod tests {
         )
         .unwrap();
         assert!(config.rust_reasoning_supported());
+    }
+
+    #[test]
+    fn truncate_query_cuts_on_a_word_or_char_boundary() {
+        // 0 and a fitting text are untouched
+        assert_eq!(truncate_query("one two three", 0), "one two three");
+        assert_eq!(truncate_query("one two three", 13), "one two three");
+        assert_eq!(truncate_query("one two three", 99), "one two three");
+        assert_eq!(truncate_query("", 5), "");
+        // a cut inside a word backs up to the previous word
+        assert_eq!(truncate_query("one two three", 10), "one two");
+        // a cut exactly before a space keeps the whole word
+        assert_eq!(truncate_query("one two three", 7), "one two");
+        assert_eq!(truncate_query("one two  three", 8), "one two");
+        // one long token, and blanks then a long token: cut at the char limit
+        assert_eq!(truncate_query("abcdefghij", 4), "abcd");
+        assert_eq!(truncate_query("  abcdefghij", 4), "  ab");
+        // never inside a UTF-8 sequence: the limit counts chars, not bytes
+        assert_eq!(truncate_query("ééééé", 3), "ééé");
+        assert_eq!(truncate_query("日本語のテキスト", 4), "日本語の");
+        assert_eq!(truncate_query("héllo wörld ünï", 9), "héllo");
+        assert_eq!(truncate_query("a😀b😀c", 3), "a😀b");
+    }
+
+    #[test]
+    fn embed_query_text_prefixes_and_caps_the_query() {
+        let mut config: Config =
+            serde_yaml::from_str("embed: {query_prefix: 'query: ', dim: 4}\n").unwrap();
+        // the default is no cap, and `query_text` is untouched either way
+        assert_eq!(config.recall.vector.max_query_chars, 0);
+        assert_eq!(
+            config.embed_query_text("one two three"),
+            "query: one two three"
+        );
+        config.recall.vector.max_query_chars = 7;
+        assert_eq!(config.embed_query_text("one two three"), "query: one two");
+        assert_eq!(config.query_text("one two three"), "query: one two three");
+        let parsed: Config =
+            serde_yaml::from_str("recall:\n  vector:\n    max_query_chars: 300\n").unwrap();
+        assert_eq!(parsed.recall.vector.max_query_chars, 300);
+    }
+
+    #[test]
+    fn recall_2_1_keys_default_to_todays_behaviour() {
+        let config: Config = serde_yaml::from_str("{}\n").unwrap();
+        assert_eq!(config.recall.wiki_max_chunks_per_page, 0);
+        assert!(!config.recall.graphiti_file_rank_best());
+        assert_eq!(config.vector_store.recall.wiki_threshold, None);
+        let config: Config = serde_yaml::from_str(
+            "recall: {graphiti_file_rank: best, wiki_max_chunks_per_page: 2}\n\
+             vector_store: {recall: {wiki_threshold: 0.4}}\n",
+        )
+        .unwrap();
+        assert!(config.recall.graphiti_file_rank_best());
+        assert_eq!(config.recall.wiki_max_chunks_per_page, 2);
+        assert_eq!(config.vector_store.recall.wiki_threshold, Some(0.4));
+        // an unknown word is `count`, not a load error
+        for word in ["count", "", "Best", "worst", "best-ish"] {
+            let config: Config =
+                serde_yaml::from_str(&format!("recall: {{graphiti_file_rank: '{word}'}}\n"))
+                    .unwrap();
+            assert!(!config.recall.graphiti_file_rank_best(), "{word:?}");
+        }
+    }
+
+    /// `embed_provider()` is the resolution `tests/fixtures/embed_providers.json` pins
+    /// for the registry's `selected` column and for `bin/engram_addons.py`.
+    #[test]
+    fn embed_provider_resolution_matches_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/embed_providers.json"))
+                .unwrap();
+        let providers: Vec<&str> = fixture["embed_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        for case in fixture["embed_cases"].as_array().unwrap() {
+            let config: Config = serde_yaml::from_str(case["yaml"].as_str().unwrap()).unwrap();
+            let expected = case["expected_provider"].as_str().unwrap();
+            assert_eq!(config.embed_provider(), expected, "{}", case["name"]);
+            assert!(providers.contains(&expected), "{}", case["name"]);
+        }
+        // every registry provider row is something embed_provider() can return
+        for row in engram_addons::ADDONS
+            .iter()
+            .filter(|row| engram_addons::embed::is_provider(row))
+        {
+            assert!(providers.contains(&row.name), "{}", row.name);
+        }
     }
 
     #[test]

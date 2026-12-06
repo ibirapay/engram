@@ -13,7 +13,7 @@
 //! forwarded only by the crates that implement the add-on.
 //!
 //! `tests/fixtures/addon_aliases.json` pins the graph names, the legacy aliases and
-//! the selection precedence and the wiki mode words and footprint;
+//! the selection precedence, the wiki mode words and footprint and the sync mode words;
 //! `bin/engram_addons.py` is its Python twin.
 
 use serde::{Serialize, Serializer};
@@ -22,18 +22,27 @@ pub mod agent;
 pub mod embed;
 pub mod graph;
 pub mod llm;
+pub mod observe;
+pub mod rerank;
+pub mod sync;
 pub mod vector;
 pub mod wiki;
 
 pub use graph::{GRAPH_CONTRACT_VERSION, GraphAddon};
+pub use observe::ObserveAddon;
+pub use rerank::{RERANK_CONTRACT_VERSION, RerankAddon};
+pub use sync::SyncMode;
+pub use vector::VectorAddon;
 pub use wiki::WikiMode;
 
 /// Schema version of `engram-app addons list --json`.
 pub const REGISTRY_VERSION: u32 = 1;
 
-/// What kind of piece an add-on is. `graph` and `wiki` have real seams (traits,
-/// features, a config switch); `vector`, `llm` and `agent` are descriptors only, listed
-/// so `addons list` shows the whole build, until a kind has a second implementation.
+/// What kind of piece an add-on is. `graph`, `vector` and `wiki` have real seams
+/// (traits, a config switch); `llm` and `agent` are descriptors only, listed so
+/// `addons list` shows the whole build, until a kind has a second implementation.
+/// `rerank` is a selection kind with an off state (`addons.rerank: none`).
+/// `observe` is a set kind (`addons.observe` lists the ones that are on).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AddonKind {
@@ -43,6 +52,9 @@ pub enum AddonKind {
     Vector,
     Llm,
     Agent,
+    Rerank,
+    Observe,
+    Sync,
 }
 
 impl AddonKind {
@@ -54,6 +66,9 @@ impl AddonKind {
             AddonKind::Vector => "vector",
             AddonKind::Llm => "llm",
             AddonKind::Agent => "agent",
+            AddonKind::Rerank => "rerank",
+            AddonKind::Observe => "observe",
+            AddonKind::Sync => "sync",
         }
     }
 }
@@ -99,6 +114,11 @@ pub enum Capability {
     WikiFetch,
     /// The `wiki_write` MCP tool: a note under the tenant's agent subtree.
     WikiWrite,
+    /// Re-scores the fused recall candidates with a cross-encoder and reorders them
+    /// (`results[].rerank_score`).
+    Rerank,
+    /// Drops reranked candidates scoring below `rerank.min_score`.
+    ScoreThreshold,
 }
 
 impl Capability {
@@ -120,6 +140,8 @@ impl Capability {
             Capability::WikiSearch => "wiki_search",
             Capability::WikiFetch => "wiki_fetch",
             Capability::WikiWrite => "wiki_write",
+            Capability::Rerank => "rerank",
+            Capability::ScoreThreshold => "score_threshold",
         }
     }
 }
@@ -194,6 +216,14 @@ pub static ADDONS: &[AddonDescriptor] = &[
     agent::CODEX,
     agent::HERMES,
     agent::OPENCODE,
+    embed::LLAMA_CPP,
+    embed::OLLAMA,
+    embed::FASTEMBED,
+    rerank::LLAMA_CPP,
+    observe::LOG,
+    observe::PROMETHEUS,
+    vector::SQLITE,
+    sync::GIT,
 ];
 
 #[cfg(test)]
@@ -332,6 +362,8 @@ mod tests {
             (Capability::WikiSearch, "wiki_search"),
             (Capability::WikiFetch, "wiki_fetch"),
             (Capability::WikiWrite, "wiki_write"),
+            (Capability::Rerank, "rerank"),
+            (Capability::ScoreThreshold, "score_threshold"),
         ];
         for (capability, name) in expected {
             assert_eq!(capability.name(), name);
@@ -687,6 +719,8 @@ mod tests {
                 ("agent", "codex"),
                 ("agent", "hermes"),
                 ("agent", "opencode"),
+                // appended in 2.1, after the rows 2.0 listed
+                ("vector", "sqlite"),
             ]
         );
         for row in ADDONS.iter().filter(|row| {
@@ -709,6 +743,15 @@ mod tests {
             serde_json::to_value(vector::QDRANT).unwrap()["install_deps"],
             serde_json::json!([{"type": "compose", "file": "vector/docker-compose.yml"}])
         );
+        // the embedded store runs nothing and installs nothing
+        assert_eq!(
+            serde_json::to_value(vector::SQLITE).unwrap()["services"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            serde_json::to_value(vector::SQLITE).unwrap()["install_deps"],
+            serde_json::json!([])
+        );
         assert_eq!(llm::LLAMA_CPP.services[0].config_key, "llama_cpp.url");
         assert_eq!(llm::OLLAMA.services[0].config_key, "ollama.host");
         assert_eq!(
@@ -717,6 +760,218 @@ mod tests {
         );
         assert_eq!(AddonKind::Vector.name(), "vector");
         assert_eq!(AddonKind::Agent.name(), "agent");
+    }
+
+    /// The embed rows are the shared fixture's provider list, then `onnx` stays the
+    /// server row no config key selects.
+    #[test]
+    fn the_embed_provider_rows_match_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/embed_providers.json"))
+                .unwrap();
+        let providers: Vec<&str> = ADDONS
+            .iter()
+            .filter(|row| embed::is_provider(row))
+            .map(|row| row.name)
+            .collect();
+        let names: Vec<&str> = fixture["embed_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        assert_eq!(providers, names);
+        // onnx is an embed row too, but not a provider
+        assert!(!embed::is_provider(&embed::ONNX));
+        assert_eq!(
+            ADDONS
+                .iter()
+                .filter(|row| row.kind == AddonKind::Embed)
+                .count(),
+            names.len() + 1
+        );
+        let aliases = fixture["embed_aliases"].as_object().unwrap();
+        for row in ADDONS.iter().filter(|row| embed::is_provider(row)) {
+            let ours: Vec<&str> = row.aliases.to_vec();
+            let theirs: Vec<&str> = aliases
+                .iter()
+                .filter(|(_, target)| target.as_str() == Some(row.name))
+                .map(|(alias, _)| alias.as_str())
+                .collect();
+            assert_eq!(ours, theirs, "{}", row.name);
+            // descriptor-only: always built, no feature, no contract, nothing served
+            assert!(row.compiled, "{}", row.name);
+            assert_eq!(row.feature, None, "{}", row.name);
+            assert_eq!(row.contract_version, 0, "{}", row.name);
+            assert!(row.capabilities.is_empty(), "{}", row.name);
+        }
+        assert_eq!(embed::LLAMA_CPP.services[0].config_key, "embed.url");
+        assert_eq!(embed::OLLAMA.services[0].config_key, "ollama.host");
+        assert!(embed::FASTEMBED.services.is_empty());
+    }
+
+    /// `rerank` is a selection kind with an off state: `none` has no row, `llama_cpp`
+    /// is always built (no Cargo feature) and serves what the pipeline uses.
+    #[test]
+    fn the_rerank_row_and_its_selection_words() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/addon_rerank.json"))
+                .unwrap();
+        let table = &fixture["rerank_addons"];
+        let names: Vec<&str> = table["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        let ours: Vec<&str> = RerankAddon::ALL.iter().map(|addon| addon.name()).collect();
+        assert_eq!(ours, names);
+        assert_eq!(
+            RerankAddon::DEFAULT.name(),
+            table["default"].as_str().unwrap()
+        );
+        assert_eq!(RerankAddon::DEFAULT, RerankAddon::None);
+        for name in &names {
+            assert_eq!(RerankAddon::parse(name).unwrap().name(), *name);
+            // matching trims
+            assert_eq!(
+                RerankAddon::parse(&format!("  {name}\t")),
+                RerankAddon::parse(name)
+            );
+        }
+        for rejected in table["rejected"].as_array().unwrap() {
+            let rejected = rejected.as_str().unwrap();
+            assert_eq!(RerankAddon::parse(rejected), None, "{rejected:?}");
+        }
+
+        assert!(RerankAddon::None.descriptor().is_none());
+        let row = RerankAddon::LlamaCpp.descriptor().unwrap();
+        assert_eq!(row.kind, AddonKind::Rerank);
+        assert_eq!(row.name, "llama_cpp");
+        assert!(row.compiled);
+        assert_eq!(row.feature, None);
+        assert_eq!(row.contract_version, RERANK_CONTRACT_VERSION);
+        assert_eq!(
+            row.contract_version,
+            u32::try_from(fixture["rerank_contract_version"].as_u64().unwrap()).unwrap()
+        );
+        assert!(row.supports(Capability::Rerank));
+        assert!(row.supports(Capability::ScoreThreshold));
+        assert!(row.aliases.is_empty() && row.install_deps.is_empty());
+        assert_eq!(row.services.len(), 1);
+        assert_eq!(row.services[0].config_key, "rerank.url");
+        // appended after the 2.0 rows, so no earlier row moved
+        let at = ADDONS
+            .iter()
+            .position(|r| r.kind == AddonKind::Rerank)
+            .unwrap();
+        assert!(
+            at > ADDONS
+                .iter()
+                .rposition(|r| r.kind == AddonKind::Agent)
+                .unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(row).unwrap()["capabilities"],
+            serde_json::json!(["rerank", "score_threshold"])
+        );
+        assert_eq!(AddonKind::Rerank.name(), "rerank");
+        assert_eq!(
+            serde_json::to_value(AddonKind::Rerank).unwrap(),
+            serde_json::json!("rerank")
+        );
+    }
+
+    /// The vector names are the shared fixture's, and matching trims and is exact.
+    #[test]
+    fn the_vector_names_match_the_shared_fixture() {
+        let table = fixture();
+        let names: Vec<&str> = table["vector_addons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let ours: Vec<&str> = VectorAddon::ALL.iter().map(|a| a.name()).collect();
+        assert_eq!(ours, names);
+        assert_eq!(
+            VectorAddon::DEFAULT.name(),
+            table["vector_default"].as_str().unwrap()
+        );
+        for name in &names {
+            assert_eq!(VectorAddon::parse(name).unwrap().name(), *name);
+            assert_eq!(
+                VectorAddon::parse(&format!(" {name}\t")),
+                VectorAddon::parse(name)
+            );
+        }
+        for rejected in table["vector_rejected_spellings"].as_array().unwrap() {
+            let rejected = rejected.as_str().unwrap();
+            assert_eq!(VectorAddon::parse(rejected), None, "{rejected:?}");
+        }
+        for addon in VectorAddon::ALL {
+            let row = addon.descriptor();
+            assert_eq!(row.kind, AddonKind::Vector);
+            assert_eq!(row.name, addon.name());
+            assert!(row.compiled && row.feature.is_none());
+        }
+    }
+
+    /// The sync row is listed in every build, last, and `addons.sync` words are the
+    /// shared fixture's.
+    #[test]
+    fn the_sync_row_and_word_table_match_the_shared_fixture() {
+        let last = ADDONS.last().unwrap();
+        assert_eq!((last.kind.name(), last.name), ("sync", "git"));
+        assert!(last.compiled);
+        assert_eq!(last.feature, None);
+        assert_eq!(last.contract_version, 0);
+        assert!(last.capabilities.is_empty() && last.aliases.is_empty());
+        assert!(last.services.is_empty() && last.install_deps.is_empty());
+        assert_eq!(
+            serde_json::to_value(AddonKind::Sync).unwrap(),
+            serde_json::json!("sync")
+        );
+        // the pre-existing rows keep their positions: new rows are appended
+        assert_eq!((ADDONS[0].kind.name(), ADDONS[0].name), ("graph", "sqlite"));
+        let opencode = ADDONS
+            .iter()
+            .position(|row| (row.kind.name(), row.name) == ("agent", "opencode"))
+            .unwrap();
+        assert!(opencode < ADDONS.len() - 1);
+
+        let modes = &fixture()["sync_modes"];
+        let names: Vec<&str> = modes["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        let ours: Vec<&str> = [SyncMode::None, SyncMode::Git]
+            .iter()
+            .map(|mode| mode.name())
+            .collect();
+        assert_eq!(ours, names);
+        assert_eq!(SyncMode::DEFAULT.name(), modes["default"].as_str().unwrap());
+        for (canonical, spellings) in modes["words"].as_object().unwrap() {
+            for word in spellings.as_array().unwrap() {
+                let word = word.as_str().unwrap();
+                assert_eq!(
+                    SyncMode::parse(word).map(SyncMode::name),
+                    Some(canonical.as_str()),
+                    "{word:?}"
+                );
+                assert_eq!(
+                    SyncMode::parse(&format!("  {word}\t")),
+                    SyncMode::parse(word),
+                    "{word:?}"
+                );
+            }
+        }
+        for word in modes["rejected"].as_array().unwrap() {
+            let word = word.as_str().unwrap();
+            assert_eq!(SyncMode::parse(word), None, "{word:?}");
+        }
     }
 
     #[test]
@@ -732,6 +987,34 @@ mod tests {
         assert_eq!(
             serde_json::to_value(InstallDep::Compose { file: "c.yml" }).unwrap(),
             serde_json::json!({"type": "compose", "file": "c.yml"})
+        );
+    }
+
+    #[test]
+    fn the_observe_rows_are_always_built_and_off_by_default() {
+        let rows: Vec<(&str, &str)> = ADDONS
+            .iter()
+            .filter(|row| row.kind == AddonKind::Observe)
+            .map(|row| (row.kind.name(), row.name))
+            .collect();
+        assert_eq!(rows, [("observe", "log"), ("observe", "prometheus")]);
+        for addon in ObserveAddon::ALL {
+            let row = addon.descriptor();
+            assert_eq!(row.name, addon.name());
+            assert!(row.compiled && row.feature.is_none() && row.capabilities.is_empty());
+            assert_eq!(ObserveAddon::parse(addon.name()), Some(addon));
+            assert_eq!(
+                ObserveAddon::parse(&format!(" {}\t", addon.name())),
+                Some(addon)
+            );
+        }
+        // exact: no case folding, no near-misses, no alias for a legacy name
+        for rejected in ["Log", "PROMETHEUS", "logs", "metrics", "", "none"] {
+            assert_eq!(ObserveAddon::parse(rejected), None, "{rejected:?}");
+        }
+        assert_eq!(
+            serde_json::to_value(AddonKind::Observe).unwrap(),
+            serde_json::json!("observe")
         );
     }
 }

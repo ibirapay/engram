@@ -1,0 +1,63 @@
+{
+ "slug": "-sim",
+ "doc": "A synthetic corpus for the offline rerank simulation (rerank_sim.py): invented memories, so nothing here depends on a live store or server. positive = [prompt, [memory files that answer it]]; negative = prompts no memory answers, which should inject nothing.",
+ "positive": [
+  [
+   "why does my llama.cpp build break after upgrading to CUDA 13 on the GPU host",
+   [
+    "reference_gpu-host.md"
+   ]
+  ],
+  [
+   "how do I install a package into the graph venv when pip is missing",
+   [
+    "reference_python-venv.md"
+   ]
+  ],
+  [
+   "where does the vector search keep the embeddings for each tenant",
+   [
+    "reference_qdrant-collections.md"
+   ]
+  ],
+  [
+   "what is the right place to filter docker container traffic with iptables",
+   [
+    "project_firewall-rules.md"
+   ]
+  ],
+  [
+   "how should commit messages be written in this repo",
+   [
+    "feedback_commit-style.md"
+   ]
+  ],
+  [
+   "when do the nightly backups run and how do I restore a vault",
+   [
+    "project_backup-schedule.md"
+   ]
+  ],
+  [
+   "which model makes the embeddings and what happens if I change it",
+   [
+    "project_embedding-model.md"
+   ]
+  ],
+  [
+   "how do the home.arpa names get resolved by the gateway",
+   [
+    "reference_gateway-dns.md",
+    "reference_traefik-routes.md"
+   ]
+  ]
+ ],
+ "negative": [
+  "how do I run a marathon training schedule for the spring",
+  "what is a good recipe for a chocolate cake tonight",
+  "write me a short poem about the autumn rain",
+  "can you explain how photosynthesis works in plants",
+  "what time does the pharmacy open on weekends and holidays",
+  "suggest a name for my new puppy and how to train it to run"
+ ]
+}
