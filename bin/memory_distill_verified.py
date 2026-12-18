@@ -429,7 +429,10 @@ def distill_cluster(key, files, cfg=None, verbose=False, preserve_sources=None):
                     restated.append(src)
             else:
                 hard.append((f"- `{disp}` ({kind}, from {src[0]})\n", src in carried))
-        hard += [(f"- {re.sub(r'^[-*+]\s+', '', ln)} (from {f})\n", (f, ln) in carried) for f, ln in restated]
+        # The regex is bound outside the f-string: Python < 3.12 refuses a backslash inside
+        # an f-string expression, and this box's python3 (EL9) is 3.9.
+        bullet = re.compile(r'^[-*+]\s+')
+        hard += [(f"- {bullet.sub('', ln)} (from {f})\n", (f, ln) in carried) for f, ln in restated]
         # a caveat already inside a restated line is not written twice
         missing_cav = [(c, f) for c, f in missing_cav
                        if not any(c.lower() in ln.lower() for _, ln in restated)]

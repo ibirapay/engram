@@ -14,6 +14,13 @@ say(){ printf '\033[1;36m[engram]\033[0m %s\n' "$*"; }
 systemctl --user disable --now engram.timer memory-nightly-apply.timer >/dev/null 2>&1 || true
 systemctl --user stop memory-nightly-apply.service engram.service >/dev/null 2>&1 || true
 
+# Codex integration (MCP entry, prompt hook, AGENTS.md block) — while the engine
+# is still on disk. A no-op when codex is absent or was never wired.
+if command -v codex >/dev/null && [[ -f "$REPO/bin/engram_codex.py" ]]; then
+  python3 "$REPO/bin/engram_codex.py" uninstall --engram-home "$CLAUDE" >/dev/null 2>&1 \
+    && say "removed the Codex integration" || true
+fi
+
 # engine files (by the names shipped in the repo). -f only: bin/ has a hooks/ subdir,
 # and `rm -f` on a directory FAILS (exit 1) — under set -e that would abort the uninstall.
 [[ -d "$REPO/bin" ]] && for f in "$REPO"/bin/*; do [[ -f "$f" ]] && rm -f "$CLAUDE/$(basename "$f")"; done

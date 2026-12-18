@@ -11,7 +11,8 @@
 mod secret;
 pub use secret::Secret;
 
-use serde::{Deserialize, Serialize};
+use engram_addons::{GraphAddon, WikiMode};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
 use thiserror::Error;
@@ -61,6 +62,10 @@ pub struct Config {
     pub vector_store: VectorStore,
     #[serde(default)]
     pub graph: Graph,
+    /// Which optional pieces this install selects. Absent on every config written
+    /// before 2.0; see [`Addons`].
+    #[serde(default, skip_serializing_if = "Addons::is_empty")]
+    pub addons: Addons,
     #[serde(default)]
     pub recall: Recall,
     /// The languages the stores under this config are written in.
@@ -86,6 +91,115 @@ pub struct Config {
     /// every error message that lists tenants are deterministically ordered.
     #[serde(default)]
     pub tenants: BTreeMap<String, TenantConfig>,
+}
+
+/// The `addons:` block of `engram.yaml`.
+///
+/// Nothing under `addons:` can make a config unloadable: a graph add-on this binary
+/// does not know loads and is reported by [`Config::graph_selection`], a wiki value
+/// that is not a mode loads with the wiki off and is reported by
+/// [`Config::wiki_problem`], and keys it does not know are kept in
+/// [`Addons::unknown`]. That is what lets a config written by a later 2.x still load
+/// here, and is why this type has a hand-written `Deserialize` (a derive would drop
+/// the unknown names, and `deny_unknown_fields` would turn them into a failed load
+/// for recall, the hook and the MCP server). `addons.graph` stays strictly typed (a
+/// non-string does not load); `addons.wiki` is deliberately not.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Addons {
+    /// `sqlite`, `neo4j` or `graphiti`; the legacy spellings `native` and
+    /// `graphiti_compat` are accepted as aliases. Not checked at load time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph: Option<String>,
+    /// `addons.wiki` as written, kept verbatim so a save round-trips it. `None` is
+    /// absent or null. Any YAML value loads; [`Config::wiki_selection`] reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wiki: Option<serde_yaml::Value>,
+    /// Keys under `addons:` this binary does not know, sorted. Reported, never fatal.
+    #[serde(skip)]
+    pub unknown: Vec<String>,
+}
+
+impl Addons {
+    /// True when the block holds nothing: absent, `{}` or null.
+    pub fn is_empty(&self) -> bool {
+        self.graph.is_none() && self.wiki.is_none() && self.unknown.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for Addons {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        // `addons:` with nothing after it is null, which is the empty block.
+        let Some(mut map) =
+            Option::<BTreeMap<String, serde_yaml::Value>>::deserialize(deserializer)?
+        else {
+            return Ok(Self::default());
+        };
+        // A null `graph` means unset; any other non-string is a type error, like
+        // every other typed key.
+        let graph = match map.remove("graph") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(serde_yaml::Value::String(value)) => Some(value),
+            Some(_) => return Err(D::Error::custom("addons.graph must be a string")),
+        };
+        // `wiki` takes any value: an unrecognised one is reported, never a load error.
+        let wiki = match map.remove("wiki") {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(value),
+        };
+        Ok(Self {
+            graph,
+            wiki,
+            unknown: map.into_keys().collect(),
+        })
+    }
+}
+
+/// Where [`Config::graph_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphSource {
+    /// `ENGRAM_GRAPH_BACKEND`.
+    Env,
+    /// `addons.graph`.
+    Addons,
+    /// `graph.backend`, when it names something other than the default.
+    GraphBackend,
+    /// Nothing selected anything. `graph.backend: sqlite` lands here too: it is the
+    /// field's default, so it cannot be told from an absent `graph:` block.
+    Default,
+}
+
+/// The graph add-on a config (plus the environment) selects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphSelection {
+    /// `Err(raw)` is a name this binary does not know.
+    pub addon: Result<GraphAddon, String>,
+    /// The value as written, trimmed. `native` stays `native` here even though it
+    /// resolves to `neo4j`, so a refusal can repeat the operator's own spelling.
+    pub raw: String,
+    pub source: GraphSource,
+}
+
+/// Where [`Config::wiki_selection`] found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WikiSource {
+    /// `addons.wiki`, with a value.
+    Addons,
+    /// Absent, null or a blank string: nothing was said.
+    Default,
+}
+
+/// What `addons.wiki` says. The wiki is one install-wide switch; whether a tenant is
+/// served is [`Config::wiki_tenants`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct WikiSelection {
+    /// `Err(raw)` is a value that is not a mode.
+    pub mode: Result<WikiMode, String>,
+    /// The canonical word (`auto`, `true`, `false`) whenever the value is recognised,
+    /// so every reader prints the same text whichever YAML parser read the file;
+    /// otherwise the trimmed text, a number as text, or `(a list)` / `(a mapping)`.
+    pub raw: String,
+    pub source: WikiSource,
 }
 
 /// One agent identity: which memory stores it owns, and which vault it reads.
@@ -208,6 +322,11 @@ pub struct VectorRecall {
 pub struct Graph {
     /// `sqlite` (the default): the graph is a local file, `<engram home>/index/graph.db`.
     ///
+    /// This key keeps its 1.9.x vocabulary (`sqlite`, `native`, `graphiti_compat`) so
+    /// a config written by 2.0 still loads on older binaries. The 2.0 names `neo4j`
+    /// and `graphiti` are valid only under `addons.graph` and in
+    /// `ENGRAM_GRAPH_BACKEND`; readers go through [`Config::graph_selection`].
+    ///
     /// `native` (Neo4j) and `graphiti_compat` (Graphiti) were removed in 1.5.0. They
     /// still LOAD, because `validate()` runs on every load and `engram-graph-to-sqlite`
     /// must be able to read an old config to migrate it; the graph leg and the sync
@@ -248,6 +367,16 @@ pub struct Recall {
     pub hybrid: Hybrid,
     #[serde(default)]
     pub inject: Inject,
+    /// With the Graphiti add-on, fuse Graphiti's ranking with the keyword and vector
+    /// legs (RRF, `hybrid.weights`) instead of returning Graphiti's order alone.
+    ///
+    /// Graphiti only knows a memory once its episode is extracted (~40 s each, capped
+    /// per daemon run), so a new or edited memory is invisible to Graphiti-only recall
+    /// until then. Fused, the local legs find it meanwhile, and a failed Graphiti leg
+    /// degrades to the local legs (reported in `legs.graph`) instead of failing the
+    /// recall. Off by default: the add-on's documented contract is Graphiti's order.
+    #[serde(default)]
+    pub graphiti_fuse: bool,
 }
 
 impl Default for Recall {
@@ -257,6 +386,7 @@ impl Default for Recall {
             timeout_ms: default_recall_timeout_ms(),
             hybrid: Hybrid::default(),
             inject: Inject::default(),
+            graphiti_fuse: false,
         }
     }
 }
@@ -284,6 +414,45 @@ pub struct Inject {
     pub max_facts: usize,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Relevance floor for injected memories: the cosine similarity between the
+    /// prompt and the memory, from the vector leg the hook already runs. `0` (the
+    /// default) turns the floor off. RRF fuses by rank only, so without a floor the
+    /// hook injects `k` memories on nearly every prompt, related or not.
+    #[serde(default)]
+    pub min_cosine: f64,
+    /// What the floor does: `shadow` (default) logs what it would drop to
+    /// `logs/rust-recall-inject/floor.jsonl` and injects as before; `enforce` drops
+    /// those memories (and logs). A memory whose score is unknown (the vector leg
+    /// failed or timed out, or it is not indexed yet) is always kept.
+    ///
+    /// A string, read through [`Inject::floor`]: an enum would make a typo here a
+    /// deserialization error, and an unloadable config turns the whole hook off.
+    #[serde(default)]
+    pub floor_mode: String,
+}
+
+/// `recall.inject.floor_mode`, resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloorMode {
+    Shadow,
+    Enforce,
+}
+
+impl Inject {
+    /// The relevance floor, when one is configured: `min_cosine` strictly between 0
+    /// and 1 (anything else, including a percentage typed as `45`, is off rather
+    /// than a floor that drops everything), and the mode, where only the exact word
+    /// `enforce` enforces.
+    pub fn floor(&self) -> Option<(f64, FloorMode)> {
+        let floor = self.min_cosine;
+        (floor > 0.0 && floor < 1.0).then(|| {
+            let mode = match self.floor_mode.trim() {
+                "enforce" => FloorMode::Enforce,
+                _ => FloorMode::Shadow,
+            };
+            (floor, mode)
+        })
+    }
 }
 
 fn default_true() -> bool {
@@ -397,6 +566,8 @@ impl Default for Inject {
             k: default_inject_k(),
             max_facts: default_max_facts(),
             timeout_ms: default_timeout_ms(),
+            min_cosine: 0.0,
+            floor_mode: String::new(),
         }
     }
 }
@@ -545,6 +716,123 @@ impl Config {
         }
         config.validate()?;
         Ok(config)
+    }
+
+    /// The graph add-on this install selects, reading `ENGRAM_GRAPH_BACKEND`.
+    pub fn graph_selection(&self) -> GraphSelection {
+        self.graph_selection_from(std::env::var("ENGRAM_GRAPH_BACKEND").ok().as_deref())
+    }
+
+    /// [`Config::graph_selection`] with the environment value passed in, so tests need
+    /// no process environment.
+    ///
+    /// Precedence: `env` (non-empty after trimming), then `addons.graph` (likewise),
+    /// then `graph.backend`, then `sqlite`. `native` resolves to `neo4j` and
+    /// `graphiti_compat` to `graphiti` wherever they appear; matching is exact after
+    /// trimming, with no case folding. This never fails: an unknown name comes back as
+    /// `addon: Err(raw)`.
+    pub fn graph_selection_from(&self, env: Option<&str>) -> GraphSelection {
+        let present = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        };
+        let (raw, source) = if let Some(raw) = env.and_then(present) {
+            (raw, GraphSource::Env)
+        } else if let Some(raw) = self.addons.graph.as_deref().and_then(present) {
+            (raw, GraphSource::Addons)
+        } else if let Some(raw) = present(&self.graph.backend).filter(|raw| raw != "sqlite") {
+            (raw, GraphSource::GraphBackend)
+        } else {
+            (GraphAddon::DEFAULT.name().to_string(), GraphSource::Default)
+        };
+        GraphSelection {
+            addon: GraphAddon::parse(&raw).ok_or_else(|| raw.clone()),
+            raw,
+            source,
+        }
+    }
+
+    /// What `addons.wiki` selects. Pure and never fails: a value that is not a mode
+    /// comes back as `mode: Err(raw)` and the wiki is off everywhere.
+    ///
+    /// A boolean is the word `true` / `false`; a string is trimmed and read against
+    /// the word table of [`WikiMode::parse`] (the YAML 1.1 boolean words, because
+    /// serde_yaml reads an unquoted `yes` as a string where PyYAML reads a boolean);
+    /// absent, null and a blank string are the default, `auto`.
+    pub fn wiki_selection(&self) -> WikiSelection {
+        use serde_yaml::Value;
+        let known = |mode: WikiMode| WikiSelection {
+            mode: Ok(mode),
+            raw: mode.name().to_string(),
+            source: WikiSource::Addons,
+        };
+        let unknown = |raw: String| WikiSelection {
+            mode: Err(raw.clone()),
+            raw,
+            source: WikiSource::Addons,
+        };
+        match &self.addons.wiki {
+            None | Some(Value::Null) => WikiSelection {
+                mode: Ok(WikiMode::DEFAULT),
+                raw: WikiMode::DEFAULT.name().to_string(),
+                source: WikiSource::Default,
+            },
+            Some(Value::Bool(true)) => known(WikiMode::On),
+            Some(Value::Bool(false)) => known(WikiMode::Off),
+            Some(Value::String(text)) if text.trim().is_empty() => WikiSelection {
+                mode: Ok(WikiMode::DEFAULT),
+                raw: WikiMode::DEFAULT.name().to_string(),
+                source: WikiSource::Default,
+            },
+            Some(Value::String(text)) => match WikiMode::parse(text) {
+                Some(mode) => known(mode),
+                None => unknown(text.trim().to_string()),
+            },
+            Some(Value::Number(number)) => unknown(number.to_string()),
+            Some(Value::Sequence(_)) => unknown("(a list)".to_string()),
+            Some(Value::Mapping(_)) => unknown("(a mapping)".to_string()),
+            Some(Value::Tagged(_)) => unknown("(a tagged value)".to_string()),
+        }
+    }
+
+    /// The tenants the wiki is on for, in name order: the mode is not off AND the
+    /// tenant declares a non-blank `vault:`. Empty on an untenanted install and for a
+    /// value that is not a mode. An existing but empty vault directory counts.
+    pub fn wiki_tenants(&self) -> Vec<&str> {
+        let Ok(mode) = self.wiki_selection().mode else {
+            return Vec::new();
+        };
+        self.tenants
+            .iter()
+            .filter(|(_, tenant)| mode.enabled_for(!tenant.vault.trim().is_empty()))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// Why the wiki cannot do what `addons.wiki` asks, or `None`: a value that is not
+    /// a mode, or `true` while no tenant declares a vault. `auto` with no vault is
+    /// silent. The texts are pinned by the shared fixture (`wiki_cases`) and are the
+    /// Python twin's, byte for byte.
+    pub fn wiki_problem(&self) -> Option<String> {
+        match self.wiki_selection().mode {
+            Err(raw) => Some(format!(
+                "addons.wiki: unrecognised value '{raw}' (use auto, true or false); \
+                 the wiki is off until it is fixed"
+            )),
+            Ok(WikiMode::On)
+                if !self
+                    .tenants
+                    .values()
+                    .any(|tenant| !tenant.vault.trim().is_empty()) =>
+            {
+                Some(
+                    "addons.wiki is true but no tenant declares a vault, so the wiki has \
+                     nothing to serve"
+                        .to_string(),
+                )
+            }
+            Ok(_) => None,
+        }
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1113,6 +1401,417 @@ mod tests {
         assert!(config.recall.inject.enabled);
         assert_eq!(config.recall.inject.timeout_ms, 2500);
         assert_eq!(config.recall.inject.k, 4);
+    }
+
+    #[test]
+    fn the_injection_floor_is_off_unless_a_sane_cosine_is_set() {
+        let floor = |yaml: &str| {
+            serde_yaml::from_str::<Config>(yaml)
+                .unwrap()
+                .recall
+                .inject
+                .floor()
+        };
+        assert_eq!(floor("backend: ollama\n"), None);
+        for off in ["0", "-0.2", "1", "45"] {
+            assert_eq!(
+                floor(&format!("recall: {{inject: {{min_cosine: {off}}}}}\n")),
+                None,
+                "{off}"
+            );
+        }
+        assert_eq!(
+            floor("recall: {inject: {min_cosine: 0.45}}\n"),
+            Some((0.45, FloorMode::Shadow))
+        );
+        assert_eq!(
+            floor("recall: {inject: {min_cosine: 0.45, floor_mode: enforce}}\n"),
+            Some((0.45, FloorMode::Enforce))
+        );
+        // A typo is shadow, not an unloadable config.
+        assert_eq!(
+            floor("recall: {inject: {min_cosine: 0.45, floor_mode: enforced}}\n"),
+            Some((0.45, FloorMode::Shadow))
+        );
+        assert!(
+            !serde_yaml::from_str::<Config>("backend: ollama\n")
+                .unwrap()
+                .recall
+                .graphiti_fuse
+        );
+    }
+
+    fn from_yaml(yaml: &str) -> Config {
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        config.validate().expect("the config must load");
+        config
+    }
+
+    fn source_name(source: GraphSource) -> &'static str {
+        match source {
+            GraphSource::Env => "env",
+            GraphSource::Addons => "addons",
+            GraphSource::GraphBackend => "graph_backend",
+            GraphSource::Default => "default",
+        }
+    }
+
+    fn alias_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../tests/fixtures/addon_aliases.json")).unwrap()
+    }
+
+    /// `install.sh` writes a fresh engram.yaml from the shipped example. It must load,
+    /// and it must select the built-in graph by name rather than by default or by a
+    /// legacy backend (the example used to say `graphiti_compat`).
+    #[test]
+    fn the_shipped_example_selects_sqlite() {
+        let config = from_yaml(include_str!("../../../engram.yaml.example"));
+        assert_eq!(config.addons.graph.as_deref(), Some("sqlite"));
+        assert!(config.addons.unknown.is_empty(), "{:?}", config.addons);
+        assert_eq!(
+            config.graph.backend, "sqlite",
+            "the example sets no graph.backend"
+        );
+        // The wiki switch ships as `auto` (written, not defaulted): on only where a
+        // tenant declares a vault, and the example declares none.
+        let wiki = config.wiki_selection();
+        assert_eq!(wiki.mode, Ok(WikiMode::Auto));
+        assert_eq!(wiki.raw, "auto");
+        assert_eq!(wiki.source, WikiSource::Addons);
+        assert_eq!(config.wiki_problem(), None);
+        assert!(config.wiki_tenants().is_empty());
+        let selection = config.graph_selection_from(None);
+        assert_eq!(selection.addon, Ok(GraphAddon::Sqlite));
+        assert_eq!(selection.source, GraphSource::Addons);
+        // ... and the environment still overrides it.
+        let selection = config.graph_selection_from(Some("graphiti"));
+        assert_eq!(selection.addon, Ok(GraphAddon::Graphiti));
+        assert_eq!(selection.source, GraphSource::Env);
+    }
+
+    /// The file every install has today: no `addons:` block, so nothing changes.
+    #[test]
+    fn no_addons_block_changes_nothing() {
+        let config = from_yaml("backend: ollama\n");
+        assert!(config.addons.is_empty());
+        assert_eq!(config.addons, Addons::default());
+        let selection = config.graph_selection_from(None);
+        assert_eq!(selection.addon, Ok(GraphAddon::Sqlite));
+        assert_eq!(selection.raw, "sqlite");
+        assert_eq!(selection.source, GraphSource::Default);
+        for rendered in [
+            serde_json::to_string(&config).unwrap(),
+            serde_yaml::to_string(&config).unwrap(),
+        ] {
+            assert!(
+                !rendered.contains("addons"),
+                "unexpected addons in {rendered}"
+            );
+        }
+        assert_eq!(config.graph.backend, "sqlite", "graph.backend is untouched");
+    }
+
+    /// The precedence rule and the alias table are pinned by one fixture that the
+    /// Python helper reads too.
+    #[test]
+    fn selection_cases_match_the_shared_fixture() {
+        let fixture = alias_fixture();
+        let cases = fixture["selection_cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(case["yaml"].as_str().unwrap());
+            let selection = config.graph_selection_from(case["env"].as_str());
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                selection.addon.as_ref().ok().map(|addon| addon.name()),
+                case["expected_addon"].as_str(),
+                "{name}"
+            );
+            if let Err(raw) = &selection.addon {
+                assert_eq!(raw, &selection.raw, "{name}");
+            }
+            assert_eq!(
+                source_name(selection.source),
+                case["expected_source"].as_str().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Every name the fixture rejects must stay unresolved through the config path
+    /// (an empty or blank value is "unset" and falls through instead).
+    #[test]
+    fn rejected_spellings_never_select_an_addon() {
+        for spelling in alias_fixture()["rejected_spellings"].as_array().unwrap() {
+            let spelling = spelling.as_str().unwrap();
+            let config = from_yaml(&format!(
+                "backend: ollama\naddons: {{graph: {}}}\n",
+                serde_json::to_string(spelling).unwrap()
+            ));
+            let selection = config.graph_selection_from(None);
+            if spelling.trim().is_empty() {
+                assert_eq!(selection.source, GraphSource::Default, "{spelling:?}");
+                assert_eq!(selection.addon, Ok(GraphAddon::Sqlite), "{spelling:?}");
+            } else {
+                assert_eq!(selection.addon, Err(spelling.to_string()), "{spelling:?}");
+            }
+        }
+    }
+
+    /// `graph.backend` keeps its 1.9.x vocabulary, so a 2.0-written config still loads
+    /// on 1.9.x and `pre-2.0-local`. The new names live under `addons.graph`.
+    #[test]
+    fn graph_backend_still_rejects_names_outside_the_1_9_vocabulary() {
+        for new in ["graphiti", "neo4j", "Native", "kuzu", ""] {
+            let config: Config =
+                serde_yaml::from_str(&format!("backend: ollama\ngraph: {{backend: '{new}'}}\n"))
+                    .unwrap();
+            assert!(
+                config.validate().is_err(),
+                "graph.backend: {new:?} must not load"
+            );
+        }
+        for old in ["sqlite", "native", "graphiti_compat"] {
+            from_yaml(&format!("backend: ollama\ngraph: {{backend: {old}}}\n"));
+        }
+        // ...and the same names are fine under addons.graph.
+        for new in ["graphiti", "neo4j", "sqlite"] {
+            from_yaml(&format!("backend: ollama\naddons: {{graph: {new}}}\n"));
+        }
+    }
+
+    #[test]
+    fn an_unknown_addons_graph_value_loads_and_is_reported() {
+        let config = from_yaml("backend: ollama\naddons: {graph: kuzu}\n");
+        assert_eq!(config.addons.graph.as_deref(), Some("kuzu"));
+        let selection = config.graph_selection_from(None);
+        assert_eq!(selection.addon, Err("kuzu".to_string()));
+        assert_eq!(selection.source, GraphSource::Addons);
+        // an unknown environment value is just as non-fatal
+        let selection = config.graph_selection_from(Some("memgraph"));
+        assert_eq!(selection.addon, Err("memgraph".to_string()));
+        assert_eq!(selection.source, GraphSource::Env);
+    }
+
+    #[test]
+    fn unknown_keys_under_addons_load_and_are_listed() {
+        let config = from_yaml(
+            "backend: ollama\naddons: {wiki: auto, graph: neo4j, llm: {a: 1}, grph: graphiti}\n",
+        );
+        assert_eq!(config.addons.graph.as_deref(), Some("neo4j"));
+        // `wiki` is a known key now: it is read, not listed as unknown.
+        assert_eq!(config.addons.unknown, ["grph", "llm"]);
+        assert_eq!(
+            config.addons.wiki,
+            Some(serde_yaml::Value::String("auto".into()))
+        );
+        assert!(!config.addons.is_empty());
+        // a misspelt key selects nothing
+        assert_eq!(
+            config.graph_selection_from(None).addon,
+            Ok(GraphAddon::Neo4j)
+        );
+        let misspelt = from_yaml("backend: ollama\naddons: {grph: graphiti}\n");
+        assert_eq!(misspelt.addons.graph, None);
+        assert_eq!(misspelt.addons.unknown, ["grph"]);
+        assert_eq!(
+            misspelt.graph_selection_from(None).source,
+            GraphSource::Default
+        );
+    }
+
+    fn wiki_source_name(source: WikiSource) -> &'static str {
+        match source {
+            WikiSource::Addons => "addons",
+            WikiSource::Default => "default",
+        }
+    }
+
+    /// The word table, the problem texts and the per-tenant result are pinned by the
+    /// rows tests/test_addons_config.py reads against `engram_addons.py`.
+    #[test]
+    fn wiki_cases_match_the_shared_fixture() {
+        let fixture = alias_fixture();
+        let cases = fixture["wiki_cases"].as_array().unwrap();
+        assert!(cases.len() >= 30, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let config = from_yaml(&real_vaults(case["yaml"].as_str().unwrap()));
+            let selection = config.wiki_selection();
+            assert_eq!(
+                selection.raw,
+                case["expected_raw"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                selection.mode.as_ref().ok().map(|mode| mode.name()),
+                case["expected_mode"].as_str(),
+                "{name}"
+            );
+            if let Err(raw) = &selection.mode {
+                assert_eq!(raw, &selection.raw, "{name}");
+            }
+            assert_eq!(
+                wiki_source_name(selection.source),
+                case["expected_source"].as_str().unwrap(),
+                "{name}"
+            );
+            let expected: Vec<&str> = case["expected_tenants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tenant| tenant.as_str().unwrap())
+                .collect();
+            assert_eq!(config.wiki_tenants(), expected, "{name}");
+            assert_eq!(
+                config.wiki_problem().as_deref(),
+                case["expected_problem"].as_str(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Unknown never fails the load: the config loads, the wiki is off everywhere
+    /// and the problem is reported. A number, a list and a mapping load too, so a
+    /// later 2.x can change the value's shape without taking recall down here.
+    #[test]
+    fn a_non_word_value_loads_with_the_wiki_off() {
+        for (value, raw) in [
+            ("3", "3"),
+            ("[auto]", "(a list)"),
+            ("{enabled: true}", "(a mapping)"),
+            ("maybe", "maybe"),
+            ("Auto", "Auto"),
+        ] {
+            let yaml = format!(
+                "backend: ollama\naddons: {{wiki: {value}}}\ntenants:\n  t:\n    vault: /vaults/t\n"
+            );
+            let config = from_yaml(&real_vaults(&yaml));
+            let selection = config.wiki_selection();
+            assert_eq!(selection.mode, Err(raw.to_string()), "{value}");
+            assert_eq!(selection.raw, raw, "{value}");
+            assert_eq!(selection.source, WikiSource::Addons, "{value}");
+            assert!(config.wiki_tenants().is_empty(), "{value}");
+            let problem = config.wiki_problem().expect(value);
+            assert!(problem.contains(raw), "{problem}");
+            assert!(config.addons.unknown.is_empty(), "{value}");
+        }
+    }
+
+    /// The value is kept as written, so a save round-trips it, and an absent or
+    /// null key adds nothing to the rendered config.
+    #[test]
+    fn the_wiki_value_round_trips_as_written() {
+        for yaml in [
+            "addons: {wiki: yes}\n",
+            "addons: {wiki: 'Off'}\n",
+            "addons: {wiki: false}\n",
+            "addons: {wiki: 3}\n",
+            "addons: {wiki: [a, b]}\n",
+            "addons: {graph: sqlite, wiki: auto}\n",
+        ] {
+            let config = from_yaml(&format!("backend: ollama\n{yaml}"));
+            assert!(config.addons.wiki.is_some(), "{yaml}");
+            assert!(!config.addons.is_empty(), "{yaml}");
+            let rendered = serde_yaml::to_string(&config).unwrap();
+            let again: Config = serde_yaml::from_str(&rendered).unwrap();
+            assert_eq!(again.addons, config.addons, "{yaml}: {rendered}");
+            assert_eq!(again.wiki_selection(), config.wiki_selection(), "{yaml}");
+        }
+        for yaml in ["addons: {wiki: ~}\n", "addons:\n  wiki:\n", "addons: {}\n"] {
+            let config = from_yaml(&format!("backend: ollama\n{yaml}"));
+            assert_eq!(config.addons.wiki, None, "{yaml}");
+            assert!(config.addons.is_empty(), "{yaml}");
+            assert!(
+                !serde_yaml::to_string(&config).unwrap().contains("addons"),
+                "{yaml}"
+            );
+        }
+    }
+
+    /// `addons.wiki` is the one typed-nothing key: it never makes a config
+    /// unloadable, whatever it holds, while `addons.graph` still does.
+    #[test]
+    fn addons_wiki_accepts_any_yaml_value_but_graph_stays_typed() {
+        for value in ["~", "3", "1.5", "[a]", "{a: 1}", "'x'", "true", "'  '"] {
+            serde_yaml::from_str::<Config>(&format!("addons: {{wiki: {value}}}\n"))
+                .unwrap_or_else(|error| panic!("{value}: {error}"));
+        }
+        assert!(serde_yaml::from_str::<Config>("addons: {graph: 3, wiki: auto}\n").is_err());
+    }
+
+    #[test]
+    fn an_empty_or_null_addons_block_is_the_default() {
+        for yaml in [
+            "backend: ollama\naddons:\n",
+            "backend: ollama\naddons: {}\n",
+            "backend: ollama\naddons: ~\n",
+            "backend: ollama\naddons: {graph: null}\n",
+            "backend: ollama\n",
+        ] {
+            let config = from_yaml(yaml);
+            assert_eq!(config.addons, Addons::default(), "{yaml:?}");
+            assert_eq!(
+                config.graph_selection_from(None).addon,
+                Ok(GraphAddon::Sqlite),
+                "{yaml:?}"
+            );
+        }
+    }
+
+    /// `addons.graph` is typed like every other key: a non-string is a parse error,
+    /// not a silent default.
+    #[test]
+    fn a_non_string_addons_graph_is_a_type_error() {
+        for yaml in [
+            "addons: {graph: 3}\n",
+            "addons: {graph: [sqlite]}\n",
+            "addons: sqlite\n",
+        ] {
+            assert!(
+                serde_yaml::from_str::<Config>(yaml).is_err(),
+                "{yaml:?} must not parse"
+            );
+        }
+    }
+
+    /// The malformed `addons:` shapes the Python helper must report too: the same rows
+    /// (tests/fixtures/addon_aliases.json `unloadable_cases`) are read by
+    /// tests/test_addons_config.py against `engram_addons.config_error`.
+    #[test]
+    fn the_shared_unloadable_cases_do_not_load() {
+        let fixture = alias_fixture();
+        let cases = fixture["unloadable_cases"].as_array().unwrap();
+        assert!(cases.len() >= 20, "{}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let yaml = case["yaml"].as_str().unwrap();
+            // Either serde refuses the shape or `validate()` refuses the value.
+            let loaded = serde_yaml::from_str::<Config>(yaml)
+                .map_err(|e| e.to_string())
+                .and_then(|config| config.validate().map_err(|e| e.to_string()));
+            assert!(loaded.is_err(), "{name}: {yaml:?} must not load");
+        }
+    }
+
+    #[test]
+    fn addons_graph_round_trips_and_wins_over_graph_backend() {
+        let config = from_yaml("addons: {graph: graphiti}\ngraph: {backend: native}\n");
+        let rendered = serde_yaml::to_string(&config).unwrap();
+        let again: Config = serde_yaml::from_str(&rendered).unwrap();
+        assert_eq!(again.addons, config.addons);
+        assert_eq!(
+            config.graph.backend, "native",
+            "the legacy key is kept as written"
+        );
+        let selection = config.graph_selection_from(None);
+        assert_eq!(selection.addon, Ok(GraphAddon::Graphiti));
+        assert_eq!(selection.source, GraphSource::Addons);
     }
 
     #[test]

@@ -1,0 +1,116 @@
+name: Graphiti live (Neo4j service)
+
+# Opt-in. The main CI workflow never touches a database: its Graphiti tests use a fake
+# Cypher endpoint and stub interpreters. This one runs the Graphiti add-on against a
+# REAL Neo4j service container, the only place the writer's schema (graphiti-core's
+# Entity / RELATES_TO / Episodic nodes) and the Rust reader's Cypher meet:
+#
+#   * the Rust read side over a hand-seeded graph (facts, stats, neighbours, tenant
+#     isolation, superseded edges);
+#   * the real Python writer (graph_sync --insert via memory_graph_insert), recall, the
+#     MCP tools, graph_maint --refresh-changed, export --verify and reconcile, with a
+#     stub engram_llm (canned extractions, deterministic embedder): no model, no network
+#     beyond the package install;
+#   * the Rust reads over what that writer wrote.
+#
+# Runs on manual dispatch, and on pull requests that touch the Graphiti footprint. The
+# service listens on 17474/17687 of the runner, never on 7474/7687; the tests refuse
+# those loopback ports outright (tests/graphiti_live_env.py,
+# crates/engram-graph/tests/graphiti_live.rs) and refuse a database that is not empty.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "graph/**"
+      - "**/graphiti.rs"
+      - "daemon/**"
+      - "crates/engram-graph/**"
+      - "bin/engram_addons.py"
+      - "bin/engram_tenant.py"
+      - "tests/graphiti_live_env.py"
+      - "tests/test_graphiti_live.py"
+      - "tests/test_graphiti_live_guards.py"
+      - ".github/workflows/graphiti-live.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The opt-in the live tests read. A throwaway database: this password protects
+  # nothing and exists only for the lifetime of the service container below.
+  ENGRAM_TEST_NEO4J_HTTP: http://127.0.0.1:17474
+  ENGRAM_TEST_NEO4J_BOLT: bolt://127.0.0.1:17687
+  ENGRAM_TEST_NEO4J_USER: neo4j
+  ENGRAM_TEST_NEO4J_PASSWORD: engram-live-test
+
+jobs:
+  graphiti-live:
+    name: graphiti (Neo4j service)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      neo4j:
+        image: neo4j:5.26-community
+        env:
+          NEO4J_AUTH: neo4j/engram-live-test
+        ports:
+          - 17474:7474
+          - 17687:7687
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The installer's route: a venv built by uv from the pinned requirements file. The
+      # live Python test runs under that interpreter, exactly as the writer does.
+      - name: Build the add-on venv with uv
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet uv
+          uv venv "$RUNNER_TEMP/graph-venv"
+          uv pip install --quiet --python "$RUNNER_TEMP/graph-venv/bin/python" -r graph/requirements.txt
+          echo "GRAPH_PY=$RUNNER_TEMP/graph-venv/bin/python" >> "$GITHUB_ENV"
+          # The graph the Python test keeps (and describes here) for the second Rust test.
+          echo "ENGRAM_TEST_SEED_FILE=$RUNNER_TEMP/graphiti-live-seed.json" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: graphiti-live
+      - name: Wait for the Neo4j service
+        run: |
+          set -uo pipefail
+          for attempt in $(seq 1 60); do
+            if curl -fsS -u "neo4j:$ENGRAM_TEST_NEO4J_PASSWORD" -H 'Content-Type: application/json' \
+                 -d '{"statements":[{"statement":"RETURN 1"}]}' \
+                 "$ENGRAM_TEST_NEO4J_HTTP/db/neo4j/tx/commit" > /dev/null; then
+              echo "Neo4j answered after $attempt attempt(s)"; exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::the Neo4j service did not come up"; exit 1
+      # Pure guards, no database: the refusals the live steps below rely on.
+      - name: The live-test guards
+        run: |
+          set -euo pipefail
+          "$GRAPH_PY" tests/test_graphiti_live_guards.py
+      # 1. Needs an EMPTY database: it seeds by hand and removes its own groups.
+      - name: Rust reads over a hand-seeded graph
+        run: >-
+          cargo test --locked -p engram-graph --features graphiti --test graphiti_live
+          -- --ignored --exact live_reads_over_a_hand_seeded_graph
+      # 2. Needs an EMPTY database too; keeps what it wrote, for step 3.
+      - name: Python writer, recall, MCP tools and maintenance against the real Neo4j
+        run: |
+          set -euo pipefail
+          "$GRAPH_PY" tests/test_graphiti_live.py | tee "$RUNNER_TEMP/live.out"
+          if grep -qi '^skip' "$RUNNER_TEMP/live.out"; then
+            echo "::error::the live Python test skipped; the opt-in environment is not reaching it"; exit 1
+          fi
+      - name: Rust reads over what the Python writer wrote
+        run: >-
+          cargo test --locked -p engram-graph --features graphiti --test graphiti_live
+          -- --ignored --exact live_reads_what_the_python_writer_wrote

@@ -286,6 +286,26 @@ def _llamacpp_generate(prompt: str, role: str, cfg, *, audit_kind: str = "genera
     return text
 
 
+def _llamacpp_ping(cfg) -> str:
+    """Health without generating: GET /models must answer (auth included). Raises on
+    an HTTP/auth/connection failure, like _llamacpp_generate. llama-server ignores the
+    request's `model` field (and reports the gguf path as the id unless started with
+    --alias), so a name mismatch is NOT fatal: it is returned as a note ("" = none)."""
+    lc = cfg.get("llama_cpp", {})
+    url = (lc.get("url") or "http://localhost:8080/v1").rstrip("/")
+    headers = {}
+    if lc.get("api_key"):
+        headers["Authorization"] = f"Bearer {lc['api_key']}"
+    req = urllib.request.Request(f"{url}/models", headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.loads(r.read().decode())
+    ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
+    want = lc.get("model")
+    if want and want not in ids:
+        return f"model {want!r} not listed by the server (models: {ids}); a single-model llama-server serves any name"
+    return ""
+
+
 def _ollama_generate(prompt: str, role: str, cfg, *, audit_kind: str = "generation") -> str:
     oc = cfg.get("ollama", {})
     options = {
@@ -617,7 +637,16 @@ def health(cfg=None, force=False) -> dict:
         return _HEALTH_CACHE["result"]
     cfg = _cfg(cfg)
     b = backend(cfg)
-    out = {"backend": b, "tier": tier(cfg), "generate": False, "embed": False, "detail": ""}
+    out = {"backend": b, "generate": False, "embed": False, "detail": ""}
+    # `tier` selects a model preset for Ollama only. Reported for every backend,
+    # it read "tier: small" beside a llama.cpp server running one large model;
+    # the other backends report the model they will actually call.
+    if b == "ollama":
+        out["tier"] = tier(cfg)
+    else:
+        model = (cfg.get(b) or {}).get("model") if isinstance(cfg.get(b), dict) else None
+        if model:
+            out["model"] = model
     try:
         if b == "claude":
             cc = cfg.get("claude", {})
@@ -627,7 +656,12 @@ def health(cfg=None, force=False) -> dict:
             # real round-trip through the proxy — a --version check wouldn't exercise auth
             _ccg_generate("reply ok", "triage", cfg, audit_kind="health")
         elif b == "llama_cpp":
-            _llamacpp_generate("reply ok", "triage", cfg, audit_kind="health")
+            # No generation: a single-session server (Strata's solo path) replaces the cached
+            # conversation of whatever chat it served last with this probe, so a 10-min
+            # generate probe cost every idle chat a full prompt re-read.
+            note = _llamacpp_ping(cfg)
+            if note:
+                out["detail"] = note
         else:
             _ollama_generate("reply ok", "triage", cfg, audit_kind="health")
         out["generate"] = True
@@ -655,7 +689,8 @@ def main():
         print(json.dumps(embed(sys.stdin.read().strip(), cfg))); return
     # default / --check
     h = health(cfg)
-    print(f"backend: {h['backend']}   tier: {h['tier']}")
+    print(f"backend: {h['backend']}   " + (f"tier: {h['tier']}" if "tier" in h
+                                            else f"model: {h.get('model', '?')}"))
     if h["backend"] == "ollama":
         print(f"ollama host: {_ollama_host(cfg)}")
         for role in ("harvest", "triage", "distill", "injection", "verify", "similarity"):

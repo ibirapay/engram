@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _run(cands, ag=None, verdict=lambda body: "SAFE", apply=False, clock_step=0.0, raw=None, cfg_extra=None):
+def _run(cands, ag=None, verdict=lambda body: "SAFE", apply=False, clock_step=0.0, raw=None, cfg_extra=None, now=1_800_000_000):
     """Drive main() on a temp store. cands: [(name, provenance, confidence, tag, age_hours)];
     candidates with the same tag embed identically (cosine 1), different tags are orthogonal.
     Returns (decisions in order, staging dir)."""
@@ -25,7 +25,6 @@ def _run(cands, ag=None, verdict=lambda body: "SAFE", apply=False, clock_step=0.
         tag = next((t for t in text.split() if t.startswith("tag-")), "tag-none")
         i = tags.setdefault(tag, len(tags))
         return [1.0 if k == i else 0.0 for k in range(64)]
-    now = 1_800_000_000
     for name, prov, conf, tag, age_h in cands:
         p = staging / name
         p.write_text(f"---\nname: {name[:-3]}\ndescription: {tag} candidate\nmetadata:\n  type: project\n"
@@ -193,6 +192,34 @@ def test_review_round_graduation():
     print("ok — review round: no-verdict is a failure, unreadable is held, calls capped, secrets before the model")
 
 
+def test_staging_ttl_expires_without_auto_graduation():
+    """Expiry is housekeeping: it follows --apply, not auto_graduate.enabled, so an install that
+    never turned auto-graduation on does not grow .staging/ forever. Without --apply nothing moves."""
+    import time
+    real_now = time.time()
+    cands = [("old_one.md", "user-direct", 0.9, "tag-old", 30 * 24),    # 30 days > ttl 14
+             ("young_one.md", "user-direct", 0.9, "tag-young", 2 * 24)]
+    ag = {"enabled": False, "staging_ttl_days": 14}
+
+    # enabled=false + --apply: the old candidate is expired (recoverable), the young one stays
+    # and is NOT graduated (the lights-out switch still gates that).
+    decisions, staging = _run(cands, ag=ag, apply=True, now=real_now)
+    assert not (staging / "old_one.md").exists() and (staging / ".expired" / "old_one.md").exists(), \
+        sorted(p.name for p in staging.rglob("*"))
+    assert (staging / "young_one.md").exists()
+    assert [d["file"] for d in decisions] == ["young_one.md"] and decisions[0]["action"] == "would-graduate", decisions
+
+    # no --apply: report only, nothing moves
+    _, staging = _run(cands, ag=ag, apply=False, now=real_now)
+    assert (staging / "old_one.md").exists() and (staging / "young_one.md").exists()
+    assert not (staging / ".expired").exists(), sorted(p.name for p in staging.rglob("*"))
+
+    # enabled=true behaves the same way for the sweep
+    _, staging = _run(cands, ag={"enabled": True, "staging_ttl_days": 14}, apply=True, now=real_now)
+    assert (staging / ".expired" / "old_one.md").exists() and not (staging / "old_one.md").exists()
+    print("ok — staged candidates past staging_ttl_days expire under --apply even with auto_graduate off; dry run moves nothing")
+
+
 def test_one_graduation_at_a_time():
     """A timed-out pipeline can leave stage-apply running; a second one must not run beside it."""
     import fcntl
@@ -222,4 +249,5 @@ if __name__ == "__main__":
     test_near_copy_in_the_same_run_drops()
     test_activity_summary_reports_ttl_and_model_time()
     test_review_round_graduation()
+    test_staging_ttl_expires_without_auto_graduation()
     test_one_graduation_at_a_time()

@@ -65,6 +65,12 @@ pub fn looks_secret(text: &str) -> bool {
     secret_re().is_match(text)
 }
 
+/// The byte range of the first secret-looking substring, if any. For callers
+/// that must judge a hit in context (a file name is not prose).
+pub fn find_secret(text: &str) -> Option<std::ops::Range<usize>> {
+    secret_re().find(text).map(|m| m.range())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

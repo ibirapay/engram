@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -19,7 +20,6 @@ ATLAS_ROOT = Path(__file__).resolve().parent
 DIST = ATLAS_ROOT / "dist"
 ENGRAM_BIN = Path(os.environ.get("ENGRAM_BIN", Path.home() / ".claude"))
 PROJECTS_ROOT = Path.home() / ".claude" / "projects"
-GRAPH_DB = Path(os.environ.get("ENGRAM_GRAPH_DB", ENGRAM_BIN / "index" / "graph.db"))
 RUST_API = os.environ.get("ENGRAM_RUST_API", "http://127.0.0.1:8787")
 LINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -73,8 +73,54 @@ try:
 except Exception:
     _tenant = None
 
+# Add-on selection (engram_addons.graph_raw), loaded from ENGRAM_BIN the same NON-FATAL way:
+# an installed bin/ that predates the module must leave the editor reading graph.backend
+# as before, never fail startup.
+_addons = None
+try:
+    _addons_spec = importlib.util.spec_from_file_location(
+        "engram_addons_atlas", ENGRAM_BIN / "engram_addons.py")
+    if _addons_spec and _addons_spec.loader:
+        _addons_mod = importlib.util.module_from_spec(_addons_spec)
+        sys.modules[_addons_spec.name] = _addons_mod
+        _addons_spec.loader.exec_module(_addons_mod)
+        if hasattr(_addons_mod, "graph_raw"):
+            _addons = _addons_mod
+except Exception:
+    _addons = None
+
+# Graph reads (engram_graph_query.py), loaded from ENGRAM_BIN ONLY and NON-FATALLY like the
+# modules above: the helper and the engram-graph-query binary it spawns always come from the
+# same install, never from a checkout. Absent or too old, coverage degrades to "unknown"
+# plus a warning; atlas never reads the graph itself.
+_gq = None
+_gq_error = ""
+try:
+    _gq_spec = importlib.util.spec_from_file_location(
+        "engram_graph_query_atlas", ENGRAM_BIN / "engram_graph_query.py")
+    if _gq_spec and _gq_spec.loader:
+        _gq_mod = importlib.util.module_from_spec(_gq_spec)
+        sys.modules[_gq_spec.name] = _gq_mod
+        _gq_spec.loader.exec_module(_gq_mod)
+        if all(hasattr(_gq_mod, name) for name in
+               ("evidence", "synced_files", "is_stale", "GraphQueryError")):
+            _gq = _gq_mod
+except Exception:
+    _gq = None
+if _gq is None:
+    _gq_error = ("engram_graph_query.py is missing or too old in %s; re-run install.sh"
+                 % ENGRAM_BIN)
+
 _snapshot_cache: dict[str, tuple[float, dict]] = {}
+# synced-files answer for Pending: the page polls every 5 s, the graph is asked at most once
+# per _PENDING_TTL (the snapshot's TTL). Keyed by the slug set; failures are cached too.
+_pending_cache: tuple[tuple, float, object] | None = None
+_PENDING_TTL = 15.0
+_PENDING_TIMEOUT_MS = 4000      # below the page's 5 s poll
 _model_cache: tuple[float, dict] | None = None
+_addons_cache: tuple[float, dict] | None = None
+_ADDONS_TTL = 30.0
+_ADDONS_TIMEOUT_S = 5.0
 
 
 def _project_dirs() -> list[Path]:
@@ -89,32 +135,6 @@ def _project_dirs() -> list[Path]:
             seen.add(store.resolve())
             out.append(store.parent)
     return sorted(out)
-
-
-def _graph_project() -> str:
-    """The store the graph belongs to: the engram.env pin (the legacy graph is one
-    unscoped group built from it; the native graph is keyed by it). "-root" was
-    hard-coded here, which is one particular host's slug: everywhere else every
-    memory showed coverage "unknown" and no shared-entity edge was ever drawn."""
-    try:
-        for line in (ENGRAM_BIN / "engram.env").read_text().splitlines():
-            line = line.strip().removeprefix("export ").strip()
-            if line.startswith("CLAUDE_MEMORY_SLUG="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'") or "-root"
-    except OSError:
-        pass
-    return "-root"
-
-
-def _graph_rows(sql: str, params: tuple = ()) -> list[dict]:
-    """Read-only query against the SQLite graph (`graph.db`). Raises on failure."""
-    import sqlite3
-    con = sqlite3.connect(f"file:{GRAPH_DB}?mode=ro", uri=True, timeout=5)
-    con.row_factory = sqlite3.Row
-    try:
-        return [dict(row) for row in con.execute(sql, params)]
-    finally:
-        con.close()
 
 
 def _project_label(project_id: str) -> str:
@@ -144,56 +164,78 @@ def _wiki_suffix(cfg: dict) -> str:
     return str(ui.get("wiki_host_suffix") or "home.arpa").strip().strip(".")
 
 
-def _slug_owner():
-    """Return a slug -> tenant-name lookup, resolved once (config read a single
-    time) so _inventory doesn't reload config per project. Untenanted / module
-    absent -> every slug maps to None."""
+def _ownership():
+    """(tenanted, lookup): `lookup` maps slug -> owning tenant name (None for a slug no
+    tenant claims), the config read a single time so _inventory doesn't reload it per
+    project. `tenanted` is False when the install is untenanted or the tenant module is
+    absent: the lookup then answers None for every slug although the legacy tenant owns them
+    all, so the two cases must not be confused."""
     if _tenant is None:
-        return lambda _slug: None
+        return False, lambda _slug: None
     try:
         cfg = base.memory_ai.load()
         if not _tenant.tenancy_enabled(cfg):
-            return lambda _slug: None
+            return False, lambda _slug: None
         mapping: dict[str, str] = {}
         for name in _tenant.names(cfg):
             for slug in _tenant.resolve(cfg, name).slugs:
                 mapping[str(slug)] = name
-        return lambda slug: mapping.get(slug)
+        return True, lambda slug: mapping.get(slug)
     except Exception:
-        return lambda _slug: None
+        return False, lambda _slug: None
 
 
-def _graph_done(slug: str) -> set[str]:
-    """The FILENAMES of a slug's memories the graph has fully synced (a commit
-    marker is set). Empty when the graph has nothing for the slug. Never raises."""
+def _slug_owner():
+    """slug -> tenant-name lookup (None for an unowned slug or an untenanted install)."""
+    return _ownership()[1]
+
+
+def _graph_slugs(slugs, ownership=None) -> list[str]:
+    """The stores worth asking the graph about: every slug on an untenanted install (the
+    legacy tenant owns all of them), only the tenant-owned ones otherwise. An unowned store
+    is never sent: it has no graph scope, and that is not a failure."""
+    tenanted, owner = ownership or _ownership()
+    return [slug for slug in slugs if not tenanted or owner(slug)]
+
+
+def _graph_config():
     try:
-        return {row["file"] for row in _graph_rows(
-            "SELECT file FROM memories WHERE slug = ? AND sha IS NOT NULL", (slug,))}
+        return _config_path()
     except Exception:
-        return set()
+        return None     # the helper then resolves $ENGRAM_CONFIG / <ENGRAM_BIN>/engram.yaml
 
 
-def _stale_count(project_dir: Path, graphed_names: set[str]) -> int:
-    """Among a store's already-synced files, how many were EDITED after the sync and
-    so need re-extraction: the file's mtime is newer than the graph's `synced_at`.
+def _graph_call(verb: str, slugs: list[str], **kw) -> tuple[dict, str]:
+    """({slug: row}, "") from engram-graph-query, or ({}, why) when the graph cannot be
+    asked at all (helper absent, binary absent or too old, crash, timeout, refused).
     Never raises."""
-    if not graphed_names:
-        return 0
+    if _gq is None:
+        return {}, _gq_error
     try:
-        synced = {row["file"]: row["synced_at"] or 0 for row in _graph_rows(
-            "SELECT file, synced_at FROM memories WHERE slug = ? AND sha IS NOT NULL",
-            (project_dir.name,))}
-    except Exception:
-        return 0
-    store = project_dir / "memory"
-    stale = 0
-    for name in graphed_names:
-        try:
-            if int((store / name).stat().st_mtime) > int(synced.get(name, 0)):
-                stale += 1
-        except OSError:
-            continue
-    return stale
+        fn = _gq.evidence if verb == "evidence" else _gq.synced_files
+        return fn(slugs, config=_graph_config(), engram_bin=ENGRAM_BIN, **kw), ""
+    except Exception as error:      # GraphQueryError and anything unforeseen
+        return {}, str(error) or error.__class__.__name__
+
+
+def _row_problem(row) -> tuple[str, str]:
+    """('', '') for an ok row, ('unowned', '') for a store no tenant owns (not a failure),
+    else ('failed', why)."""
+    if not isinstance(row, dict):
+        return "failed", "engram-graph-query returned no row for this store"
+    if row.get("ok") is True:
+        return "", ""
+    error = row.get("error") if isinstance(row.get("error"), dict) else {}
+    kind = error.get("kind") if isinstance(error.get("kind"), str) else "backend"
+    if kind == "unowned_store":
+        return "unowned", ""
+    message = error.get("message") if isinstance(error.get("message"), str) else ""
+    return "failed", "%s: %s" % (kind, message) if message else kind
+
+
+def _unavailable_warning(why: str, count: int | None = None) -> str:
+    scope = "" if count is None else " for %d store%s" % (count, "" if count == 1 else "s")
+    return "Graph coverage is unavailable%s: %s" % (scope, why[:300])
 
 
 def _area_count(project_dir: Path, area: str) -> int:
@@ -233,51 +275,76 @@ def _inventory(scope: str) -> tuple[list[dict], list[dict]]:
                 "type": meta.get("type", "reference").lower(),
                 "mtime": int(path.stat().st_mtime),
                 "links": sorted(set(x.strip() for x in LINK_RE.findall(raw) if x.strip())),
-                "indexStatus": "unknown" if project_id != _graph_project() else "unindexed",
+                "indexStatus": "unknown",
             })
     return projects, nodes
 
 
 def _graph_evidence(nodes: list[dict]) -> tuple[list[dict], list[str]]:
+    """Coverage and shared-entity edges for every store that has a graph scope.
+
+    ONE engram-graph-query `evidence` call for the owned stores that have memories on disk
+    (graphiti answers per tenant group, sqlite per store; the binary decides). Per store with
+    an ok row, a file is
+
+      absent from the row  -> unindexed
+      partial              -> incomplete   (the graph has a record but not the content)
+      indexed + edited     -> stale        (sha256 against the writer state, else mtime)
+      indexed              -> indexed
+
+    A store no tenant owns, and a store whose row failed, keeps "unknown"; only failures
+    (and an unreachable helper or binary) warn. Edges join memories of ONE store: none
+    crosses a store or a tenant."""
     warnings: list[str] = []
-    graph_project = _graph_project()
-    root_by_file = {n["file"]: n for n in nodes if n["project"] == graph_project}
-    if not root_by_file:
+    by_store: dict[str, list[dict]] = {}
+    for node in nodes:
+        by_store.setdefault(node["project"], []).append(node)
+    for node in nodes:
+        node["entityCount"] = 0
+    targets = _graph_slugs(by_store)
+    if not targets:
         return [], warnings
-    return _native_graph_evidence(nodes, root_by_file, graph_project, warnings)
-
-
-def _native_graph_evidence(nodes, root_by_file, slug, warnings):
-    """Coverage and shared entities from the SQLite graph. A memory with a commit
-    marker is indexed; a row without one is mid-sync or failed (stale); no row at
-    all is unindexed. Entities are the live facts' endpoints plus active triples'
-    subject/object."""
-    try:
-        rows = _graph_rows(
-            "SELECT m.file AS file, m.sha IS NOT NULL AS current, "
-            "(SELECT group_concat(x, char(31)) FROM ("
-            "  SELECT f.subject AS x FROM facts f WHERE f.memory_id = m.id AND f.valid_until IS NULL AND f.subject IS NOT NULL "
-            "  UNION SELECT f.object FROM facts f WHERE f.memory_id = m.id AND f.valid_until IS NULL AND f.object IS NOT NULL "
-            "  UNION SELECT t.subject FROM triples t WHERE t.memory_id = m.id AND t.status = 'active' AND t.valid_until IS NULL "
-            "  UNION SELECT t.object FROM triples t WHERE t.memory_id = m.id AND t.status = 'active' AND t.valid_until IS NULL"
-            ")) AS entities "
-            "FROM memories m WHERE m.slug = ?", (slug,))
-    except Exception:
-        warnings.append("Entity connections are temporarily unavailable.")
-        return [], warnings
-    node_entities: dict[str, set[str]] = {}
-    for node in root_by_file.values():
-        node["indexStatus"] = "unindexed"
-    for row in rows:
-        node = root_by_file.get(row["file"])
-        if not node:
+    rows, why = _graph_call("evidence", targets)
+    if why:
+        return [], [_unavailable_warning(why)]
+    edges: list[dict] = []
+    failed: dict[str, list[str]] = {}
+    for slug in targets:
+        row = rows.get(slug)
+        problem, reason = _row_problem(row)
+        if problem == "unowned":
             continue
-        node["indexStatus"] = "indexed" if row["current"] else "stale"
-        node_entities[node["id"]] = {e for e in (row["entities"] or "").split("\x1f") if e}
-    return _shared_entity_edges(nodes, node_entities), warnings
+        if problem:
+            failed.setdefault(reason, []).append(slug)
+            continue
+        evidence = {entry["file"]: entry for entry in row.get("files") or []
+                    if isinstance(entry, dict) and isinstance(entry.get("file"), str)}
+        store = PROJECTS_ROOT / slug / "memory"
+        node_entities: dict[str, set[str]] = {}
+        for node in by_store[slug]:
+            entry = evidence.get(node["file"])
+            if entry is None:
+                node["indexStatus"] = "unindexed"
+                continue
+            state = entry.get("state")
+            if state == "partial":
+                node["indexStatus"] = "incomplete"
+            elif state == "indexed":
+                node["indexStatus"] = ("stale" if _gq.is_stale(store / node["file"], entry) is True
+                                       else "indexed")
+            else:
+                continue            # a state this atlas does not know stays "unknown"
+            node_entities[node["id"]] = {e for e in entry.get("entities") or []
+                                         if isinstance(e, str) and e}
+        edges += _shared_entity_edges(by_store[slug], node_entities)
+    for reason, slugs in failed.items():
+        warnings.append(_unavailable_warning(reason, len(slugs)))
+    return edges, warnings
 
 
 def _shared_entity_edges(nodes: list[dict], node_entities: dict[str, set[str]]) -> list[dict]:
+    """Edges between the memories of ONE store (`nodes` and `node_entities` are that
+    store's); the hub cap is per store too."""
     for node in nodes:
         node["entityCount"] = len(node_entities.get(node["id"], set()))
     # Hub entities ("user", "gateway", "main") sit in hundreds of memories and say
@@ -338,7 +405,7 @@ def _build_snapshot(scope: str) -> dict:
     wiki = _wiki_edges(nodes)
     shared, warnings = _graph_evidence(nodes)
     edges = wiki + shared
-    counts = {"indexed": 0, "unindexed": 0, "stale": 0, "unknown": 0}
+    counts = {"indexed": 0, "unindexed": 0, "stale": 0, "incomplete": 0, "unknown": 0}
     for node in nodes:
         counts[node["indexStatus"]] = counts.get(node["indexStatus"], 0) + 1
     revision_payload = [(n["id"], n["mtime"], n["indexStatus"]) for n in nodes]
@@ -371,6 +438,11 @@ def _config_path() -> Path:
     return base.memory_ai.CONFIG_PATH
 
 
+def _addons_error(cfg: dict) -> str:
+    """Why Rust refuses to load this config's `addons:` block ("" when it loads)."""
+    return (_addons.config_error(cfg) if _addons and hasattr(_addons, "config_error") else None) or ""
+
+
 def _config_revision() -> str:
     try:
         return hashlib.sha256(_config_path().read_bytes()).hexdigest()[:16]
@@ -382,13 +454,37 @@ def _editable_config(cfg: dict) -> dict:
     llama = cfg.get("llama_cpp", {}) or {}
     embed = cfg.get("embed", {}) or {}
     graph = cfg.get("graph", {}) or {}
+    # The file's selection (no environment override: the editor edits the file), read
+    # the way the daemon and the Rust binaries read it. Without the helper, today's line.
+    graph_backend = (_addons.graph_raw(cfg) if _addons
+                     else graph.get("backend", "sqlite"))
+    # Shown as the canonical name when the helper knows the spelling (`graphiti_compat`
+    # is `graphiti`), the raw value otherwise: the same view the Rust editor returns.
+    if _addons and hasattr(_addons, "canonical_graph_addon"):
+        graph_backend = _addons.canonical_graph_addon(graph_backend) or graph_backend
     return {
         "backend": cfg.get("backend", ""),
         "llama_cpp": {key: llama.get(key, "") for key in ("url", "model", "timeout_seconds")},
         "embed": {key: embed.get(key, "") for key in ("provider", "url", "model", "dim")},
         # sqlite, matching Config::default_graph_backend and the daemon.
-        "graph": {"backend": graph.get("backend", "sqlite")},
+        "graph": {"backend": graph_backend},
     }
+
+
+def _same_graph_addon(requested: str, current: dict) -> bool:
+    """Whether `requested` is the file's own graph selection: the same value, or a
+    spelling that resolves to the same add-on (`graphiti_compat` and `graphiti`). An
+    unknown current value is unchanged only when sent back exactly."""
+    shown = _editable_config(current)["graph"]["backend"]
+    if requested == shown:
+        return True
+    if not _addons:
+        return False
+    raw = _addons.graph_raw(current)
+    if requested == raw:
+        return True
+    addon = _addons.canonical_graph_addon(requested)
+    return addon is not None and addon == _addons.canonical_graph_addon(raw)
 
 
 def _validate_config_patch(patch: dict, current: dict) -> tuple[dict, bool]:
@@ -428,9 +524,13 @@ def _validate_config_patch(patch: dict, current: dict) -> tuple[dict, bool]:
     if not isinstance(incoming_graph, dict):
         raise HTTPException(400, "graph must be an object")
     if "backend" in incoming_graph:
-        normalized["graph"]["backend"] = str(incoming_graph["backend"]).strip().lower()
-    if normalized["graph"]["backend"] not in ("sqlite",):
-        raise HTTPException(400, "unsupported graph backend")
+        requested = str(incoming_graph["backend"]).strip()
+        if not _same_graph_addon(requested, current):
+            # Changing the add-on needs the Rust editor: it knows what this build contains,
+            # asks for the confirmation and writes the right key. This fallback spawns
+            # nothing, so it only saves an unchanged selection.
+            raise HTTPException(
+                400, "changing the graph add-on needs the Rust API, which is unreachable")
     provider = str(normalized["embed"].get("provider", "")).strip().lower()
     if provider not in ("", "ollama", "fastembed", "llama_cpp", "openai"):
         raise HTTPException(400, "unsupported embedding provider")
@@ -464,7 +564,9 @@ def _write_config(editable: dict) -> str:
             old.pop("api_key", None)
     raw.setdefault("llama_cpp", {}).update(editable["llama_cpp"])
     raw.setdefault("embed", {}).update(editable["embed"])
-    raw.setdefault("graph", {}).update(editable["graph"])
+    # No graph key is written: this fallback accepts only an unchanged graph selection
+    # (`_validate_config_patch`), and an unchanged selection touches nothing, exactly as
+    # the Rust writer. A change goes through the Rust API.
     # Same directory and the same naming scheme as the Rust writer
     # (`engram.yaml.<secs>.<nanos>.<pid>.bak`). Two conventions in one directory
     # made the backup history unreadable, and second-granularity names collided
@@ -531,7 +633,8 @@ def _atlas_model_status(status: dict) -> dict:
 
 def _atlas_config_result(result: dict) -> dict:
     for source, target in (("read_only", "readOnly"), ("requires_reindex", "requiresReindex"),
-                           ("restart_required", "restartRequired")):
+                           ("restart_required", "restartRequired"), ("graph_addons", "graphAddons"),
+                           ("graph_switch", "graphSwitch")):
         if source in result:
             result[target] = result.pop(source)
     return result
@@ -610,11 +713,87 @@ def atlas_llm(limit: int = Query(300, ge=1, le=2000),
             "captured": "generation calls (python: engram_llm + graphiti)"}
 
 
+def _wiki_helper() -> bool:
+    """Whether the installed engram_addons.py knows the wiki add-on. One that predates
+    it is the old-helper case: the wiki then counts as on wherever a tenant has a vault,
+    which is what Atlas showed before the add-on existed."""
+    return bool(_addons) and all(
+        hasattr(_addons, name) for name in ("wiki_on", "wiki_mode", "wiki_raw", "wiki_problem"))
+
+
+def _wiki_tenant_on(cfg: dict, name: str, has_vault: bool) -> bool:
+    """Whether the wiki is on for one tenant (addons.wiki and the tenant's vault)."""
+    return bool(_addons.wiki_on(cfg, name)) if _wiki_helper() else has_vault
+
+
+def _wiki_report(cfg: dict, effective: bool) -> dict:
+    """The install-wide `wiki` block of /api/atlas/tenants. `mode` is auto | true | false,
+    or null for a value that is not a mode (and with an old helper); `raw` is the
+    canonical word or the trimmed text; `effective` is whether the wiki is on for at
+    least one tenant, as the caller counted it; `problem` is why the wiki cannot do what
+    the config asks, or null."""
+    if not _wiki_helper():
+        return {"mode": None, "raw": None, "effective": effective, "problem": None}
+    return {"mode": _addons.wiki_mode(cfg), "raw": _addons.wiki_raw(cfg),
+            "effective": effective, "problem": _addons.wiki_problem(cfg)}
+
+
+def _addons_binary() -> Path:
+    """The installed engram-app, from ENGRAM_BIN like every other helper Atlas runs: the
+    registry it reports is the one the running install was built with, never a checkout's."""
+    return ENGRAM_BIN / "rust" / "engram-app"
+
+
+def _addons_listing() -> dict:
+    """`engram-app addons list --json` for the live config, or an `available: false`
+    payload saying why. The command never fails on a bad config (the failure is part of
+    its report), so a non-zero exit or unparsable output means a missing or old binary."""
+    binary = _addons_binary()
+    unavailable = {"available": False, "binary": str(binary), "registry_version": None,
+                   "addons": [], "config": None}
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        return {**unavailable, "warning": "%s is missing; re-run install.sh" % binary}
+    try:
+        done = subprocess.run([str(binary), "--config", str(_config_path()), "addons", "list", "--json"],
+                              capture_output=True, text=True, timeout=_ADDONS_TIMEOUT_S, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {**unavailable, "warning": "engram-app addons list failed: %s" % str(exc)[:160]}
+    try:
+        report = json.loads(done.stdout) if done.returncode == 0 else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict) or not isinstance(report.get("addons"), list):
+        detail = (done.stderr or done.stdout).strip().splitlines()[-1:] or ["no output"]
+        return {**unavailable, "warning": "engram-app predates `addons list` or failed (exit %d): %s"
+                % (done.returncode, detail[0][:160])}
+    return {"available": True, "binary": str(binary), "warning": None,
+            "registry_version": report.get("registry_version"),
+            "addons": report["addons"], "config": report.get("config")}
+
+
+@app.get("/api/atlas/addons")
+def atlas_addons():
+    """The add-on registry of the installed binaries: every add-on (kind, name, summary,
+    contract version, capabilities, services, install deps, Cargo feature, aliases),
+    whether this build includes it (`compiled`) and whether engram.yaml selects it
+    (`selected`), plus the config's graph and wiki selection. Read-only; asked at most
+    once per _ADDONS_TTL."""
+    global _addons_cache
+    now = time.monotonic()
+    if _addons_cache and now - _addons_cache[0] < _ADDONS_TTL:
+        return _addons_cache[1]
+    listing = _addons_listing()
+    _addons_cache = (now, listing)
+    return listing
+
+
 @app.get("/api/atlas/tenants")
 def atlas_tenants():
     """The configured tenants and, for each, the memory stores (slugs) it owns,
-    its Qdrant collections, Graphiti group, vault, memory count, and the URL of
-    its SilverBullet vault (wiki-<name>.<suffix>). Read-only. Degrades to an
+    its Qdrant collections, Graphiti group, vault, memory count, whether the wiki
+    add-on is on for it (`wiki`) and, only then, the URL of its SilverBullet vault
+    (wiki-<name>.<suffix>; null otherwise). The install-wide `wiki` block carries
+    the mode. Read-only: `addons.wiki` is shown, never edited, here. Degrades to an
     untenanted payload if the tenant module is absent or no tenants are defined —
     atlas is fully usable untenanted."""
     try:
@@ -623,7 +802,8 @@ def atlas_tenants():
         cfg = {}
     suffix = _wiki_suffix(cfg)
     if _tenant is None or not _tenant.tenancy_enabled(cfg):
-        return {"enabled": False, "legacy": True, "suffix": suffix, "tenants": []}
+        return {"enabled": False, "legacy": True, "suffix": suffix, "tenants": [],
+                "wiki": _wiki_report(cfg, False)}
     counts = {project_dir.name: len(_memory_files(project_dir))
               for project_dir in _project_dirs()}
     out = []
@@ -631,6 +811,7 @@ def atlas_tenants():
         for name in _tenant.names(cfg):
             t = _tenant.resolve(cfg, name)
             slugs = [str(s) for s in t.slugs]
+            wiki_on = _wiki_tenant_on(cfg, name, bool(t.vault))
             out.append({
                 "name": name,
                 "label": t.label,
@@ -642,12 +823,29 @@ def atlas_tenants():
                 "wiki_collection": t.wiki_collection,
                 "graph_group": t.graph_group,
                 "count": sum(counts.get(s, 0) for s in slugs),
-                "wiki_url": f"https://wiki-{name}.{suffix}",
+                "wiki": wiki_on,
+                "wiki_url": f"https://wiki-{name}.{suffix}" if wiki_on else None,
             })
     except Exception as exc:
         return {"enabled": True, "legacy": False, "suffix": suffix,
-                "tenants": out, "warning": str(exc)[:180]}
-    return {"enabled": True, "legacy": False, "suffix": suffix, "tenants": out}
+                "tenants": out, "warning": str(exc)[:180],
+                "wiki": _wiki_report(cfg, any(row["wiki"] for row in out))}
+    return {"enabled": True, "legacy": False, "suffix": suffix, "tenants": out,
+            "wiki": _wiki_report(cfg, any(row["wiki"] for row in out))}
+
+
+def _synced_files_cached(slugs: list[str]) -> tuple[dict, str]:
+    """({slug: row}, why) from `synced-files`, asked at most once per _PENDING_TTL for the
+    same set of stores (the Pending page polls every 5 s). A failed ask is cached too: a
+    missing binary or a down Neo4j must not turn every poll into a spawn."""
+    global _pending_cache
+    key = tuple(sorted(slugs))
+    now = time.monotonic()
+    if _pending_cache and _pending_cache[0] == key and now - _pending_cache[1] < _PENDING_TTL:
+        return _pending_cache[2]
+    answer = _graph_call("synced_files", list(key), timeout_ms=_PENDING_TIMEOUT_MS)
+    _pending_cache = (key, now, answer)
+    return answer
 
 
 @app.get("/api/atlas/pending")
@@ -658,33 +856,74 @@ def atlas_pending():
     graph-harvest backlog: on-disk memories not yet extracted into the graph —
     each becomes a `harvest`-role generation call when the graph sync reaches it.
     `stale` is already-graphed memories edited since harvest, so they need
-    re-extraction (measured for the root store only — see `_stale_count`).
-    `staging` is memories awaiting consolidation (a distill call) and `quarantine`
-    memories awaiting review. EVERY store is returned (even fully-drained ones) so
-    the operator can confirm nothing is hidden. Read-only, derived from on-disk
-    state; degrades to zeros rather than 500 if anything is unreadable."""
-    owner = _slug_owner()
+    re-extraction, measured for every store with a graph scope (sha256 against the
+    writer state, else mtime against the sync time); `stale_unmeasured` counts the
+    graphed files for which neither is recorded. `staging` is memories awaiting
+    consolidation (a distill call) and `quarantine` memories awaiting review.
+    EVERY store is returned (even fully-drained ones) so the operator can confirm
+    nothing is hidden; a store no tenant owns has `graph_scope: false`. Read-only,
+    derived from on-disk state and one cached `synced-files` call; a graph that
+    cannot be asked gives zeros for the affected stores, `graph_known: false` on
+    each of them (counted in `totals.graph_unknown_stores`) and a `warnings` entry
+    rather than a 500; the zeros mean "unmeasured", never "drained"."""
+    ownership = _ownership()
+    owner = ownership[1]
+    project_dirs = _project_dirs()
+    listing = {d.name: {p.name for p in _memory_files(d)} for d in project_dirs}
+    targets = _graph_slugs([slug for slug, names in listing.items() if names], ownership)
+    rows, why = _synced_files_cached(targets) if targets else ({}, "")
+    warnings: list[str] = []
+    if why:
+        warnings.append(_unavailable_warning(why))
+    failed: dict[str, int] = {}
     stores = []
-    totals = {"graph": 0, "stale": 0, "staging": 0, "quarantine": 0, "pending": 0}
+    totals = {"graph": 0, "stale": 0, "stale_unmeasured": 0, "staging": 0, "quarantine": 0,
+              "pending": 0, "graph_unknown_stores": 0}
     tenant_rollup: dict[str, dict] = {}
-    for project_dir in _project_dirs():
+    sendable = set(_graph_slugs(listing, ownership))
+    for project_dir in project_dirs:
         slug = project_dir.name
-        names = {p.name for p in _memory_files(project_dir)}
+        names = listing[slug]
         on_disk = len(names)
-        done = _graph_done(slug)
-        graphed_here = done & names
-        graphed = len(graphed_here)
-        graph_pending = len(names - done)             # true set-difference, not a count subtraction
-        stale = _stale_count(project_dir, graphed_here)
+        graph_scope = slug in sendable
+        done: set[str] = set()
+        stale = unmeasured = 0
+        graph_known = True
+        if slug in targets and not why:
+            problem, reason = _row_problem(rows.get(slug))
+            if problem == "failed":
+                graph_known = False
+                failed[reason] = failed.get(reason, 0) + 1
+            elif problem == "unowned":
+                graph_scope = False
+            else:
+                synced = {f["file"]: f for f in rows[slug].get("files") or []
+                          if isinstance(f, dict) and isinstance(f.get("file"), str)}
+                done = set(synced)
+                for name in done & names:
+                    verdict = _gq.is_stale(project_dir / "memory" / name, synced[name])
+                    if verdict is True:
+                        stale += 1
+                    elif verdict is None:
+                        unmeasured += 1
+        elif slug in targets:
+            graph_known = False         # the whole ask failed; the warning says so
+        graphed = len(done & names)
+        # true set-difference, not a count subtraction. A store whose graph could not be
+        # asked is zero, never "everything pending": the warning carries the failure.
+        graph_pending = len(names - done) if graph_known else 0
         staging = _area_count(project_dir, ".staging")
         quarantine = _area_count(project_dir, ".quarantine")
         pending_total = graph_pending + stale + staging + quarantine
         tenant = owner(slug)
         totals["graph"] += graph_pending
         totals["stale"] += stale
+        totals["stale_unmeasured"] += unmeasured
         totals["staging"] += staging
         totals["quarantine"] += quarantine
         totals["pending"] += pending_total
+        if not graph_known:
+            totals["graph_unknown_stores"] += 1
         stores.append({
             "slug": slug,
             "label": _project_label(slug),
@@ -693,6 +932,9 @@ def atlas_pending():
             "graphed": graphed,
             "graph_pending": graph_pending,
             "stale": stale,
+            "stale_unmeasured": unmeasured,
+            "graph_scope": graph_scope,
+            "graph_known": graph_known,
             "staging": staging,
             "quarantine": quarantine,
             "pending_total": pending_total,
@@ -701,19 +943,26 @@ def atlas_pending():
         bucket = tenant_rollup.get(key)
         if bucket is None:
             tenant_rollup[key] = bucket = {"tenant": tenant, "label": tenant or "Untenanted",
-                                           "stores": 0, "graph": 0, "stale": 0, "staging": 0,
-                                           "quarantine": 0, "pending_total": 0}
+                                           "stores": 0, "graph": 0, "stale": 0,
+                                           "stale_unmeasured": 0, "staging": 0,
+                                           "quarantine": 0, "pending_total": 0,
+                                           "graph_unknown_stores": 0}
         bucket["stores"] += 1
+        if not graph_known:
+            bucket["graph_unknown_stores"] += 1
         bucket["graph"] += graph_pending
         bucket["stale"] += stale
+        bucket["stale_unmeasured"] += unmeasured
         bucket["staging"] += staging
         bucket["quarantine"] += quarantine
         bucket["pending_total"] += pending_total
+    for reason, count in failed.items():
+        warnings.append(_unavailable_warning(reason, count))
     # Pending-first, then by name, so the operator sees work up top but can still
     # scroll to confirm the drained stores are present.
     stores.sort(key=lambda r: (-r["pending_total"], r["slug"]))
     tenants = sorted(tenant_rollup.values(), key=lambda t: (-t["pending_total"], t["label"]))
-    return {"totals": totals, "stores": stores, "tenants": tenants}
+    return {"totals": totals, "stores": stores, "tenants": tenants, "warnings": warnings}
 
 
 @app.get("/api/atlas/memory")
@@ -765,8 +1014,13 @@ def atlas_config():
     except (OSError, ValueError, urllib.error.URLError):
         pass
     cfg = base.memory_ai.load()
-    return {"path": str(_config_path()), "revision": _config_revision(), "config": _redact(cfg),
-            "editable": _editable_config(cfg), "readOnly": False}
+    result = {"path": str(_config_path()), "revision": _config_revision(), "config": _redact(cfg),
+              "editable": _editable_config(cfg), "readOnly": False}
+    error = _addons_error(cfg)
+    if error:
+        # Rust cannot load this file; show why instead of an editor that looks healthy.
+        result["error"] = error
+    return result
 
 
 @app.post("/api/atlas/config/validate")
@@ -775,7 +1029,10 @@ def atlas_config_validate(payload: dict = Body(...)):
         return _atlas_config_result(_rust_json("/api/v1/config/editor/validate", payload, "POST"))
     except (OSError, ValueError, urllib.error.URLError):
         pass
-    editable, reindex = _validate_config_patch(payload.get("config", {}), base.memory_ai.load())
+    current = base.memory_ai.load()
+    if _addons_error(current):
+        raise HTTPException(400, "engram.yaml does not load: %s; fix it by hand first" % _addons_error(current))
+    editable, reindex = _validate_config_patch(payload.get("config", {}), current)
     return {"valid": True, "config": editable, "requiresReindex": reindex}
 
 
@@ -787,7 +1044,10 @@ def atlas_config_save(payload: dict = Body(...)):
         pass
     if payload.get("revision") != _config_revision():
         raise HTTPException(409, "configuration changed on disk; reload before saving")
-    editable, reindex = _validate_config_patch(payload.get("config", {}), base.memory_ai.load())
+    current = base.memory_ai.load()
+    if _addons_error(current):
+        raise HTTPException(400, "engram.yaml does not load: %s; fix it by hand first" % _addons_error(current))
+    editable, reindex = _validate_config_patch(payload.get("config", {}), current)
     backup = _write_config(editable)
     return {"ok": True, "revision": _config_revision(), "backup": backup,
             "requiresReindex": reindex, "restartRequired": True}

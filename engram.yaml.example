@@ -72,6 +72,22 @@ daemon:
     graph: 86400        # graph_sync.py --insert            (once/day)
     vector: 86400       # vector_sync.py --insert           (once/day)
     maintenance: 86400  # nightly fixate + light-pass pipeline (distill gated inside the cron)
+    # logs: 79200       # rotate ~/.claude/logs/*.log (code default: 22 h, like the other daily tasks; see logs: below)
+  # Graphiti add-on only (addons.graph: graphiti), and OFF unless you set it to true. When on, the
+  # daemon's `export` task runs graph_sync.py --export --verify once per tenant. WHAT THAT WRITES: a
+  # verbatim copy of EVERY memory in the tenant's Graphiti group, as plain .md files under
+  # ~/.claude/graph/export/<tenant>/ (~/.claude/graph/export/ with no tenants), plus one git commit per
+  # run that changed anything in that directory's own git repo (the history only grows). It is a
+  # derived copy, safe to delete, and it holds everything the memories hold, secrets included. Off,
+  # the task is a stamped permanent skip: no child process, no directory, no git repo.
+  # graphiti_export: false
+
+# ── Log rotation (daemon `logs` task, every 22 h by default) ───────────────────────────────
+# Plain-text logs over max_mb are renamed to <name>.1.gz, older generations shift
+# up, and anything beyond `keep` is dropped. llm_events.jsonl rotates itself.
+logs:
+  max_mb: 8
+  keep: 3
 
 # ── Backups (encrypted, off-host) ───────────────────────────────────────────
 # Daily restic backup of the AUTHORITATIVE data — the .md memory stores and the
@@ -100,6 +116,9 @@ backup:
 
 # OpenAI-compatible llama.cpp server (llama-server /v1). Used when backend: llama_cpp.
 # Generation routes to {url}/chat/completions; <think>…</think> reasoning is stripped.
+# Health does not generate: it GETs {url}/models with the bearer api_key. If `model` is not in
+# that list it is reported as a note in `detail` while generate stays true (llama-server ignores
+# the request's model field), and health reports `model` instead of the Ollama-only `tier`.
 llama_cpp:
   url: "http://localhost:8080/v1"   # llama-server base URL (must include /v1)
   model: "local"                    # the --alias your llama-server reports (e.g. qwen3-14b)
@@ -139,15 +158,6 @@ embed:
   query_prefix: ""
   document_prefix: ""
 
-# Graph recall backend.
-#
-# graphiti_compat (the default, including when this whole block is absent) invokes
-# the pinned Graphiti recall path and returns ITS ordering untouched — the outer
-# keyword and vector legs are deliberately disabled so compatibility mode cannot
-# change Graphiti's ranking. It is compatibility, not hybrid fusion.
-#
-# native uses the Rust/Neo4j schema. Node identity includes the memory slug, so
-# switching to it needs a rebuild; it is still the unproven path.
 # ── Languages: what these stores are written in ─────────────────────────────
 # Declare the languages of the memory stores. The FIRST entry is the store's mother
 # tongue; anything after it is a lateral language. Nothing is ever DETECTED — no part
@@ -211,16 +221,70 @@ embed:
 #   # SB_HOST_SUFFIX used by `./install.sh --silverbullet`. Default: home.arpa.
 #   wiki_host_suffix: home.arpa
 
+# ── Add-ons: the optional pieces of an engram build ─────────────────────────
+# `engram-app addons list` (add `--json` for scripts) prints every add-on this build
+# knows, whether it is built in, and which one this file selects. It needs no API token
+# and still answers when this file is missing or invalid.
+#
+# addons.graph picks where the knowledge graph lives:
+#   sqlite    the built-in graph, a local file (<engram home>/index/graph.db, or
+#             ENGRAM_GRAPH_DB): no Neo4j, no JVM. The only graph add-on built into every
+#             engram.
+#   neo4j     engram's own graph in a Neo4j server (the old `native` backend), for a
+#             graph several hosts share. Same recall as sqlite; built with the `neo4j`
+#             Cargo feature (install.sh does that when you select it; on a fresh install
+#             pass --graph-addon neo4j). The server is yours: set `graph.neo4j_*` below.
+#   graphiti  the Graphiti knowledge graph in Neo4j (the old `graphiti_compat` backend):
+#             a Python writer plus a Rust read side, built with the `graphiti` Cargo
+#             feature (install.sh does that when you select it; on a fresh install pass
+#             --graph-addon graphiti). Needs Docker, uv and `graph.neo4j_*` below.
+# An add-on that is not built in does not break the config: it loads, the graph leg is
+# switched off with a hint (recall still answers from the keyword and vector legs) and
+# the graph sync refuses to run.
+#
+# Precedence: ENGRAM_GRAPH_BACKEND, then addons.graph, then graph.backend below, then
+# sqlite. Names match exactly (no case folding). `native` and `graphiti_compat` are
+# accepted anywhere as the old spellings of `neo4j` and `graphiti`. A mistyped key under
+# `addons:` does not stop the config loading, and `addons list` warns about it.
+#
+# A fresh install selects sqlite explicitly, so a later build that includes another graph
+# add-on never changes what a new install uses.
+#
+# addons.wiki is the wiki add-on's switch: auto | true | false (an unquoted yes/on/no/off
+# reads as the matching word; anything else loads with the wiki off and `addons list`
+# reports it). The wiki is served for a tenant when the switch is not false AND the
+# tenant declares a non-blank `vault:` (see tenants: above). `auto` and `true` behave the
+# same, except that `true` with no vault anywhere is reported as a problem. When it is on
+# for a tenant: the MCP server lists wiki_search / wiki_fetch / wiki_write for it, the
+# daemon's `wiki` task indexes its vault (needs vectors), `engram-wiki-index` is installed
+# and Atlas links its SilverBullet editor. When it is off none of that happens, and
+# nothing is deleted: vaults, `engram_wiki__*` collections, running editors and an
+# installed engram-wiki-index stay where they are. An install with no tenants has no
+# vault, so auto leaves the wiki off. An engram 1.9.x ignores this key.
+addons:
+  graph: sqlite
+  wiki: auto
+
 graph:
-  backend: graphiti_compat       # graphiti_compat | native | sqlite
-  # sqlite = the native graph in a local file (<engram home>/index/graph.db, or
-  # ENGRAM_GRAPH_DB): no Neo4j, no JVM. Fill it once from an existing native Neo4j graph with
-  #   engram-graph-to-sqlite                 (read-only on Neo4j; checks every count; safe to re-run)
-  # then set `backend: sqlite`. neo4j_* below are ignored in that mode.
+  # Legacy selector, from before add-ons: sqlite | native | graphiti_compat. Leave it
+  # out; addons.graph above wins whenever it is set. It stays valid so a config written
+  # for an older engram keeps loading (an older engram ignores `addons:` and reads this).
+  #
+  # To move a graph between add-ons, copy it once per store, then switch addons.graph:
+  #   engram-graph-copy --from graphiti|neo4j|sqlite --to neo4j|sqlite --slug <store>
+  # (never writes the source; verifies the copy row by row; a Graphiti graph is copied
+  # store-driven, see CONFIG.md "Copying a graph"). The older engram-graph-to-sqlite
+  # still copies a native Neo4j graph to sqlite and refuses a Graphiti one. The neo4j_*
+  # keys below are read by both commands. Under the graphiti add-on the Rust side reads
+  # them all (environment > these keys > graph/.env), but the Python writer, recall child
+  # and MCP server read only neo4j_uri from here: user from NEO4J_USER, password from
+  # NEO4J_PASSWORD or graph/.env, default database. So under graphiti set only neo4j_uri
+  # (and neo4j_http_url for a remote host) and leave the other three unset.
   neo4j_uri: "bolt://127.0.0.1:7687"
   neo4j_database: "neo4j"
   neo4j_user: "neo4j"
-  # Password normally lives in graph/.env (mode 600), written by the installer.
+  # Password normally lives in graph/.env (mode 600), written by the installer. Under
+  # graphiti keep it there: the Python side never reads this key.
   neo4j_password: ""
   # Required for a NON-loopback Neo4j: basic-auth credentials must not cross a
   # network in plaintext, so a remote host needs an explicit https endpoint.
@@ -254,9 +318,16 @@ light_pass:
 harvest:
   max_files_per_run: 0
   idle_minutes: 30              # only harvest a chat idle >= this (finished session); avoids paying tokens on an active chat
+  codex:                        # also learn from Codex CLI sessions (see CONFIG.md "Codex CLI")
+    enabled: false              # memory_harvest.py --source codex; each session -> its cwd's nearest claimed store
+    # home: ~/.codex            # default: $CODEX_HOME, else ~/.codex
+    # sources: [cli, vscode]    # session_meta.source values harvested; `exec` (automation) is excluded by default
+    # max_files_per_run: 4
 
 auto_graduate:                     # stage ②/④
   enabled: false                   # OFF by default — flip on once you trust the harvester's output
+  # staging_ttl_days (below) is NOT gated by `enabled`: with --apply, candidates older than
+  # that move to .staging/.expired/ even while auto-graduation is off.
   allow_provenance: ["user-direct"]   # add "assistant" to also graduate passive assistant-authored memories (injection+secret+dedup screened)
   min_confidence: 0.6                # bar for user-direct
   assistant_min_confidence: 0.75     # HIGHER bar applied when "assistant" is in allow_provenance
@@ -386,6 +457,14 @@ recall:
     k: 4                         # memories per injection (post-dedup)
     max_facts: 6                 # 1-hop graph facts per injection
     timeout_ms: 2500             # WALL-CLOCK budget for the whole injection
+    # Relevance floor on the prompt/memory cosine (0 = off). shadow logs what it
+    # would drop to logs/rust-recall-inject/floor.jsonl and injects as before;
+    # enforce drops it. Calibrate per embedding model (0.45 measured on bge-m3).
+    min_cosine: 0
+    floor_mode: shadow
+  # graphiti add-on only: fuse Graphiti's ranking with the keyword and vector legs,
+  # so memories Graphiti has not extracted yet are still recalled (CONFIG.md).
+  graphiti_fuse: false
 
 # Local MCP servers wired into interactive sessions. Recall lives on `engram-rust`
 # (the Rust engram-mcp binary); `engram-graph` (graph/mg_mcp_server.py) and the
@@ -393,7 +472,7 @@ recall:
 # tools, so a single recall embeds the query once instead of once per server.
 mcp_servers:
   engram-rust:
-    note: "Single recall path: memory_recall / memory_recall_hybrid (graph+vector+keyword, embeds once) + wiki_search / wiki_fetch / wiki_write"
+    note: "Single recall path: memory_recall / memory_recall_hybrid (graph+vector+keyword, embeds once) + wiki_search / wiki_fetch / wiki_write where the wiki is on for the tenant (addons.wiki, and the tenant has a vault)"
   engram-graph:
     note: "Graphiti/Neo4j graph tools: memory_search_facts / memory_neighbors / memory_stats (recall is on engram-rust)"
   engram-vector:

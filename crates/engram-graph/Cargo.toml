@@ -4,14 +4,30 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The Graphiti read side (`graphiti.rs`). Forwards to the registry, so the Graphiti
+# row reads `compiled: true` with its capabilities; lib.rs pins the two together with a
+# const assertion. engram-hybrid and engram-app forward it in turn.
+graphiti = ["engram-addons/graphiti"]
+# The native Neo4j add-on (`neo4j_native.rs`): engram's own model in a Neo4j
+# server. Forwards to the registry like `graphiti`.
+neo4j = ["engram-addons/neo4j"]
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
+engram-addons = { path = "../engram-addons" }
 engram-config = { path = "../engram-config" }
 engram-tenant = { path = "../engram-tenant" }
 engram-paths = { path = "../engram-paths" }
+engram-secrets = { path = "../engram-secrets" }
 rusqlite = { version = "0.40", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }

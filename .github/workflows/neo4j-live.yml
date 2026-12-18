@@ -1,0 +1,73 @@
+name: Neo4j live (conformance)
+
+# Opt-in, like graphiti-live.yml. The main CI workflow runs the graph conformance suite
+# (crates/engram-graph/tests/conformance.rs) on SQLite only. This one runs the same
+# scenarios against a REAL Neo4j service container through the native `neo4j` add-on,
+# plus the differential test (one generated store written to both backends, every read
+# compared) and the read of a graph shaped the way 1.4 wrote it.
+#
+# The service listens on 17474/17687 of the runner, never on 7474/7687; the suite
+# refuses those loopback ports (crates/engram-graph/tests/common/live_guard.rs). Each
+# test writes under its own tenant and deletes it, so the database need not be empty.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/engram-graph/**"
+      - "crates/engram-addons/**"
+      - "crates/engram-config/**"
+      - ".github/workflows/neo4j-live.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # A throwaway database: this password protects nothing and exists only for the
+  # lifetime of the service container below.
+  ENGRAM_TEST_NEO4J_HTTP: http://127.0.0.1:17474
+  ENGRAM_TEST_NEO4J_USER: neo4j
+  ENGRAM_TEST_NEO4J_PASSWORD: engram-live-test
+
+jobs:
+  neo4j-live:
+    name: neo4j conformance (Neo4j service)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      neo4j:
+        image: neo4j:5.26-community
+        env:
+          NEO4J_AUTH: neo4j/engram-live-test
+        ports:
+          - 17474:7474
+          - 17687:7687
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: neo4j-live
+      - name: Wait for the Neo4j service
+        run: |
+          set -uo pipefail
+          for attempt in $(seq 1 60); do
+            if curl -fsS -u "neo4j:$ENGRAM_TEST_NEO4J_PASSWORD" -H 'Content-Type: application/json' \
+                 -d '{"statements":[{"statement":"RETURN 1"}]}' \
+                 "$ENGRAM_TEST_NEO4J_HTTP/db/neo4j/tx/commit" > /dev/null; then
+              echo "Neo4j answered after $attempt attempt(s)"; exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::the Neo4j service did not come up"; exit 1
+      - name: The conformance suite on SQLite and Neo4j
+        run: |
+          set -euo pipefail
+          cargo test --locked -p engram-graph --features neo4j --test conformance -- --nocapture \
+            2>&1 | tee "$RUNNER_TEMP/conformance.out"
+          if grep -q '^skip:' "$RUNNER_TEMP/conformance.out"; then
+            echo "::error::a Neo4j test skipped; ENGRAM_TEST_NEO4J_HTTP is not reaching it"; exit 1
+          fi

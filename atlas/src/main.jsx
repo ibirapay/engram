@@ -6,7 +6,7 @@ import {
   Activity, AlertTriangle, BookOpen, Boxes, BrainCircuit, ChevronLeft,
   ChevronRight, CircleDot, Database, ExternalLink, Filter, Focus, GitBranch,
   HeartPulse, HelpCircle, Info, Layers3, List, LocateFixed, Menu, Network,
-  Network as GraphIcon, PanelLeftClose, PanelRightClose, RefreshCw, ScrollText,
+  Network as GraphIcon, PanelLeftClose, Puzzle, PanelRightClose, RefreshCw, ScrollText,
   Search, Server, Settings2, Sparkles, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 import "./styles.css";
@@ -14,7 +14,7 @@ import "./styles.css";
 cytoscape.use(fcose);
 
 const TYPE_LABELS = {project: "Project", reference: "Reference", feedback: "Feedback", user: "User"};
-const STATUS_LABELS = {indexed: "Indexed", unindexed: "Unindexed", stale: "Stale", unknown: "Coverage unknown"};
+const STATUS_LABELS = {indexed: "Indexed", unindexed: "Unindexed", stale: "Stale", incomplete: "Incomplete", unknown: "Coverage unknown"};
 const SOURCE_LABELS = {graph: "Graph", vector: "Vector", keyword: "Keyword"};
 
 // Plain-English definitions for the operator jargon the UI surfaces. Kept in one
@@ -23,15 +23,18 @@ const HINTS = {
   slug: "The store ID used for its directory and tenant routing.",
   graphed: "Memories recorded as processed by graph sync.",
   graphPending: "On-disk memories still waiting for graph extraction.",
-  stale: "Already graphed but edited since — needs re-extraction. Measured for the root store only.",
+  stale: "Already graphed but edited since — needs re-extraction.",
+  incomplete: "The graph has a record of this memory but not its content: an interrupted sync or a missing episode. The next graph sync or `graph_maint --reinsert-missing` repairs it.",
   harvest: "A model call that extracts graph entities and facts from a memory.",
   caller: "The process that made the model calls. Counts span a wide tail of the audit log, so every recent caller is visible even when one dominates the newest rows.",
   staging: "Short-term memories waiting for consolidation.",
   quarantine: "Memories held for review.",
-  coverageUnknown: "Graph coverage is not measured for this store.",
+  coverageUnknown: "No tenant owns this store, or the graph could not be queried (see the warning).",
   rrf: "RRF combines the rank from each search source; a result found by more sources can rank higher.",
   digest: "Short identifier for detecting identical prompts; prompt text is not shown.",
   genWindow: "Counted from the latest 300 audit events; a busy 5-minute window may be truncated.",
+  addonBuilt: "Built: these binaries were compiled with this add-on. A Cargo-feature add-on that is not built needs a rebuild (install.sh) before it can be selected.",
+  addonContract: "The version of the interface the add-on implements. 0 means a registry entry only, with no versioned interface yet.",
   scope: "Scope filters Atlas and Memories. Pending jobs covers all stores; Recall searches the -root store.",
 };
 const NAV = [
@@ -41,6 +44,7 @@ const NAV = [
   ["activity", "Activity", Activity],
   ["llm", "LLM Calls", ScrollText],
   ["tenants", "Tenants", Boxes],
+  ["addons", "Add-ons", Puzzle],
   ["wiki", "Wiki", ExternalLink],
   ["system", "System", Server],
   ["models", "Models", BrainCircuit],
@@ -109,12 +113,12 @@ function Empty({title, detail}) {
   return <div className="empty"><CircleDot size={28}/><strong>{title}</strong><span>{detail}</span></div>;
 }
 
-function Navigation({view, setView, open, setOpen, wikiUrl}) {
+function Navigation({view, setView, open, setOpen, wikiUrl, wikiOff}) {
   return <aside className={`navigation ${open ? "nav-open" : ""}`}>
     <div className="brand"><div className="brand-mark"><BrainCircuit size={23}/></div><div><strong>Engram</strong><span>Memory Atlas</span></div></div>
     <nav aria-label="Primary navigation">
-      {NAV.map(([id, label, Icon]) => {
-        // "Wiki" opens the selected tenant's SilverBullet vault in a new tab — a
+      {NAV.filter(([id]) => !(id === "wiki" && wikiOff)).map(([id, label, Icon]) => {
+        // "Wiki" is absent where addons.wiki is off for every tenant. Otherwise it opens the selected tenant's SilverBullet vault in a new tab — a
         // different origin with its own login, so a link, never an embed. With no
         // resolvable tenant (scope=all / untenanted) it falls back to the Tenants view.
         if (id === "wiki") {
@@ -138,6 +142,7 @@ function Coverage({coverage, compact = false}) {
   return <div className={`coverage ${compact ? "compact" : ""}`}>
     <span><i className="dot indexed"/>{coverage.indexed} indexed</span>
     {!!coverage.stale && <span><i className="dot stale"/>{coverage.stale} stale</span>}
+    {!!coverage.incomplete && <span><i className="dot incomplete"/>{coverage.incomplete} incomplete</span>}
     <span><i className="dot unknown"/>{coverage.unknown} unknown</span>
     <span className="coverage-total">{coverage.totalMemories} total</span>
   </div>;
@@ -229,6 +234,7 @@ function GraphCanvas({snapshot, nodes, layers, query, selectedId, onSelect, focu
         {selector: "node.status-unknown", style: {"border-width": 2, "border-color": "#64748b", "border-style": "dashed", opacity: 0.66}},
         {selector: "node.status-unindexed", style: {"border-width": 2, "border-color": "#94a3b8", "border-style": "dashed"}},
         {selector: "node.status-stale", style: {"border-width": 3, "border-color": "#fcd34d"}},
+        {selector: "node.status-incomplete", style: {"border-width": 3, "border-color": "#fb923c", "border-style": "double"}},
         {selector: "node:selected", style: {"border-width": 4, "border-color": "#5eead4", width: 33, height: 33, "z-index": 20}},
         {selector: "node.search-match", style: {"border-width": 4, "border-color": "#f8d66d", width: 31, height: 31, opacity: 1}},
         {selector: "node.search-dim", style: {opacity: 0.17, label: ""}},
@@ -296,6 +302,7 @@ function GraphCanvas({snapshot, nodes, layers, query, selectedId, onSelect, focu
         <i className="node-dot type-feedback" title="Feedback"/><i className="node-dot type-user" title="User"/>
       </span>
       <span><i className="node-key stale"/>Stale</span>
+      <span><i className="node-key incomplete"/>Incomplete</span>
       <span><i className="node-key unknown"/>Unindexed / unknown</span>
       <span><i className="line wiki"/>Wiki-link</span>
       <span><i className="line shared"/>Shared entity</span>
@@ -314,7 +321,7 @@ function MemoryInspector({node, onClose}) {
     <div className="inspector-head"><div><span className="eyebrow">Memory</span><h2>{node.name}</h2></div><button className="icon-button" onClick={onClose} aria-label="Close inspector"><X size={19}/></button></div>
     <div className="badge-row"><TypeBadge type={node.type}/><StatusBadge status={node.indexStatus}/></div>
     <p className="description">{node.description || "No description provided."}</p>
-    <dl className="metadata"><div><dt>Project</dt><dd>{node.projectLabel}</dd></div><div><dt>File</dt><dd>{node.file}</dd></div><div><dt>Entities</dt><dd>{node.entityCount || 0}</dd></div>{node.episodeCount > 1 && <div><dt>Episodes</dt><dd>{node.episodeCount} combined</dd></div>}</dl>
+    <dl className="metadata"><div><dt>Project</dt><dd>{node.projectLabel}</dd></div><div><dt>File</dt><dd>{node.file}</dd></div><div><dt>Entities</dt><dd>{node.entityCount || 0}</dd></div></dl>
     <section><h3>Content</h3>{error && <Notice>{error}</Notice>}{!detail && !error ? <Spinner label="Loading content…"/> : <pre className="memory-content">{detail?.content}</pre>}</section>
   </div>;
 }
@@ -398,7 +405,7 @@ function ActivityPage({snapshot}) {
   const [qErr, setQErr] = useState("");
   const loadQ = useCallback(() => {api("/api/queues").then(q => {setQueues(q); setQErr("");}).catch(e => setQErr(e.message));}, []);
   useEffect(() => {loadQ();}, [loadQ]);
-  const cards = [{label: "Indexed", value: snapshot.coverage.indexed, tone: "indexed"}, {label: "Stale", value: snapshot.coverage.stale, tone: "stale"}, {label: "Unindexed", value: snapshot.coverage.unindexed, tone: "unindexed"}, {label: "Coverage unknown", value: snapshot.coverage.unknown, tone: "unknown", hint: HINTS.coverageUnknown}];
+  const cards = [{label: "Indexed", value: snapshot.coverage.indexed, tone: "indexed"}, {label: "Stale", value: snapshot.coverage.stale, tone: "stale", hint: HINTS.stale}, {label: "Incomplete", value: snapshot.coverage.incomplete || 0, tone: "incomplete", hint: HINTS.incomplete}, {label: "Unindexed", value: snapshot.coverage.unindexed, tone: "unindexed"}, {label: "Coverage unknown", value: snapshot.coverage.unknown, tone: "unknown", hint: HINTS.coverageUnknown}];
   // One fetch feeds both queues, so a failure shows error + retry in each panel
   // rather than rendering as two "clear" queues (a healthy-looking lie).
   const body = (items, emptyTitle, emptyDetail) => qErr
@@ -440,30 +447,38 @@ function LlmPage() {
   // Pending jobs render independently of the audit log, so a missing audit module
   // (captured === "unavailable") never hides the daemon's on-disk backlog.
   const stores = pending?.stores || [];
-  const shownStores = hideCleared ? stores.filter(s => s.pending_total > 0) : stores;
+  const shownStores = hideCleared ? stores.filter(s => s.pending_total > 0 || s.graph_known === false) : stores;
   const num = (v, tone = "status-stale") => v ? <Badge tone={tone}>{v}</Badge> : <span className="cell-zero">0</span>;
+  // A graph that could not be asked reports zeros for the affected stores; those are
+  // "unmeasured", not "drained", so they render as a dash and never as "all clear".
+  const unknownStores = pending?.totals?.graph_unknown_stores || 0;
+  const unmeasured = unknownStores > 0 || (pending?.warnings || []).length > 0;
+  const graphCell = (s, v) => s.graph_known === false ? <span className="cell-zero" title="The graph could not be asked for this store">—</span> : v;
   const pendingSection = <section className="panel">
     <div className="section-heading"><h3>Pending jobs</h3>
       {pending && <div className="badge-row inline">
-        <Badge tone={pending.totals.graph ? "status-stale" : "ok"}>{pending.totals.graph} graph</Badge>
+        <Badge tone={unmeasured ? "neutral" : pending.totals.graph ? "status-stale" : "ok"}>{unmeasured && !pending.totals.graph ? "— graph" : `${pending.totals.graph} graph`}</Badge>
+        {unknownStores ? <Badge tone="neutral">{unknownStores} graph unmeasured</Badge> : null}
         {pending.totals.stale ? <Badge tone="status-stale">{pending.totals.stale} stale</Badge> : null}
+        {pending.totals.stale_unmeasured ? <Badge tone="neutral">{pending.totals.stale_unmeasured} stale unmeasured</Badge> : null}
         {pending.totals.staging ? <Badge tone="status-stale">{pending.totals.staging} staging</Badge> : null}
         {pending.totals.quarantine ? <Badge tone="danger">{pending.totals.quarantine} quarantine</Badge> : null}
-        {pending.totals.pending === 0 ? <Badge tone="ok">all clear</Badge> : null}
+        {pending.totals.pending === 0 && !unmeasured ? <Badge tone="ok">all clear</Badge> : null}
       </div>}
     </div>
     <p className="panel-hint">Every store's on-disk backlog the daemon still has to work through. <strong>Graph</strong> = memories not yet extracted into the graph — each becomes a <code className="tip" tabIndex={0} data-tip={HINTS.harvest} title={HINTS.harvest}>harvest</code> call below as the sync reaches it. <strong>Stale</strong> was graphed but edited since; <strong>staging</strong> awaits consolidation; <strong>quarantine</strong> awaits review.</p>
     {pendingErr ? <InlineError message={pendingErr} onRetry={loadPending}/>
       : !pending ? <Spinner label="Loading backlog…"/>
       : <>
+        {(pending.warnings || []).map(warning => <Notice key={warning}>{warning}</Notice>)}
         {pending.tenants.length > 1 && <>
           <div className="sub-heading"><h4>By tenant</h4></div>
           <div className="llm-table-wrap"><table className="llm-table">
             <thead><tr><th>Tenant</th><th className="num">Stores</th><th className="num">Graph</th><th className="num">Stale</th><th className="num">Staging</th><th className="num">Quarantine</th><th className="num">Pending</th></tr></thead>
-            <tbody>{pending.tenants.map(t => <tr key={t.label} className={t.pending_total ? "" : "cleared"}>
+            <tbody>{pending.tenants.map(t => <tr key={t.label} className={t.pending_total || t.graph_unknown_stores ? "" : "cleared"}>
               <td>{t.label}</td>
               <td className="num">{t.stores}</td>
-              <td className="num">{num(t.graph)}</td>
+              <td className="num">{t.graph_unknown_stores && !t.graph ? <span className="cell-zero" title="The graph could not be asked for these stores">—</span> : num(t.graph)}</td>
               <td className="num">{num(t.stale)}</td>
               <td className="num">{num(t.staging)}</td>
               <td className="num">{num(t.quarantine, "danger")}</td>
@@ -484,17 +499,17 @@ function LlmPage() {
             <th className="num">Staging<Hint text={HINTS.staging} label="Staging"/></th>
             <th className="num">Quarantine<Hint text={HINTS.quarantine} label="Quarantine"/></th>
           </tr></thead>
-          <tbody>{shownStores.map(s => <tr key={s.slug} className={s.pending_total ? "" : "cleared"}>
+          <tbody>{shownStores.map(s => <tr key={s.slug} className={s.pending_total || s.graph_known === false ? "" : "cleared"}>
             <td title={s.slug}>{s.label}</td>
-            <td>{s.tenant || "—"}</td>
-            <td className="num">{s.graphed}</td>
+            <td>{s.tenant || "—"}{s.graph_scope === false && <Hint text="No tenant owns this store, so it has no graph scope: its memories are never synced to the graph." label="No graph scope"/>}</td>
+            <td className="num">{graphCell(s, s.graphed)}</td>
             <td className="num">{s.on_disk}</td>
-            <td className="num">{num(s.graph_pending)}</td>
-            <td className="num">{num(s.stale)}</td>
+            <td className="num">{graphCell(s, num(s.graph_pending))}</td>
+            <td className="num">{graphCell(s, num(s.stale))}</td>
             <td className="num">{num(s.staging)}</td>
             <td className="num">{num(s.quarantine, "danger")}</td>
           </tr>)}
-          {!shownStores.length && <tr><td colSpan="8"><Empty title="No pending work" detail="Every store is harvested, consolidated and reviewed."/></td></tr>}</tbody>
+          {!shownStores.length && <tr><td colSpan="8"><Empty title="No pending work" detail={unmeasured ? "Nothing pending on disk, but the graph could not be asked, so graph backlog is unmeasured." : "Every store is harvested, consolidated and reviewed."}/></td></tr>}</tbody>
         </table></div>
       </>}
   </section>;
@@ -588,6 +603,12 @@ function LlmPage() {
   </div>;
 }
 
+// The API answers {"detail": "graph unavailable: <why>"}; show the why, not the JSON.
+function graphReason(text) {
+  try {const detail = JSON.parse(text)?.detail; if (typeof detail === "string") return detail.replace(/^graph unavailable: /, "");} catch (e) {/* not JSON */}
+  return text || "Unavailable";
+}
+
 function SystemPage() {
   const [health, setHealth] = useState(null);
   const [stats, setStats] = useState(null);
@@ -599,15 +620,17 @@ function SystemPage() {
   const load = useCallback(() => {
     setErr("");
     api("/api/health").then(setHealth).catch(e => setErr(e.message));
-    api("/api/graph/stats").then(setStats).catch(() => setStats(null));
+    // The whole install: every store, one total per distinct scope. A 503 carries the reason
+    // ("graph unavailable: ..."); only a 200 is "Healthy".
+    api("/api/graph/stats?scope=all").then(data => setStats({ok: true, data})).catch(e => setStats({ok: false, reason: graphReason(e.message)}));
     api("/api/vector/stats").then(setVector).catch(() => setVector(null));
     api("/api/skills").then(setSkills).catch(() => setSkills({installed: []}));
   }, []);
   useEffect(() => {load();}, [load]);
   if (err) return <div className="page-content"><InlineError message={err} onRetry={load}/></div>;
   if (!health) return <Spinner label="Checking Engram services…"/>;
-  const services = [["Generation", health.generate, health.backend], ["Embeddings", health.embed, health.embed_dim ? `${health.embed_dim} dimensions` : "Unavailable"], ["Neo4j", health.neo4j, stats ? `${stats.entities} entities · ${stats.facts} facts` : "Unavailable"], ["Qdrant", vector?.reachable, vector?.reachable ? `${vector.points} points` : "Unavailable"]];
-  return <div className="page-content"><div className="service-grid">{services.map(([name, ok, detail]) => <div className="service-card" key={name}><div className="card-head"><span className="card-title"><HeartPulse size={18}/>{name}</span><Badge tone={ok ? "ok" : "danger"}>{ok ? "Healthy" : "Down"}</Badge></div><p>{detail}</p></div>)}</div><section className="panel"><div className="section-heading"><h3>Installed skills</h3><span>{skills?.installed?.length || 0} available</span></div><div className="skills-grid">{skills ? skills.installed.map(skill => <div key={skill.name}><strong>/{skill.name}</strong><p>{skill.description}</p></div>) : <Spinner/>}</div></section></div>;
+  const services = [["Generation", health.generate, health.backend], ["Embeddings", health.embed, health.embed_dim ? `${health.embed_dim} dimensions` : "Unavailable"], [`Graph · ${stats?.data?.addon || health.graph || "unknown"}`, stats ? stats.ok : null, !stats ? "Checking…" : stats.ok ? `${stats.data.totals.entities} entities · ${stats.data.totals.facts} facts · ${stats.data.totals.episodes} episodes` : stats.reason], ["Qdrant", vector?.reachable, vector?.reachable ? `${vector.points} points` : "Unavailable"]];
+  return <div className="page-content"><div className="service-grid">{services.map(([name, ok, detail]) => <div className="service-card" key={name}><div className="card-head"><span className="card-title"><HeartPulse size={18}/>{name}</span><Badge tone={ok === null ? "neutral" : ok ? "ok" : "danger"}>{ok === null ? "Checking" : ok ? "Healthy" : "Down"}</Badge></div><p>{detail}</p></div>)}</div><section className="panel"><div className="section-heading"><h3>Installed skills</h3><span>{skills?.installed?.length || 0} available</span></div><div className="skills-grid">{skills ? skills.installed.map(skill => <div key={skill.name}><strong>/{skill.name}</strong><p>{skill.description}</p></div>) : <Spinner/>}</div></section></div>;
 }
 
 function ModelsPage() {
@@ -636,10 +659,13 @@ function ConfigPage() {
   const [preview, setPreview] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  // Switching the graph add-on is confirmed in the page and again by the server
+  // (`confirm_graph_switch` must name the target); reset whenever the choice changes.
+  const [confirmSwitch, setConfirmSwitch] = useState(false);
   // keepPreview: a save sets the result banner and THEN reloads; without this the
   // reload cleared it, so "Saved. Backup: ..." and -- far worse -- the "rebuild
   // before relying on recall" warning flashed once and vanished.
-  const load = (keepPreview = false) => {setError(""); return api("/api/atlas/config").then(result => {setData(result); setDraft(result.editable); if (!keepPreview) setPreview(null);}).catch(error => setError(error.message));};
+  const load = (keepPreview = false) => {setError(""); return api("/api/atlas/config").then(result => {setData(result); setDraft(result.editable); setConfirmSwitch(false); if (!keepPreview) setPreview(null);}).catch(error => setError(error.message));};
   useEffect(() => {load();}, []);
   const update = (section, key, value) => setDraft(current => section ? {...current, [section]: {...current[section], [key]: value}} : {...current, [key]: value});
   // <input type="number"> always hands back a STRING, and the Rust API models
@@ -648,11 +674,25 @@ function ConfigPage() {
   // Empty stays empty (0 would be rejected as "must be positive", which is true
   // but confusing while still typing).
   const updateNumber = (section, key, raw) => update(section, key, raw === "" ? "" : Number(raw));
-  const validate = async () => {try {setError(""); setPreview({...await api("/api/atlas/config/validate", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({config: draft})}), saved: false});} catch (error) {setError(error.message);}};
-  const save = async () => {setSaving(true); try {const result = await api("/api/atlas/config", {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({revision: data.revision, config: draft})}); await load(true); setPreview({...result, saved: true});} catch (error) {setError(error.message);} finally {setSaving(false);}};
+  const validate = async () => {if (data?.error || data?.readOnly) return; try {setError(""); setPreview({...await api("/api/atlas/config/validate", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({config: draft})}), saved: false});} catch (error) {setError(error.message);}};
+  const switching = Boolean(data) && Boolean(draft) && draft.graph.backend !== data.editable.graph.backend;
+  const save = async () => {if (data.error || data.readOnly || (switching && !confirmSwitch)) return; setSaving(true); try {const result = await api("/api/atlas/config", {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({revision: data.revision, config: draft, ...(switching ? {confirm_graph_switch: draft.graph.backend} : {})})}); await load(true); setPreview({...result, saved: true});} catch (error) {setError(error.message);} finally {setSaving(false);}};
   if (error) return <div className="page-content"><Notice>{error}</Notice></div>;
   if (!data || !draft) return <Spinner label="Loading configuration…"/>;
-  return <div className="page-content config-page"><span className="eyebrow">Configuration</span><h2>Models and retrieval</h2><Notice tone="info">Saved changes keep a local backup, use revision protection, and never expose secrets. Model-process restarts are required after saving.</Notice><section className="panel config-form"><div className="section-heading"><h3>{data.path}</h3><Badge>Revision {data.revision}</Badge></div><label>Generation backend<select value={draft.backend} onChange={event => update(null, "backend", event.target.value)}><option value="llama_cpp">llama.cpp</option><option value="ollama">Ollama</option><option value="claude">Claude CLI</option><option value="ccg">cc-gateway</option></select></label><h3>Reasoning model</h3><label>OpenAI-compatible endpoint<input value={draft.llama_cpp.url} onChange={event => update("llama_cpp", "url", event.target.value)} placeholder="http://host:port/v1"/></label><label>Model alias<input value={draft.llama_cpp.model} onChange={event => update("llama_cpp", "model", event.target.value)}/></label><label>Timeout seconds<input type="number" min="1" value={draft.llama_cpp.timeout_seconds} onChange={event => updateNumber("llama_cpp", "timeout_seconds", event.target.value)}/></label><h3>Embedding model</h3><label>Provider<select value={draft.embed.provider} onChange={event => update("embed", "provider", event.target.value)}><option value="llama_cpp">llama.cpp / OpenAI-compatible</option><option value="ollama">Ollama</option><option value="fastembed">FastEmbed</option></select></label><label>Embedding endpoint<input value={draft.embed.url} onChange={event => update("embed", "url", event.target.value)} placeholder="http://host:port/v1"/></label><label>Model alias<input value={draft.embed.model} onChange={event => update("embed", "model", event.target.value)}/></label><label>Vector dimension<input type="number" min="1" value={draft.embed.dim} onChange={event => updateNumber("embed", "dim", event.target.value)}/></label><h3>Graph recall</h3><label>Backend<select value={draft.graph.backend} onChange={event => update("graph", "backend", event.target.value)}><option value="graphiti_compat">Graphiti compatibility (recommended)</option><option value="native">Native Rust (shadow / evaluation)</option></select></label><div className="form-actions"><button className="action-button" onClick={validate}>Validate change</button><button className="action-button primary" onClick={save} disabled={saving}>{saving ? "Saving…" : "Save configuration"}</button></div></section>{preview && <Notice tone={preview.requiresReindex ? "warning" : "info"}>{[preview.saved ? `Saved. Backup: ${preview.backup}` : "Configuration is valid.", preview.requiresReindex ? "Embedding space changed: rebuild Qdrant and Neo4j before relying on recall." : "No index migration is required."].join(" ")}</Notice>}<section className="panel"><div className="section-heading"><h3>Full configuration</h3><Badge>Secrets redacted</Badge></div><pre className="config-json">{JSON.stringify(data.config, null, 2)}</pre></section></div>;
+  // A config Rust refuses to load carries `error` (or readOnly): the editor would show
+  // defaults for the broken block, so it must not offer to validate or save over it.
+  const blocked = Boolean(data.error) || Boolean(data.readOnly);
+  // The graph add-on select. Offered: every row this build contains, every row a
+  // feature can build (install.sh rebuilds with it), and the one the file selects.
+  // Without `graphAddons` (the Python fallback, or a Rust API that predates the
+  // field) only the current value is shown, disabled.
+  const graphAddons = Array.isArray(data.graphAddons) ? data.graphAddons : null;
+  const graphRows = graphAddons ? graphAddons.filter(row => row.compiled || row.feature || row.selected) : [];
+  const graphKnown = new Set(graphRows.map(row => row.name));
+  const graphLabel = row => row.compiled ? row.name : row.feature ? `${row.name} (not built: needs install.sh)` : `${row.name} (not available in this version)`;
+  const graphTarget = graphRows.find(row => row.name === draft.graph.backend);
+  const graphFrom = data.editable.graph.backend;
+  return <div className="page-content config-page"><span className="eyebrow">Configuration</span><h2>Models and retrieval</h2>{data.error && <Notice tone="danger">engram.yaml does not load: {data.error}. The form below shows defaults, not your file; fix the file by hand. Validate and Save are disabled until it loads.</Notice>}<Notice tone="info">Saved changes keep a local backup, use revision protection, and never expose secrets. Model-process restarts are required after saving.</Notice><section className="panel config-form"><div className="section-heading"><h3>{data.path}</h3><Badge>Revision {data.revision}</Badge></div><label>Generation backend<select value={draft.backend} onChange={event => update(null, "backend", event.target.value)}><option value="llama_cpp">llama.cpp</option><option value="ollama">Ollama</option><option value="claude">Claude CLI</option><option value="ccg">cc-gateway</option></select></label><h3>Reasoning model</h3><label>OpenAI-compatible endpoint<input value={draft.llama_cpp.url} onChange={event => update("llama_cpp", "url", event.target.value)} placeholder="http://host:port/v1"/></label><label>Model alias<input value={draft.llama_cpp.model} onChange={event => update("llama_cpp", "model", event.target.value)}/></label><label>Timeout seconds<input type="number" min="1" value={draft.llama_cpp.timeout_seconds} onChange={event => updateNumber("llama_cpp", "timeout_seconds", event.target.value)}/></label><h3>Embedding model</h3><label>Provider<select value={draft.embed.provider} onChange={event => update("embed", "provider", event.target.value)}><option value="llama_cpp">llama.cpp / OpenAI-compatible</option><option value="ollama">Ollama</option><option value="fastembed">FastEmbed</option></select></label><label>Embedding endpoint<input value={draft.embed.url} onChange={event => update("embed", "url", event.target.value)} placeholder="http://host:port/v1"/></label><label>Model alias<input value={draft.embed.model} onChange={event => update("embed", "model", event.target.value)}/></label><label>Vector dimension<input type="number" min="1" value={draft.embed.dim} onChange={event => updateNumber("embed", "dim", event.target.value)}/></label><h3>Graph recall</h3><label>Graph add-on<select value={draft.graph.backend} disabled={!graphAddons || blocked} onChange={event => {update("graph", "backend", event.target.value); setConfirmSwitch(false);}}>{graphRows.map(row => <option key={row.name} value={row.name} title={row.summary}>{graphLabel(row)}</option>)}{(!graphAddons || !graphKnown.has(graphFrom)) && <option value={graphFrom}>{graphFrom}</option>}</select></label>{!graphAddons && <Notice tone="info">Restart engram-api to change the graph add-on: the running API does not offer the choice.</Notice>}{switching && <Notice tone="danger">Switching the graph add-on from <b>{graphFrom}</b> to <b>{draft.graph.backend}</b>. Nothing is copied between graphs: the old graph is left untouched, and the new one is whatever it already holds (the built-in SQLite graph starts empty until the daemon syncs). Restart engram-api and the daemon after saving.{graphTarget && !graphTarget.compiled && ` ${draft.graph.backend} is not built into this engram: the switch takes effect after install.sh rebuilds with feature ${graphTarget.feature}; until then the graph leg is off.`}<label className="confirm-switch"><input type="checkbox" checked={confirmSwitch} onChange={event => setConfirmSwitch(event.target.checked)}/> I understand, switch to {draft.graph.backend}</label></Notice>}<div className="form-actions"><button className="action-button" onClick={validate} disabled={blocked}>Validate change</button><button className="action-button primary" onClick={save} disabled={saving || blocked || (switching && !confirmSwitch)}>{saving ? "Saving…" : "Save configuration"}</button></div></section>{preview && <Notice tone={preview.requiresReindex ? "warning" : "info"}>{[preview.saved ? `Saved. Backup: ${preview.backup}` : "Configuration is valid.", preview.requiresReindex ? "Embedding space changed: rebuild Qdrant and Neo4j before relying on recall." : "No index migration is required.", ...(preview.warnings || [])].join(" ")}</Notice>}<section className="panel"><div className="section-heading"><h3>Full configuration</h3><Badge>Secrets redacted</Badge></div><pre className="config-json">{JSON.stringify(data.config, null, 2)}</pre></section></div>;
 }
 
 function TenantsPage() {
@@ -664,21 +704,94 @@ function TenantsPage() {
   if (!data) return <Spinner label="Loading tenants…"/>;
   if (!data.enabled) return <div className="page-content"><span className="eyebrow">Tenants</span><h2>Identity boundaries</h2><Empty title="Tenancy not configured" detail="This install runs untenanted — every memory store shares one collection and Graphiti's 'canonical' group. Add a tenants: block to engram.yaml to partition identities."/></div>;
   return <div className="page-content tenant-page">
-    <div className="section-heading"><div><span className="eyebrow">Tenants</span><h3>{data.tenants.length} configured · wiki suffix {data.suffix}</h3></div><button className="action-button" onClick={load}><RefreshCw size={15}/>Refresh</button></div>
+    <div className="section-heading"><div><span className="eyebrow">Tenants</span><h3>{data.tenants.length} configured{data.wiki?.effective === false ? "" : ` · wiki suffix ${data.suffix}`}</h3></div><button className="action-button" onClick={load}><RefreshCw size={15}/>Refresh</button></div>
     <Notice tone="info">A tenant is one agent's world: the memory stores it owns, the vault it reads, and the Qdrant collections and Graphiti group it writes. Shown read-only — edit the tenants: block in engram.yaml to change it.</Notice>
+    {data.wiki && <Notice tone={data.wiki.problem ? "warning" : "info"}>Wiki add-on: {data.wiki.raw ? `addons.wiki is ${data.wiki.raw}` : "state unknown"}, {data.wiki.effective ? "on for the tenants marked on below" : "off for every tenant"}. Shown read-only — set addons.wiki in engram.yaml; it is on only for a tenant that declares a vault.{data.wiki.problem ? ` ${data.wiki.problem}.` : ""}</Notice>}
     <div className="tenant-grid">{data.tenants.map(tenant => <article className="tenant-card" key={tenant.name}>
       <div className="section-heading"><div><span className="eyebrow">{tenant.graph_group}</span><h3>{tenant.label}</h3></div><Badge>{tenant.count} {tenant.count === 1 ? "memory" : "memories"}</Badge></div>
       <dl className="metadata">
         <div><dt>Vault</dt><dd className="llm-mono">{tenant.vault || "—"}</dd></div>
         <div><dt>Memory collection</dt><dd className="llm-mono">{tenant.memory_collection}</dd></div>
-        <div><dt>Wiki collection</dt><dd className="llm-mono">{tenant.wiki_collection}</dd></div>
+        <div><dt>Wiki collection</dt><dd className="llm-mono">{tenant.wiki === false ? "off" : tenant.wiki_collection}</dd></div>
+        {tenant.wiki !== undefined && <div><dt>Wiki</dt><dd>{tenant.wiki ? "on" : "off"}</dd></div>}
         <div><dt>Graph group</dt><dd className="llm-mono">{tenant.graph_group}</dd></div>
         <div><dt>Agent subtree</dt><dd className="llm-mono">{tenant.agent_subtree}</dd></div>
         <div><dt>Section facts</dt><dd>{tenant.extract_facts ? "extracted" : "off"}</dd></div>
       </dl>
       <div className="tenant-slugs"><span>Stores<Hint text={HINTS.slug} label="Store"/></span>{tenant.slugs.length ? tenant.slugs.map(slug => <Badge key={slug} tone="neutral">{slug}</Badge>) : <em>none</em>}</div>
-      <a className="action-button" href={tenant.wiki_url} target="_blank" rel="noopener noreferrer"><ExternalLink size={15}/>Open wiki</a>
+      {tenant.wiki_url && <a className="action-button" href={tenant.wiki_url} target="_blank" rel="noopener noreferrer"><ExternalLink size={15}/>Open wiki</a>}
     </article>)}</div>
+  </div>;
+}
+
+// Registry kinds in display order, with how engram.yaml picks among them.
+const ADDON_KINDS = [
+  ["graph", "Graph", "Exactly one is selected, by addons.graph (graph.backend is still read as an alias)."],
+  ["wiki", "Wiki", "On where addons.wiki allows it and the tenant declares a vault."],
+  ["vector", "Vector index", "Selected by vector_store.enabled."],
+  ["embed", "Embeddings", "A Cargo feature; the embedding provider itself is chosen by embed.provider."],
+  ["llm", "Model backend", "Selected by the top-level backend: key."],
+  ["agent", "Agent clients", "The agents engram wires its hooks and MCP into; there is no selection key."],
+];
+
+function addonState(addon) {
+  if (!addon.compiled) return ["Not built", "stale"];
+  if (addon.selected === true) return ["In use", "ok"];
+  if (addon.selected === false) return ["Available", "neutral"];
+  return ["Built", "neutral"];
+}
+
+function AddonCard({addon}) {
+  const [label, tone] = addonState(addon);
+  return <article className={`tenant-card addon-card ${addon.selected ? "addon-selected" : ""}`}>
+    <div className="section-heading"><div><span className="eyebrow">{addon.kind}</span><h3 className="llm-mono">{addon.name}</h3></div><Badge tone={tone}>{label}</Badge></div>
+    <p className="addon-summary">{addon.summary}</p>
+    <dl className="metadata">
+      <div><dt>Contract<Hint text={HINTS.addonContract} label="Contract"/></dt><dd>v{addon.contract_version}</dd></div>
+      <div><dt>Cargo feature<Hint text={HINTS.addonBuilt} label="Built"/></dt><dd>{addon.feature || "— (always built)"}</dd></div>
+      {addon.aliases.length > 0 && <div><dt>Aliases</dt><dd>{addon.aliases.join(", ")}</dd></div>}
+      <div><dt>Services</dt><dd>{addon.services.length ? addon.services.map(s => `${s.name} (${s.config_key})`).join(", ") : "none"}</dd></div>
+      {addon.install_deps.length > 0 && <div><dt>Installs</dt><dd>{addon.install_deps.map(d => d.type === "uv_venv" ? `uv venv ${d.dir}` : `${d.type} ${d.file || d.dir || ""}`.trim()).join(", ")}</dd></div>}
+    </dl>
+    {addon.capabilities.length > 0 && <div className="tenant-slugs"><span>Capabilities</span>{addon.capabilities.map(c => <Badge key={c}>{c}</Badge>)}</div>}
+  </article>;
+}
+
+function AddonsPage() {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const load = () => {setData(null); setError(""); api("/api/atlas/addons").then(setData).catch(error => setError(error.message));};
+  useEffect(load, []);
+  if (error) return <div className="page-content"><InlineError message={error} onRetry={load}/></div>;
+  if (!data) return <Spinner label="Loading add-ons…"/>;
+  if (!data.available) return <div className="page-content"><span className="eyebrow">Add-ons</span><h2>Add-on registry</h2><Notice>{data.warning}</Notice><button className="action-button" onClick={load}><RefreshCw size={15}/>Retry</button></div>;
+  const addons = data.addons;
+  const built = addons.filter(a => a.compiled).length;
+  const inUse = addons.filter(a => a.selected === true).length;
+  const known = new Set(ADDON_KINDS.map(([kind]) => kind));
+  const kinds = [...ADDON_KINDS, ...[...new Set(addons.map(a => a.kind))].filter(k => !known.has(k)).map(k => [k, k, ""])];
+  const cards = [
+    {label: "Registered", value: addons.length, tone: "indexed"},
+    {label: "Kinds", value: kinds.filter(([kind]) => addons.some(a => a.kind === kind)).length, tone: "indexed"},
+    {label: "Built into this install", value: built, tone: built === addons.length ? "indexed" : "stale", hint: HINTS.addonBuilt},
+    {label: "In use", value: inUse, tone: "indexed"},
+  ];
+  const cfg = data.config;
+  return <div className="page-content tenant-page">
+    <div className="section-heading"><div><span className="eyebrow">Add-ons · registry v{data.registry_version}</span><h3>{addons.length} add-ons in {cards[1].value} kinds</h3></div><button className="action-button" onClick={load}><RefreshCw size={15}/>Refresh</button></div>
+    <div className="metric-grid">{cards.map(card => <div className="metric-card" key={card.label}><i className={`dot ${card.tone}`}/><span>{card.label}{card.hint && <Hint text={card.hint} label={card.label}/>}</span><strong>{card.value}</strong></div>)}</div>
+    <Notice tone="info">What the installed binaries ({data.binary}) were built with, and what engram.yaml selects. Shown read-only: change the selection in engram.yaml or on the Configuration page, and rebuild with install.sh to add a Cargo-feature add-on.</Notice>
+    {cfg && !cfg.loaded && <Notice>engram.yaml does not load ({cfg.path}): {cfg.error}. Nothing is marked as in use.</Notice>}
+    {cfg?.graph && <Notice tone="info">Graph: {cfg.graph.addon || `unknown add-on "${cfg.graph.raw}"`} (set by {cfg.graph.source === "graph_backend" ? "graph.backend" : cfg.graph.source === "addons" ? "addons.graph" : cfg.graph.source === "env" ? "ENGRAM_GRAPH_BACKEND" : "the default"}){cfg.graph.ignored_graph_backend ? `; graph.backend: ${cfg.graph.ignored_graph_backend} is ignored` : ""}. Wiki: addons.wiki is {cfg.wiki?.raw ?? "unknown"}, {cfg.wiki?.effective ? `on for ${Object.values(cfg.wiki.tenants || {}).filter(Boolean).length} of ${Object.keys(cfg.wiki.tenants || {}).length} tenants` : "off"}{cfg.wiki?.problem ? `. ${cfg.wiki.problem}` : ""}.</Notice>}
+    {cfg?.unknown_keys?.length > 0 && <Notice>Unknown keys under addons: {cfg.unknown_keys.join(", ")} (this build ignores them).</Notice>}
+    {kinds.map(([kind, title, detail]) => {
+      const rows = addons.filter(a => a.kind === kind);
+      if (!rows.length) return null;
+      return <section className="addon-kind" key={kind}>
+        <div className="section-heading"><div><span className="eyebrow">{kind}</span><h3>{title} · {rows.length}</h3></div>{detail && <span>{detail}</span>}</div>
+        <div className="tenant-grid addon-grid">{rows.map(addon => <AddonCard key={`${addon.kind}/${addon.name}`} addon={addon}/>)}</div>
+      </section>;
+    })}
   </div>;
 }
 
@@ -711,7 +824,7 @@ function App() {
   // unowned slug leaves it null (Navigation then routes "Wiki" to the Tenants view).
   const wikiUrl = useMemo(() => (tenants?.tenants || []).find(tenant => (tenant.slugs || []).includes(url.project))?.wiki_url || null, [tenants, url.project]);
   return <div className="app-shell">
-    <Navigation view={url.view} setView={url.setView} open={navOpen} setOpen={setNavOpen} wikiUrl={wikiUrl}/>{navOpen && <button className="nav-scrim" onClick={() => setNavOpen(false)} aria-label="Close navigation"/>}
+    <Navigation view={url.view} setView={url.setView} open={navOpen} setOpen={setNavOpen} wikiUrl={wikiUrl} wikiOff={tenants?.wiki?.effective === false}/>{navOpen && <button className="nav-scrim" onClick={() => setNavOpen(false)} aria-label="Close navigation"/>}
     <main className="workspace"><WorkspaceHeader view={url.view} project={url.project} setProject={value => {url.setProject(value); setSelected(null);}} projects={projects} coverage={snapshot?.coverage} setNavOpen={setNavOpen}/>
       {error && <div className="fatal-state"><Notice>{error}</Notice><button onClick={load}><RefreshCw size={16}/>Retry</button></div>}
       {!snapshot && !error && <Spinner/>}
@@ -721,6 +834,7 @@ function App() {
       {snapshot && url.view === "activity" && <ActivityPage snapshot={snapshot}/>}
       {snapshot && url.view === "llm" && <LlmPage/>}
       {snapshot && url.view === "tenants" && <TenantsPage/>}
+      {snapshot && url.view === "addons" && <AddonsPage/>}
       {snapshot && url.view === "system" && <SystemPage/>}
       {snapshot && url.view === "models" && <ModelsPage/>}
       {snapshot && url.view === "config" && <ConfigPage/>}

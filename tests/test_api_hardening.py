@@ -97,9 +97,10 @@ def main():
         print("ok — config and backups are private (0600)")
 
         # --- Atlas graph view ---------------------------------------------------
-        # the graph's project is the engram.env pin, not a hard-coded "-root"
-        (claude / "engram.env").write_text('CLAUDE_MEMORY_SLUG="-home-u"\n')
-        assert atlas._graph_project() == "-home-u", atlas._graph_project()
+        # Atlas no longer picks "the graph's project" from the engram.env pin (or a
+        # hard-coded "-root"): coverage is per store, for every store a tenant owns
+        # (tests/test_atlas_graph_coverage.py)
+        assert not hasattr(atlas, "_graph_project"), "the pin-derived graph project is gone"
         # a store reached through a symlink is listed once, under its real name
         projects = claude / "projects"
         (projects / "-home-u" / "memory").mkdir(parents=True)
@@ -114,7 +115,7 @@ def main():
         ents["n1"] |= {"rare"}
         edges = atlas._shared_entity_edges(nodes, ents)
         assert len(edges) == 1 and edges[0]["entities"] == ["rare"], edges
-        print("ok — Atlas: pinned graph project, symlinked store listed once, hubs capped")
+        print("ok — Atlas: symlinked store listed once, hubs capped")
 
 
 if __name__ == "__main__":

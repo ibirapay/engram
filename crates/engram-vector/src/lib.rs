@@ -41,7 +41,7 @@ pub enum Corpus {
     Wiki,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Hit {
     pub file: String,
     pub name: String,

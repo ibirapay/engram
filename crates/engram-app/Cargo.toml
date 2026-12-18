@@ -4,9 +4,29 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The local ONNX embedding server (engram-embed). On by default so a plain
+# `cargo build -p engram-app --bins` ships the same ten binaries as before;
+# `--no-default-features` drops fastembed (and with it ort's onnxruntime download
+# and its glibc 2.38 link requirement). The forward to engram-addons keeps the
+# registry's `compiled` flag in step; main.rs pins the two with a const assert.
+default = ["embed-onnx"]
+embed-onnx = ["dep:fastembed", "engram-addons/embed-onnx"]
+# The Graphiti add-on: the native read side (engram-graph) and the recall mode
+# (engram-hybrid). Off by default, so a plain build ships no Graphiti code and the
+# registry row reads `compiled: false`; install.sh turns it on when addons.graph selects
+# it. The two crates pin their own feature to the registry with const assertions, so
+# forwarding to both here is what keeps them in step.
+graphiti = ["engram-graph/graphiti", "engram-hybrid/graphiti"]
+# The native Neo4j add-on (engram-graph's `neo4j_native.rs`). Off by default, like
+# Graphiti; install.sh turns it on when addons.graph selects it. Recall needs nothing
+# of its own: the native fusion reads it through GraphClient as it reads SQLite.
+neo4j = ["engram-graph/neo4j"]
+
 [dependencies]
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+engram-addons = { path = "../engram-addons" }
 engram-config = { path = "../engram-config" }
 engram-graph = { path = "../engram-graph" }
 engram-hybrid = { path = "../engram-hybrid" }
@@ -19,7 +39,8 @@ engram-tenant = { path = "../engram-tenant" }
 engram-vector = { path = "../engram-vector" }
 engram-wiki = { path = "../engram-wiki" }
 # CPU embedder for engram-embed (same nomic ONNX model the Python fastembed server served).
-fastembed = { version = "7.5", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
+# Optional: only the `embed-onnx` feature builds it.
+fastembed = { version = "7.5", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"], optional = true }
 # For flock(2). Already in the dependency graph transitively; the config lock
 # needs kernel-held advisory locking, which std does not expose.
 libc = "0.2"
@@ -29,3 +50,10 @@ serde_yaml = "0.9"
 regex = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+
+# Explicit so the binary can require the feature. The other nine binaries stay
+# auto-discovered from src/bin.
+[[bin]]
+name = "engram-embed"
+path = "src/bin/engram-embed.rs"
+required-features = ["embed-onnx"]

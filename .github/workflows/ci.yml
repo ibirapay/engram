@@ -15,19 +15,117 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust workspace
+    name: Rust workspace (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Default features: builds engram-embed (fastembed / onnxruntime).
+          - name: default features
+            features: ""
+          # The slim build: no fastembed, so ort's build script never runs.
+          - name: no default features
+            features: "--no-default-features"
+          # The Graphiti add-on (`addons.graph: graphiti`) is a Cargo feature, off by
+          # default. These legs build, lint and test the workspace with it on; the
+          # feature-off legs above keep proving the default build is unchanged.
+          - name: graphiti
+            features: "--no-default-features --features engram-app/graphiti"
+          - name: default + graphiti
+            features: "--features engram-app/graphiti"
+          # The native Neo4j add-on (`addons.graph: neo4j`), off by default like
+          # Graphiti. Its conformance scenarios run here on SQLite only; the Neo4j leg
+          # needs a server (neo4j-live.yml).
+          - name: neo4j
+            features: "--no-default-features --features engram-app/neo4j"
+          - name: every graph add-on
+            features: "--no-default-features --features engram-app/neo4j,engram-app/graphiti"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
       # --locked: a CI run that silently updates Cargo.lock is not testing the
       # dependency set the branch actually ships.
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked ${{ matrix.features }} -- -D warnings
+      - run: cargo test --workspace --locked ${{ matrix.features }}
+      # Positive check for the "default on" half of the gate: if `default =
+      # ["embed-onnx"]` were dropped, the default leg above would still pass while
+      # silently skipping engram-embed (install.sh skips a missing binary).
+      - name: The default build ships engram-embed
+        if: matrix.name == 'default features'
+        run: |
+          set -euo pipefail
+          cargo build -p engram-app --bins --locked
+          test -x target/debug/engram-embed
+          test -x target/debug/engram-mcp
+      # Negative checks for the feature gate, run once, on the feature-off leg.
+      - name: engram-embed requires embed-onnx
+        if: matrix.name == 'no default features'
+        run: |
+          set -uo pipefail
+          if cargo build -p engram-app --bin engram-embed --no-default-features --locked 2> embed.err; then
+            echo "::error::engram-embed built without the embed-onnx feature"; exit 1
+          fi
+          grep -q 'requires the features: `embed-onnx`' embed.err || { cat embed.err; echo "::error::expected a required-features error"; exit 1; }
+      - name: No fastembed or ort in the feature-off tree
+        if: matrix.name == 'no default features'
+        run: |
+          set -uo pipefail
+          if cargo tree -p engram-app --no-default-features --locked --prefix none | grep -E '^(fastembed|ort) '; then
+            echo "::error::fastembed/ort leaked into the no-default-features dependency tree"; exit 1
+          fi
+      - name: The feature-off build skips engram-embed
+        if: matrix.name == 'no default features'
+        run: |
+          set -euo pipefail
+          cargo build -p engram-app --bins --no-default-features --locked
+          test ! -e target/debug/engram-embed
+          test -x target/debug/engram-mcp
+      # The graphiti feature is pinned to the add-on registry by const assertions in
+      # engram-graph and engram-hybrid. Enabling a downstream crate's feature without
+      # the whole chain must not compile; run once, on the slim graphiti leg.
+      - name: A partly enabled graphiti feature does not compile
+        if: matrix.name == 'graphiti'
+        run: |
+          set -uo pipefail
+          if cargo build -p engram-graph --features engram-addons/graphiti --locked 2> graph.err; then
+            echo "::error::engram-graph built with engram-addons/graphiti but without its own graphiti feature"; exit 1
+          fi
+          grep -q 'evaluation panicked' graph.err || { cat graph.err; echo "::error::expected the const assertion to fail"; exit 1; }
+          if cargo build -p engram-hybrid --features engram-graph/graphiti --locked 2> hybrid.err; then
+            echo "::error::engram-hybrid built with engram-graph/graphiti but without its own graphiti feature"; exit 1
+          fi
+          grep -q 'evaluation panicked' hybrid.err || { cat hybrid.err; echo "::error::expected the const assertion to fail"; exit 1; }
+      - name: The graphiti feature adds no dependency
+        if: matrix.name == 'graphiti'
+        run: |
+          set -euo pipefail
+          cargo tree --workspace --no-default-features --locked --prefix none | sort -u > tree-off.txt
+          cargo tree --workspace --no-default-features --features engram-app/graphiti --locked --prefix none | sort -u > tree-on.txt
+          diff tree-off.txt tree-on.txt || { echo "::error::the graphiti feature changed the dependency tree"; exit 1; }
+      # The same two guards for the neo4j feature: pinned to the registry by a const
+      # assertion in engram-graph, and built from dependencies the slim build already has.
+      - name: A partly enabled neo4j feature does not compile
+        if: matrix.name == 'neo4j'
+        run: |
+          set -uo pipefail
+          if cargo build -p engram-graph --features engram-addons/neo4j --locked 2> graph.err; then
+            echo "::error::engram-graph built with engram-addons/neo4j but without its own neo4j feature"; exit 1
+          fi
+          grep -q 'evaluation panicked' graph.err || { cat graph.err; echo "::error::expected the const assertion to fail"; exit 1; }
+      - name: The neo4j feature adds no dependency
+        if: matrix.name == 'neo4j'
+        run: |
+          set -euo pipefail
+          cargo tree --workspace --no-default-features --locked --prefix none | sort -u > tree-off.txt
+          cargo tree --workspace --no-default-features --features engram-app/neo4j --locked --prefix none | sort -u > tree-on.txt
+          diff tree-off.txt tree-on.txt || { echo "::error::the neo4j feature changed the dependency tree"; exit 1; }
 
   python:
     name: Python and shell
@@ -41,7 +139,25 @@ jobs:
       # needed. Tests that want a live Qdrant/LLM skip themselves.
       - run: python -m pip install --quiet pyyaml fastapi httpx
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq jq
+      # tests/test_codex_binaries.sh drives the real engram-mcp / engram-recall-hook
+      # (Codex flag wiring) and SKIPs unless they are built.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p engram-app --bin engram-mcp --bin engram-recall-hook --bin engram-graph-query
       - run: bash tests/run_all.sh --python
+
+  minimal-install:
+    name: Minimal install in a container (core + sqlite)
+    runs-on: ubuntu-latest
+    # A bare Debian with a Rust toolchain: no Docker, Neo4j, Qdrant, uv, LLM or agent CLI.
+    # The real install.sh builds and places everything; the script then checks that the
+    # core starts and recalls and that no add-on footprint appeared.
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tools a fresh box has
+        run: apt-get update -qq && apt-get install -y -qq python3 python3-yaml jq >/dev/null
+      - run: bash tests/ci_minimal_install.sh
 
   portability:
     name: No host-specific defaults
@@ -52,10 +168,108 @@ jobs:
     # must come from engram-paths, which derives from $HOME/$ENGRAM_* at runtime.
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the shipped binaries
         run: cargo build --release --locked -p engram-app --bins
+      - name: Assert all twelve shipped binaries were built
+        run: |
+          set -euo pipefail
+          for b in engram-app engram-embed engram-graph-copy engram-graph-query engram-graph-to-sqlite engram-index engram-lifecycle engram-mcp engram-native-graph-sync engram-recall-hook engram-recall engram-wiki-index; do
+            test -x "target/release/$b" || { echo "::error::target/release/$b was not built"; exit 1; }
+          done
+      - name: The add-on registry is reachable from the shipped binary
+        run: |
+          set -euo pipefail
+          # No config, no API token: `addons list` must still answer.
+          out="$(HOME="$(mktemp -d)" target/release/engram-app --config /nonexistent/engram.yaml addons list --json)"
+          printf '%s' "$out" | python3 -c '
+          import json, sys
+          doc = json.load(sys.stdin)
+          assert doc["registry_version"] == 1, doc["registry_version"]
+          rows = [r for r in doc["addons"] if r["kind"] == "graph" and r["name"] == "sqlite"]
+          assert rows and rows[0]["compiled"] is True, rows
+          wiki = [r for r in doc["addons"] if r["kind"] == "wiki" and r["name"] == "vault"]
+          assert wiki and wiki[0]["compiled"] is True, wiki
+          # A missing config reports no wiki mode at all (not "off", not "auto").
+          assert doc["config"]["loaded"] is False, doc["config"]
+          assert doc["config"]["wiki"] is None, doc["config"]["wiki"]
+          '
+      - name: The wiki mode is read the same by the binary and by engram_addons.py
+        run: |
+          set -euo pipefail
+          # The one place both real authorities meet: install.sh, the daemon and Atlas read
+          # addons.wiki through bin/engram_addons.py (PyYAML), the binary through serde_yaml,
+          # and an unquoted `on` is a boolean to the first and a string to the second.
+          # `raw` is the canonical word on both sides, so the two must print the same text.
+          python -m pip install --quiet pyyaml
+          work="$(mktemp -d)"
+          mkdir -p "$work/vault"
+          for value in on off yes no auto true false; do
+            cat > "$work/engram.yaml" <<EOF
+          addons:
+            wiki: $value
+          tenants:
+            home:
+              slugs: ['-home']
+              vault: $work/vault
+            bare:
+              slugs: ['-bare']
+          EOF
+            out="$(HOME="$(mktemp -d)" target/release/engram-app --config "$work/engram.yaml" addons list --json)"
+            printf '%s' "$out" | python3 -c '
+          import json, sys
+          import yaml
+          sys.path.insert(0, "bin")
+          import engram_addons as a
+          doc = json.load(sys.stdin)
+          path, value = sys.argv[1], sys.argv[2]
+          assert doc["config"]["loaded"] is True, doc["config"]
+          binary = doc["config"]["wiki"]
+          cfg = yaml.safe_load(open(path))
+          assert binary["mode"] == a.wiki_mode(cfg), (value, binary, a.wiki_mode(cfg))
+          assert binary["raw"] == a.wiki_raw(cfg), (value, binary, a.wiki_raw(cfg))
+          assert binary["source"] == a.wiki_source(cfg), (value, binary)
+          assert binary["problem"] == a.wiki_problem(cfg), (value, binary)
+          on = a.wiki_tenants(cfg)
+          assert binary["tenants"] == {"bare": "bare" in on, "home": "home" in on}, (value, binary, on)
+          assert binary["effective"] is bool(on), (value, binary, on)
+          # the word the user typed, resolved: on/yes/true/auto serve the vault, off/no/false do not
+          assert binary["tenants"]["home"] is (value not in ("off", "no", "false")), (value, binary)
+          assert binary["tenants"]["bare"] is False, (value, binary)
+          ' "$work/engram.yaml" "$value"
+          done
+      - name: The graphiti row follows the feature
+        run: |
+          set -euo pipefail
+          # Off by default: listed with how to get it, serving nothing. On with the
+          # feature: compiled, ten capabilities. The footprint is the shared fixture's.
+          cargo build --release --locked -p engram-app --bin engram-app --no-default-features \
+            --features graphiti --target-dir target/graphiti
+          check() {
+            local bin="$1" compiled="$2"
+            out="$(HOME="$(mktemp -d)" "$bin" --config /nonexistent/engram.yaml addons list --json)"
+            printf '%s' "$out" | python3 -c '
+          import json, sys
+          compiled = sys.argv[1] == "true"
+          doc = json.load(sys.stdin)
+          fixture = json.load(open("tests/fixtures/addon_aliases.json"))["graphiti_footprint"]
+          row = [r for r in doc["addons"] if r["kind"] == "graph" and r["name"] == "graphiti"][0]
+          assert row["compiled"] is compiled, row
+          assert row["feature"] == fixture["feature"] == "graphiti", row
+          assert row["services"] == [fixture["service"]], row["services"]
+          assert row["install_deps"] == [
+              {"type": "uv_venv", "dir": fixture["venv_dir"], "requirements": fixture["requirements"]},
+              {"type": "compose", "file": fixture["compose_file"]},
+          ], row["install_deps"]
+          assert len(row["capabilities"]) == (10 if compiled else 0), row["capabilities"]
+          ' "$compiled"
+          }
+          check target/release/engram-app false
+          check target/graphiti/release/engram-app true
       - name: Assert no baked-in root paths or slugs
         run: |
           set -euo pipefail

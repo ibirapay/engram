@@ -20,7 +20,7 @@
 
 use clap::Parser;
 use engram_models::OpenAiCompatibleClient;
-use engram_tenant::Tenant;
+use engram_tenant::{Tenant, WikiOff};
 use engram_vector::{Corpus, QdrantClient, WikiPoint};
 use engram_wiki::{CHUNKER_VERSION, ChunkParams};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,10 @@ use std::{path::PathBuf, process::ExitCode};
 
 /// Same contract as `engram-index`: "this configuration is not mine to serve".
 const EXIT_UNSUPPORTED_PROVIDER: u8 = 3;
+/// "The wiki is off for this tenant" (`Tenant::wiki_gate`): `addons.wiki` is false or
+/// not a mode, or the tenant has no vault. Codes 1, 2 and 3 are taken (failure, usage,
+/// provider). The daemon reads 4 as a parser disagreement, not as a skip.
+const EXIT_WIKI_OFF: u8 = 4;
 
 #[derive(Parser)]
 #[command(about = "Index a tenant's Obsidian vault for search")]
@@ -52,6 +56,7 @@ struct Args {
 
 enum IndexError {
     UnsupportedProvider(String),
+    WikiOff(String),
     Other(String),
 }
 
@@ -75,6 +80,10 @@ async fn main() -> ExitCode {
             eprintln!("engram-wiki-index: {message}");
             ExitCode::from(EXIT_UNSUPPORTED_PROVIDER)
         }
+        Err(IndexError::WikiOff(reason)) => {
+            eprintln!("engram-wiki-index: {reason}");
+            ExitCode::from(EXIT_WIKI_OFF)
+        }
         Err(IndexError::Other(error)) => {
             eprintln!("engram-wiki-index: {error}");
             ExitCode::FAILURE
@@ -94,6 +103,11 @@ async fn run(args: Args) -> Result<Report, IndexError> {
     let config_path = engram_paths::config_path(args.config);
     let config = engram_config::Config::load(&config_path).map_err(|e| e.to_string())?;
     let tenant = Tenant::resolve(&config, args.tenant.as_deref()).map_err(|e| e.to_string())?;
+    // First, and before anything else can fail or open a socket: a switched-off wiki must
+    // not index, create or recreate a collection (--rebuild), or even preview (--dry-run).
+    tenant
+        .wiki_gate(&config)
+        .map_err(|off| IndexError::WikiOff(off.to_string()))?;
 
     if !config.local_enabled {
         return Err("local_enabled is false".into());
@@ -108,14 +122,14 @@ async fn run(args: Args) -> Result<Report, IndexError> {
             engram_config::RUST_EMBED_PROVIDERS,
         )));
     }
-    let Some(vault) = tenant.vault() else {
-        return Err(format!(
-            "tenant '{}' has no vault configured; add `vault: /path/to/vault` under it \
-             in engram.yaml",
-            tenant.label()
+    let vault = tenant.vault().ok_or_else(|| {
+        IndexError::WikiOff(
+            WikiOff::NoVault {
+                tenant: tenant.label().to_string(),
+            }
+            .to_string(),
         )
-        .into());
-    };
+    })?;
     // Through the tenant, so a symlinked vault root is canonicalized once and
     // every containment check below compares against the same real path.
     let root = tenant.vault_root().map_err(|e| e.to_string())?;

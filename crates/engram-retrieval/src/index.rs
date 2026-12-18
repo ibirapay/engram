@@ -90,23 +90,51 @@ fn fingerprint() -> String {
     format!("v1-{hash:016x}")
 }
 
+/// What a sync would change, read without writing (see [`KeywordIndex::is_current`]).
+struct Plan {
+    stamps: Vec<FileStamp>,
+    /// The tokenizer changed (or the index is new): everything is re-indexed.
+    stale: bool,
+    wanted: String,
+    /// file -> (id, mtime_ns, size), as indexed.
+    known: HashMap<String, (i64, i64, i64)>,
+    removed: Vec<i64>,
+    /// Positions in `stamps` of the files that are new or changed.
+    changed: Vec<usize>,
+}
+
+/// How long a write waits for a lock held by another process, by default.
+const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3000);
+
 impl KeywordIndex {
     /// Open (creating if needed) the index at `path`.
     pub fn open(path: &Path) -> Result<Self, IndexError> {
+        Self::open_with_busy_timeout(path, DEFAULT_BUSY_TIMEOUT)
+    }
+
+    /// [`open`](Self::open), waiting at most `busy` for a lock another process holds.
+    ///
+    /// The prompt hook passes a short wait: the SQLite wait is a blocking call no async
+    /// deadline can interrupt, and the hook falls back to scanning the store (~tens of
+    /// ms) when the index is locked by the daemon's re-index.
+    pub fn open_with_busy_timeout(
+        path: &Path,
+        busy: std::time::Duration,
+    ) -> Result<Self, IndexError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        Self::init(conn)
+        Self::init(conn, busy)
     }
 
     /// An index that lives in memory only (tests).
     pub fn open_in_memory() -> Result<Self, IndexError> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, DEFAULT_BUSY_TIMEOUT)
     }
 
-    fn init(conn: Connection) -> Result<Self, IndexError> {
-        conn.busy_timeout(std::time::Duration::from_millis(3000))?;
+    fn init(conn: Connection, busy: std::time::Duration) -> Result<Self, IndexError> {
+        conn.busy_timeout(busy)?;
         // WAL: the daemon may be re-indexing while a prompt hook reads.
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
             .optional()?;
@@ -118,10 +146,18 @@ impl KeywordIndex {
     /// Bring the index in line with the store directory: add new files, re-read
     /// changed ones (by mtime and size), drop deleted ones. Nothing is opened for a
     /// file that has not changed, so a steady-state sync is a directory listing.
-    pub fn sync(&mut self, dir: &Path) -> Result<SyncStats, IndexError> {
-        let stamps = list_files(dir)?;
-        let mut stats = SyncStats::default();
+    /// Whether the index already reflects `dir` exactly: same tokenizer, and every
+    /// file present with the stamp it was indexed under. Read-only, so a caller on a
+    /// deadline can rank from the index when it is current and scan the store when it
+    /// is not, instead of paying for a rebuild (and its fsyncs) before answering.
+    pub fn is_current(&self, dir: &Path) -> Result<bool, IndexError> {
+        let plan = self.plan(dir)?;
+        Ok(!plan.stale && plan.removed.is_empty() && plan.changed.is_empty())
+    }
 
+    /// What [`sync`](Self::sync) would do, read without writing.
+    fn plan(&self, dir: &Path) -> Result<Plan, IndexError> {
+        let stamps = list_files(dir)?;
         let stored: Option<String> = self
             .conn
             .query_row(
@@ -158,14 +194,39 @@ impl KeywordIndex {
             .filter(|(file, _)| !present.contains(file.as_str()))
             .map(|(_, (id, _, _))| *id)
             .collect();
-        let changed: Vec<&FileStamp> = stamps
+        let changed: Vec<usize> = stamps
             .iter()
-            .filter(|stamp| match known.get(&stamp.file) {
+            .enumerate()
+            .filter(|(_, stamp)| match known.get(&stamp.file) {
                 Some((_, mtime, size)) => *mtime != stamp.mtime_ns || *size != stamp.size,
                 None => true,
             })
+            .map(|(position, _)| position)
             .collect();
-        stats.unchanged = stamps.len() - changed.len();
+        Ok(Plan {
+            stamps,
+            stale,
+            wanted,
+            known,
+            removed,
+            changed,
+        })
+    }
+
+    pub fn sync(&mut self, dir: &Path) -> Result<SyncStats, IndexError> {
+        let Plan {
+            stamps,
+            stale,
+            wanted,
+            known,
+            removed,
+            changed,
+        } = self.plan(dir)?;
+        let changed: Vec<&FileStamp> = changed.iter().map(|&position| &stamps[position]).collect();
+        let mut stats = SyncStats {
+            unchanged: stamps.len() - changed.len(),
+            ..SyncStats::default()
+        };
         if !stale && removed.is_empty() && changed.is_empty() {
             return Ok(stats);
         }
@@ -412,6 +473,35 @@ mod tests {
                 ..SyncStats::default()
             }
         );
+        Ok(())
+    }
+
+    /// `is_current` answers without writing: false on a new index, after an edit, an
+    /// addition or a deletion; true once a sync has caught up.
+    #[test]
+    fn is_current_tracks_the_store_without_writing() -> TestResult {
+        let dir = corpus("current", 5)?;
+        let mut index = KeywordIndex::open_in_memory()?;
+        assert!(!index.is_current(&dir.0)?, "a new index is not current");
+        assert!(
+            !index.is_current(&dir.0)?,
+            "and checking did not make it so"
+        );
+        index.sync(&dir.0)?;
+        assert!(index.is_current(&dir.0)?);
+        write(&dir.0, 77)?;
+        assert!(!index.is_current(&dir.0)?, "an added file");
+        index.sync(&dir.0)?;
+        fs::remove_file(dir.0.join("memoria_77.md"))?;
+        assert!(!index.is_current(&dir.0)?, "a deleted file");
+        index.sync(&dir.0)?;
+        fs::write(
+            dir.0.join("memoria_2.md"),
+            "---\nname: editada\ndescription: outra\n---\ncorpo bem diferente agora\n",
+        )?;
+        assert!(!index.is_current(&dir.0)?, "an edited file");
+        index.sync(&dir.0)?;
+        assert!(index.is_current(&dir.0)?);
         Ok(())
     }
 

@@ -9,6 +9,9 @@
 //!
 //! The copy is checked by counting: memories, facts, embedded facts and triples read
 //! from Neo4j must equal what the SQLite file holds afterwards, or the command fails.
+//! A scope with no native memory whose group holds Graphiti episodes is refused (it
+//! would copy as empty) with the `engram-graph-copy --from graphiti` command instead.
+//! `engram-graph-copy` is the general tool (any direction, verified by manifest).
 
 use clap::Parser;
 use engram_graph::neo4j::Neo4jReader;
@@ -70,6 +73,24 @@ async fn run(args: Args) -> Result<(), String> {
         .export_native_memories(&scope)
         .await
         .map_err(|error| error.to_string())?;
+    // A Graphiti graph has no native nodes, so it would "copy" as an empty store.
+    if memories.is_empty() {
+        let cypher = engram_graph::neo4j::CypherHttp::from_credentials(&creds, None)
+            .map_err(|error| error.to_string())?;
+        let (_, episodes) = engram_graph::copy::graph_shape(&cypher, &scope)
+            .await
+            .map_err(|error| error.to_string())?;
+        if episodes > 0 {
+            return Err(format!(
+                "{}/{} has no native graph but its group holds {episodes} Graphiti episode(s): \
+                 this tool copies native graphs only; use `engram-graph-copy --from graphiti \
+                 --to sqlite --slug {}`",
+                scope.tenant(),
+                scope.slug(),
+                scope.slug()
+            ));
+        }
+    }
     let (expected_facts, expected_embedded) = neo4j
         .count_native_facts(&scope)
         .await

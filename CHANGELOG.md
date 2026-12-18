@@ -1,5 +1,559 @@
 # Changelog
 
+## 2.0.0 — a modular core with add-ons
+
+Built on upstream 1.9.2, with this fork's local carries merged in.
+
+**In short: 2.0 is a modular core with add-ons.** What 1.5.0 and 1.6.0 removed (the Neo4j
+native backend, Graphiti and its tools) and what 53fada3 switched off (the wiki MCP tools)
+are back as **opt-in add-ons**, each behind its own switch and, for code with dependencies, its
+own Cargo feature: `addons.graph: sqlite` (the default, unchanged) `| neo4j | graphiti`, and
+`addons.wiki: auto | true | false`. A default build and a default install are the 1.9.2 ones
+plus the registry (`engram-app addons list`), the Python seam (`engram-graph-query`) and the
+copy tool (`engram-graph-copy`). The entries below are grouped by series.
+
+- **Add-ons: a registry, `addons.graph`, and `engram-app addons list`.** An add-on is an optional
+  piece of an engram build, named in one const table (new crate `engram-addons`: graph `sqlite`,
+  `neo4j`, `graphiti`; embed `onnx`). Nothing changes for a SQLite install; the graph add-on is
+  now chosen in one place:
+  - **`addons.graph`** selects it: `sqlite` (built in, the default), `neo4j` or `graphiti` (not
+    built into a default build; each is built with its own Cargo feature, see the graphiti and
+    neo4j entries below). Precedence is
+    `ENGRAM_GRAPH_BACKEND`, then `addons.graph`, then `graph.backend`, then `sqlite`, resolved by
+    `Config::graph_selection` in Rust and by `bin/engram_addons.py` in the daemon and Atlas; a
+    shared fixture (`tests/fixtures/addon_aliases.json`) keeps the two equal. `native` and
+    `graphiti_compat` are accepted everywhere as the old spellings of `neo4j` and `graphiti`.
+  - **Config compatibility.** `graph.backend` keeps its exact 1.9.2 values (`sqlite`, `native`,
+    `graphiti_compat`; anything else is still a load error), so a config written by this version
+    still loads on 1.9.x. `addons.graph` is never a load error (an unknown name loads and is
+    refused when the graph is opened; only a non-string value fails), and unknown keys under
+    `addons:` load and are reported. An engram 1.9.x ignores `addons:`; set both keys while a
+    box runs mixed versions.
+  - **`GraphClient::connect(config, config_path)`** turns the selection into a backend; recall
+    and `engram-native-graph-sync` no longer resolve the backend themselves. The graph is three
+    traits (`GraphRead`, `GraphWrite`, `WriterStatus`) that `SqliteGraph` implements, behind the
+    same `GraphClient`. `GraphClient::sqlite_graph()`, `native_memory_files` and `native_files`
+    (no callers) are gone.
+  - **`engram-app addons list [--json]`** prints what this binary was built with and which add-on
+    the config selects, plus a warning for a `graph.backend` that `addons.graph` or the
+    environment overrides and for each unknown key under `addons:`. It needs no API token and
+    answers when the config is missing or invalid.
+  - **The daemon and Atlas honour `addons.graph`.** The daemon's `graph_backend()` reads it; the
+    Atlas and `engram-app` editors show the selection as written and save it where the file keeps
+    it (`addons.graph` when the file has that key, else `graph.backend`).
+  - **Refusal hints are source-aware (deliberate change of wording).** A graph add-on that is not
+    built in still loads, switches the graph leg off with a hint, makes the sync exit non-zero and
+    makes the daemon's graph job skip. The hint now depends on the value and where it was set:
+    `graph.backend: native` keeps the 1.5.0 text byte for byte; `neo4j` / `native` from
+    `addons.graph` says to copy it once with `engram-graph-to-sqlite` and set `addons.graph:
+    sqlite`; `graphiti` / `graphiti_compat` from any source says the graphiti add-on is not built
+    into this engram, that the Graphiti graph is not read, written or changed, and how to use the
+    (empty) SQLite graph instead. It never recommends `engram-graph-to-sqlite`, which copies only
+    native `Engram*` graphs and would leave an empty copy of a Graphiti graph. From
+    `ENGRAM_GRAPH_BACKEND`, which beats `addons.graph`, every hint says to unset the variable or
+    set it to `sqlite`, never a config key it would override. The old text was one message for all
+    values (`graph.backend: graphiti_compat was removed in 1.5.0. Copy the graph once with ...`),
+    which sent a Graphiti operator to a tool that cannot help. An unknown `ENGRAM_GRAPH_BACKEND`
+    value now reads `unknown graph add-on '<x>' (known: sqlite, neo4j, graphiti)`.
+  - **`engram.yaml.example` selects sqlite.** A fresh install used to be written with
+    `graph.backend: graphiti_compat` (and a comment calling it the default), which made its graph
+    leg refuse and would have selected a Graphiti add-on the day one is built in. It now ships
+    `addons:\n  graph: sqlite`, with the add-on and precedence rules in comments, and no
+    `graph.backend`. An existing `engram.yaml` is never rewritten; `install.sh` will list
+    `addons` once among the new keys to compare. A config that still selects `graphiti_compat`
+    keeps refusing the graph leg exactly as before.
+  - Docs: CONFIG.md "The graph" (selection, aliases, hints, the editor rule), ARCHITECTURE.md
+    section 4a. Tests: `crates/engram-addons`, `crates/engram-config`, `crates/engram-graph`,
+    `crates/engram-hybrid`, `crates/engram-app/tests/addons_list.rs`, `tests/test_addons_config.py`.
+- **The graphiti add-on (Cargo feature `graphiti`, off by default; `addons.graph: graphiti`).**
+  The Graphiti knowledge graph in Neo4j, which 1.6.0 removed, is selectable again as an add-on:
+  Rust reads it, the 1.x Python stack writes it. A default build and a SQLite install are unchanged
+  (the feature adds no dependency; `cargo tree` is identical with it on). Build it with
+  `cargo build -p engram-app --bins --no-default-features --features graphiti`, or let `install.sh`
+  do it.
+  - **Python stack restored.** `graph/` (`graph_sync.py`, `graph_maint.py`, `mg_config.py`,
+    `mg_state.py`, `memory_graph_insert.py`, `memory_graph_recall.py`, `mg_mcp_server.py`,
+    `memory_graph_export.py`, `memory_graph_reconcile.py`, `extract_spec.md`, `docker-compose.yml`)
+    comes back byte-identical from the deployed line (tag `pre-2.0-local`), with its tests. Adapted
+    afterwards, not rewritten: `graph/requirements.txt` pins the versions the deployed venv runs
+    (`graphiti-core==0.29.2`, `neo4j==6.2.0`, `mcp[cli]==1.27.2`, `fastembed==0.8.0`, `pyyaml==6.0.3`);
+    `graph_sync.py` runs its children only in the add-on venv (`ENGRAM_GRAPH_PYTHON`, else
+    `graph/venv/bin/python`; a missing interpreter is exit 2, and the old `sys.executable` fallback is
+    gone); `memory_graph_recall.py` echoes `"contract": 1`; and `mg_mcp_server.py` resolves its tenant from
+    the session's store when `ENGRAM_TENANT` is unset (it used to raise `--tenant is required`).
+  - **Read side in Rust.** `GraphitiGraph` (`engram-graph`) implements facts, stats, neighbours and
+    writer status (`insert_state.json` / `sync_state.json`) over `CypherHttp`, now the one
+    Cypher-over-HTTP transport (the Neo4j copy tool is rebuilt on it and behaves as before). Statements
+    are scoped by `group_id` (the tenant), never by slug, and skip edges with `invalid_at` or
+    `expired_at`. `SyncedFile` gains an optional `content_sha256` (absent from SQLite's JSON).
+    `GraphClient` gets a Graphiti backend; its write methods answer `Unsupported`; `open_addon` and
+    the now-public `connect_selected` take the config.
+  - **Recall.** Full recall with graphiti selected disables the keyword and vector legs, returns
+    Graphiti's own order (no RRF) from the Python child and **fails closed** when the child fails
+    (`Graphiti recall is unavailable: ...`). The child must run in the add-on venv (no `python3`
+    fallback) and its reply must carry `"contract": 1`: a bare array or a missing field is refused
+    (a 1.x script with a 2.0 binary fails closed; a new script with an old binary works). The prompt
+    hook reads Neo4j natively. **Behaviour change from the deployed 1.x hook:** it now takes up to 32
+    query tokens after the stopword filter (it took the first 6), skips edges with `invalid_at` /
+    `expired_at` (it returned them), and, on a config with no `tenants:`, serves facts only to the
+    pinned store (`fast: the graphiti add-on scopes by tenant only; untenanted, its facts serve only
+    the pinned store`), because the legacy graph is one group built from that store. The Neo4j
+    request carries a deadline (`recall.timeout_ms`, at least 250 ms) and a 3 s connect timeout.
+    `RecallEnv` is the seam that lets the mode be tested end to end without touching the environment.
+  - **Registry.** The graphiti row now lists `feature: graphiti`, the `neo4j` service
+    (`graph.neo4j_uri`) and its install footprint (uv venv `graph/venv` pinned by
+    `graph/requirements.txt`, `graph/docker-compose.yml`) in every build, and its capabilities
+    (`scope:tenant`, `fact_lookup`, `writer_status`, `stats`, `neighbors`, `fact_search`,
+    `entity_resolution`, `multi_hop`, `temporal`) only when the binary has it. This replaces the
+    phase-2 rule that an unbuilt row advertises no feature. `entity_resolution` merges within one
+    store (one group can hold same-named nodes and reads return their union); `temporal` is read
+    support only, the writer never sets `invalid_at`. `tests/fixtures/addon_aliases.json` pins the
+    contract version and the footprint across Rust, the installer and the daemon. A
+    `const` assertion in `engram-graph` and `engram-hybrid` fails the build if the feature chain is
+    only partly enabled. The hint for a graphiti selection in a build without the feature keeps its
+    text but ends "to keep Graphiti, rebuild with the `graphiti` feature (install.sh does this when
+    addons.graph selects it)". `engram-native-graph-sync` refuses a graphiti selection before it
+    reads a password or opens a connection, and names the Python writer.
+  - **Daemon.** `task_graph` dispatches on `addons.graph`: graphiti runs `graph_sync.py --insert` per
+    tenant and store in the add-on venv (then `graph_maint.py --refresh-changed --apply` and a second
+    insert when edited memories are reported), with `--limit` `daemon.graph_sync_limit` or **25** when
+    unset (a run killed while extracting commits nothing). A missing footprint or Neo4j down defers the
+    task; it never falls back to `sys.executable` or the SQLite sync. The `export` (`--export --verify`)
+    and `reconcile` tasks are restored for graphiti, once per tenant, and are a silent permanent skip
+    under any other add-on. `export` is also opt-in (`daemon.graphiti_export: true`, default false):
+    it writes a verbatim copy of every memory of the tenant's group plus a git commit per run under
+    `~/.claude/graph/export/<tenant>/`, so it is a permanent stamped skip until enabled. Its
+    `--verify` drift check compares the whole group with the union of all of the tenant's stores
+    (it used to compare with the first store only, so sibling stores showed as missing). `health` reports `neo4j`. Stale `export` / `reconcile` keys in
+    `daemon_state.json` are harmless.
+  - **Installer.** `--graph-addon sqlite|neo4j|graphiti` (`ENGRAM_GRAPH_ADDON`) writes `addons.graph`
+    into a **new** `engram.yaml` only; on an existing config that selects something else it exits 2
+    and changes nothing, and `neo4j` on a fresh install exits 2 (nothing builds it yet). The installer
+    asks the binary it just built which graph add-on is selected and whether it is compiled, and builds
+    again with the row's feature when it is not; there is no add-on table in shell. Hard stops, all before
+    a file is placed (relaxed to warnings by `ENGRAM_RUST_BUILD=best-effort`): still not built after the
+    rebuild, unknown keys under `addons:`, an engram home other than `$HOME/.claude`, a venv without an
+    executable interpreter, no venv and no `uv`, and a `graph/neo4j/data` with no `graph/.env`. The scripts
+    are placed before the Rust binaries. The venv is built with `uv` only when absent; an existing one is
+    never recreated, and one that fails the metadata probe gets `uv pip install -r` only. `.env` is
+    generated only when both it and `neo4j/data` are absent. Neo4j starts through `docker compose`
+    (`--no-start-services` skips it); the `engram-graph` MCP server is registered only when none is
+    (`claude mcp` follows `CLAUDE_CONFIG_DIR`, and the installer now says so). The installer no longer
+    removes a registered `engram-graph` entry unconditionally: it does so only for another known add-on,
+    and touches nothing when the selection cannot be read. `warn_legacy_graph_backend` says "built into
+    this engram" for a compiled graphiti, keeps its warning when it is not, and says it could not verify
+    when no binary could be asked. `daemon.env` gains `ENGRAM_GRAPH` and `ENGRAM_GRAPH_PYTHON` under
+    graphiti. `hermes_register` matches a whole server name (a substring match let `engram` hide behind
+    an existing `engram-graph`).
+  - **Not done here.** Atlas and `engram_api.py` still read `graph.db`, so their graph views are empty
+    on a graphiti box (done in "The Python seam" below). `engram-graph-to-sqlite` is never advised for a
+    Graphiti graph. The installer never edits an existing `engram.yaml`.
+  - **CI and tests.** Matrix legs `graphiti` and `default + graphiti` (clippy, tests, no new
+    dependency, a partly enabled feature must not compile, the row follows the feature); an opt-in
+    workflow `graphiti-live.yml` runs the writer, recall, MCP tools and the Rust reads against a throwaway
+    Neo4j service container (`ENGRAM_TEST_NEO4J_HTTP`; refuses ports 7474/7687 and a non-empty
+    database). New tests: `crates/engram-graph` (fake Cypher endpoint), `crates/engram-hybrid`,
+    `crates/engram-app`, `tests/test_daemon_graphiti.py`, `tests/test_graphiti_recall_contract.py`,
+    `tests/test_graphiti_mcp_tools.py`, `tests/test_graph_sync_interpreter.py`,
+    `tests/test_install_graph_addon.sh`, `tests/test_ci_graphiti_job.py`, the live tests, and the
+    restored graph tests (`test_graph_sync_state.py` now resolves the modules from the checkout and skips
+    only when a third-party package is missing). Docs: CONFIG.md "The graphiti add-on", ARCHITECTURE.md
+    4a-bis, README.
+- **The Python seam: Atlas, the one-store API and the TUI read the graph through `engram-graph-query`
+  (every graph add-on, scoped by tenant and store).** They used to open `graph.db` with their own SQL.
+  None of it filtered by tenant (`engram_api.py` counted the whole file, Atlas filtered by slug only, the
+  TUI not at all), and on a graphiti box all of it was empty. They now run one Rust binary through one
+  stdlib helper, so there is a single implementation of the scoped reads. Design and the contract:
+  ARCHITECTURE.md 4a-ter; behaviour and operator notes: CONFIG.md "Graph views: Atlas, the API and the
+  TUI" and "Add-ons".
+  - **`engram-graph-query`** (shipped by every build, installed with the other binaries): `stats`,
+    `neighbors`, `synced-files` and `evidence` for stores the caller names with a repeatable
+    `--slug=<s>`, each read as the tenant that owns it, as one JSON document with `contract: 1`
+    (`tests/fixtures/graph_query_docs.json` pins it on both sides). Exit 0 all rows ok; 2 unusable
+    invocation; 3 the selected add-on cannot answer (a graphiti selection in a build without the feature
+    is exit 3 with the not-built hint); 4 a row failed. `--tenant` is a cross-check only and has no
+    `ENGRAM_TENANT` binding, so a multi-tenant call is never narrowed by the environment. `--timeout-ms`
+    (default 10 000) bounds the whole call. A sqlite install with no `graph.db` answers empty and creates
+    nothing.
+  - **`GraphClient`** gains `stats`, `neighbors`, `synced_files`, `pending_count` and `evidence` for both
+    add-ons, and `GraphRead::evidence` with the new capability `evidence` (graphiti now lists 10
+    capabilities when built). Graphiti evidence reads the writer's done map and asks Neo4j with two
+    statements per tenant, however many stores it owns, scoped by `group_id` and never by slug.
+  - **`bin/engram_graph_query.py`** (stdlib, Python 3.9): finds the binary at `$ENGRAM_GRAPH_QUERY`, else
+    `<ENGRAM_BIN or ~/.claude>/rust/engram-graph-query`, sets `ENGRAM_BIN` for the child when the parent
+    has none, and turns every failure (no binary, a binary older than the helper, a crash, a timeout,
+    non-JSON, a contract mismatch) into an explicit exception. Nothing falls back to reading `graph.db`.
+  - **`/api/graph/stats` and `/api/graph/neighbors` are scoped (behaviour change).** The default is the
+    active store, not the whole file; `?scope=all` sums every store on disk and answers 503 rather than a
+    partial sum when any store cannot be asked. On graphiti the default is the tenant's whole group
+    (`scope.granularity: tenant`, live facts only) and neighbours are live edges of that group, at most
+    50. `/api/health` reports the selected add-on under `graph` and has no `neo4j` key.
+  - **Atlas shows per-store coverage for every store a tenant owns**, not the one store `engram.env`
+    pins (`_graph_project` and its `-root` fallback are gone, so an installed `engram_tenant.py` without
+    `pinned_slug` no longer matters). Stores no tenant owns are `unknown` with no warning. A new
+    `incomplete` status marks a memory the graph records but does not hold, and **a sqlite memory row
+    without its sync marker is now `incomplete`, where it was `stale`**, so `stale` means edited since the
+    sync on both pages. Stale is live for every store (sha256 against the per-store writer state);
+    where nothing is recorded it is `stale_unmeasured`, never stale. Shared-entity edges stay inside one
+    store. Pending makes one `synced-files` call per 15 s. A graph that cannot be asked is a warning and
+    `unknown`/unmeasured, never zero. The System card reads `Graph · <add-on>` from `?scope=all`; its
+    numbers on a graphiti box are per-tenant live-fact totals, not the old whole-database card.
+  - **Atlas has an Add-ons page.** `GET /api/atlas/addons` passes through the installed
+    `engram-app addons list --json` (cached 30 s): every registered add-on grouped by kind, whether this
+    build includes it, whether `engram.yaml` selects it, and its contract version, Cargo feature,
+    aliases, services, install footprint and capabilities. Read-only; a missing or pre-registry binary
+    is a warning on the page, not an error.
+  - **The TUI** reads the active store through the helper with a 3 s budget (`N memories, E entities, F
+    facts (<addon> graph[, tenant-wide])`) and exits with instructions, instead of a traceback, when an
+    installed `engram_tenant.py` predates `pinned_slug` and `engram.env` pins a store.
+  - **The config editors can switch the graph add-on.** The Rust editor and Atlas list the add-ons; an
+    unchanged selection saves and writes no graph key (so every other field saves on a graphiti box); a
+    change needs `confirm_graph_switch` naming the target, checked server-side, and writes only the key in
+    use (`addons.graph` canonical, or `graph.backend` in its legacy spelling, kept equal when both exist;
+    `addons.graph` is never created). `neo4j` is refused until it has a feature; `graphiti` on a build
+    without the feature is accepted with a warning that it takes effect after `install.sh` rebuilds. The
+    Python fallback (Rust API down) saves an unchanged selection only. Add-on names in an edit are
+    case-sensitive (`SQLite` is refused as unknown; the editor no longer lowercases `graph.backend`), so
+    an unchanged unknown value sent back as shown still compares equal. Restart `engram-api` after an
+    install: a running pre-2.0 API accepts a change with no confirmation.
+  - **`engram.env` refuses assignments to shell-reserved variables** (`UID`, `EUID`, `PPID`,
+    `SHELLOPTS`, `BASHOPTS`, `BASH_VERSINFO`, `POSIXLY_CORRECT`) in Python and Rust, so the file is
+    unsupported like any other out-of-grammar one; the first six abort a `set -e` shell that sources
+    it and the last switches it to POSIX mode. A bare `export UID` stays supported. `install.sh` checks
+    an existing `engram.env` before it places any file and exits 1 naming the line.
+  - **Installer.** `engram-graph-query` joins the installed binaries. `install.sh` now warns (and
+    changes nothing) when an `engram-*.service` unit runs an `atlas_api.py` outside this checkout's
+    `atlas/`, or this checkout has no `atlas/dist/index.html`: Atlas serves only its own checkout's
+    bundle and nothing builds, places or restarts it.
+  - **Deviations (from the plan and from earlier designs).** No stdlib `sqlite3` fast path (a spawn
+    is about 11 ms; a second copy of the scoped SQL is what the unscoped reads were). `--slug` is
+    repeatable instead of one scope per call, and each slug resolves to its owning tenant. A missing
+    SQLite graph answers empty instead of an error. Unlike the other eight binaries, `--tenant` has no
+    `ENGRAM_TENANT` binding. Phase-2 section 1.6 ("Atlas must not spawn a process per request"): Atlas
+    still resolves the selection with the pure functions, but its graph reads spawn the binary, once per
+    snapshot cache miss and at most once per 15 s for Pending. Phase-2 section 9 ("editors accept all
+    three add-ons"): neo4j is refused until phase 7 gives its row a feature. Not added: a
+    `pending-count` verb, an `info` verb, an HTTP route for add-ons, a `neo4j` key in `/api/health`.
+    Also: Pending gains per-store `graph_known`, `graph_unknown_stores` in the totals and each tenant
+    rollup, and `stale_unmeasured`; the Python fallback shows canonical add-on names; the installer's
+    `engram.env` check embeds a short Python call to `engram_tenant.parse_env_pin`.
+  - **Known limits.** A synchronous SQLite call cannot be interrupted by the budget: the 5 s busy
+    timeout and the helper's subprocess timeout bound it. Graphiti evidence scans the group's live
+    edges once per tenant, a cost not measured on a large graph; a graph too big for the budget
+    degrades to `unknown` plus a warning. An open browser tab keeps the old bundle until reloaded. The
+    UI service must be able to execute `rust/engram-graph-query` (SELinux labels were not checked).
+    A guarded `import engram_graph_query` in the TUI can pick up a checkout's helper when run from a
+    checkout.
+  - **Tests.** `tests/test_graph_query_helper.py`, `tests/test_graph_query_cli.sh`,
+    `tests/test_api_graph_scope.py`, `tests/test_atlas_graph_coverage.py`, `tests/test_tui_graph.py`,
+    `tests/test_addons_config.py`, `tests/test_engram_env_pin_readers.py`,
+    `tests/test_engram_env_pins.py`, `tests/test_install_env_reserved.sh`,
+    `tests/test_install_rust_build.sh`, `crates/engram-app/tests/graph_query_cli.rs` and the new
+    `engram-graph`, `engram-addons` and `engram-app` unit tests.
+- **The neo4j add-on (Cargo feature `neo4j`, off by default; `addons.graph: neo4j`, or the 1.4
+  `graph.backend: native`).** 1.5.0 removed the Neo4j native backend; it is back as an opt-in
+  add-on for a graph several hosts share. A default build is unchanged (no new dependency: the
+  transport is the HTTP client every build has; CI diffs the dependency tree).
+  - **`Neo4jGraph`** (`engram-graph/src/neo4j_native.rs`) implements `GraphRead`, `GraphWrite` and
+    `WriterStatus` over the 1.4 model (`EngramMemory` / `EngramFact` / `EngramTriple`, the same
+    property names, so a 1.4 graph reads as it is and its commit markers count). Not written any
+    more: `EngramEntity` and its edges (no query read them). A retired fact or triple is deleted
+    rather than orphaned. Every statement binds `$tenant` and `$slug` (a test checks it). Each
+    write is one transaction (`CypherHttp::transaction`, several statements in one request).
+  - **Recall is identical to sqlite by construction.** The ranking moved out of `sqlite.rs` into
+    `rank.rs` (no behaviour change for sqlite; its tests are unchanged), and both backends only
+    fetch candidate rows. `engram-graph/tests/conformance.rs` runs 17 scenarios on each backend,
+    a differential test (one generated store written to both, 231 reads compared) and a
+    read of a graph shaped the way 1.4 wrote it (orphans, `legacy_name`, datetime timestamps).
+    Its Neo4j leg runs against a server named by `ENGRAM_TEST_NEO4J_HTTP` and refuses the
+    loopback ports 7474/7687 (the guard `graphiti_live.rs` had, now shared in
+    `tests/common/live_guard.rs`). Allowed differences: none in what recall returns; the order of
+    the facts inside one keyword or semantic hit is not contractual on either backend.
+  - **Registry.** The neo4j row names `feature: neo4j`, the `neo4j` service
+    (`graph.neo4j_uri`) and, when built, SQLite's eight capabilities. A const assertion pins the
+    row to the feature, as for graphiti.
+  - **Hints (wording change).** Without the feature, `addons.graph: neo4j|native` and
+    `ENGRAM_GRAPH_BACKEND=neo4j|native` now say "to keep it, rebuild with the `neo4j` feature
+    (install.sh builds it when neo4j is selected), or copy it once with `engram-graph-to-sqlite`,
+    then ..." (Rust, `engram_addons.py` and `install.sh` alike). `graph.backend: native` keeps the
+    1.5.0 text byte for byte (R-HINT). With the feature there is no hint.
+  - **Writer and daemon.** `engram-native-graph-sync` writes it unchanged. The daemon's graph task
+    runs that sync for neo4j as for sqlite instead of refusing in Python; a binary without the
+    feature refuses with the hint and the task fails.
+  - **Installer.** The registry row is what the preflight reads, so a neo4j selection is built again
+    with `--features neo4j`, like graphiti. `./install.sh --graph-addon neo4j` on a fresh box now
+    installs (it exited 2 before). Nothing of the graphiti footprint is touched (no venv, uv, compose
+    or `engram-graph` MCP server; an existing `engram-graph` entry is retired as for sqlite). The
+    server is the operator's: the installer starts none.
+  - **Editors.** neo4j is a switch like graphiti (with the rebuild warning on a build without it),
+    no longer refused. The "no feature" refusal stays in the code for a future row.
+  - **MCP.** `memory_recall` says "the Neo4j graph" on a neo4j install; nothing else in the list
+    changes.
+  - **CI.** Matrix legs `neo4j` and `every graph add-on`; on the `neo4j` leg a partly enabled feature
+    must not compile and the feature must not change the dependency tree. A new opt-in workflow,
+    `neo4j-live.yml`, runs the conformance suite against a Neo4j service and fails if a Neo4j test
+    skipped.
+  - **Not here.** A Graphiti graph is not read by this add-on (no `Engram*` nodes); that is the
+    graphiti add-on. Copying between graphs is `engram-graph-copy` (next entry).
+
+- **`engram-graph-copy`: copy one store's graph between add-ons, verified, never writing the
+  source.** `--from graphiti|neo4j|sqlite --to neo4j|sqlite --slug S` (new binary, installed with
+  the others; writing to Neo4j needs the `neo4j` feature).
+  - **Verified by manifest.** Four counts plus a SHA-256 over every row, sorted, are computed on
+    what was read and on the destination read back; any difference fails. The destination's scope is
+    replaced (one SQLite transaction, one Neo4j request). Refused: a missing `--slug`, a slug of
+    another tenant, the same graph at both ends (Neo4j to Neo4j, or one SQLite file), an empty
+    source without `--allow-empty`, a missing source file (opened read-only, never created), and a
+    native read of a scope that is really a Graphiti graph.
+  - **From Graphiti, store-driven** (the 1.4 `--bootstrap-from-legacy` rules, moved into
+    `engram_graph::copy` with `verified_episode`, `valid_wins` and `redacted_fact`): only files
+    whose current bytes an episode of the tenant's group ingested, with that episode's facts; live
+    beats superseded; everything redacted; edited and never-ingested files listed. Graphiti's
+    embeddings only with `--keep-embeddings`; a memory is copied committed (the sync's own key,
+    now one function, `engram_graph::copy::memory_sha`) only when every fact kept a vector.
+    Entities, `LINKS_TO` and triples are not copied.
+  - **New library surface.** `SqliteGraph::open_read_only` and `SqliteGraph::export`,
+    `Neo4jGraph::import` (one transaction; `seq` follows the row order, so neighbour order
+    survives), `copy::read_neo4j` (through the memory, ordered as `neighbors` answers, fact count
+    checked), `copy::read_graphiti`, `CopySet::manifest`.
+  - **`engram-graph-to-sqlite`** refuses a scope with no native memory whose group holds Graphiti
+    episodes (it used to "succeed" with an empty copy) and names the `engram-graph-copy` command.
+  - **Tests.** In the conformance suite: SQLite to SQLite (manifest and every read equal, a second
+    copy replaces), the read-only source, sqlite to neo4j to sqlite (manifests equal at every hop,
+    every read equal on all three), and a Graphiti fixture (byte-identical episode only,
+    edited/never-ingested reported, live beats superseded, redaction, another group never read,
+    committed only when complete, and the Graphiti nodes unchanged afterwards). The binary's own
+    rules are tested over SQLite files (`crates/engram-app/tests/graph_copy_cli.rs`).
+
+- **Registry descriptors for `vector`, `llm` and `agent`.** `engram-app addons list` now shows the
+  whole build: `vector/qdrant`, `llm/ollama|llama_cpp|claude|ccg` and
+  `agent/claude_code|codex|hermes|opencode` join the graph, embed and wiki rows (appended, so the
+  existing rows keep their positions in `--json`). They are descriptors only (no trait, no Cargo
+  feature, no capabilities, contract 0). `selected` is `true`/`false` on llm rows (the top-level
+  `backend:`) and on the vector row (`vector_store.enabled`), `null` on agent rows. Nothing new
+  is read under `addons:`.
+
+- **`update.sh`: system units, `--branch`, `--stash`, and an interpreter preflight.** Units are
+  found and restarted in the scope they live in (user or system, per unit), so a host that runs
+  engram system-wide (`engram-daemon.service`, `engram-api.service`, an Atlas unit under any
+  name that runs `atlas_api.py`) is updated as one that runs it per user; a system-wide
+  `engram-daemon.service` counts as `--daemon systemd`. `--branch <name>` deploys a branch other
+  than the default (it must be checked out). `--stash` stashes local edits on `--apply` instead
+  of refusing, and leaves them stashed. A preflight checks every engram unit's `ExecStart`
+  program (present; Python 3.10+; an Atlas interpreter that cannot import fastapi is warned
+  about) and `--apply` refuses while one fails. `install.sh` is given the daemon unit's
+  interpreter unless `ENGRAM_PYTHON` is set. The Atlas step no longer `pip install`s fastapi
+  into the graph venv (a uv venv has no pip, and Atlas needs no venv). The probe now runs a hook
+  command registered with arguments. `ENGRAM_SYSTEMCTL` replaces systemctl in tests.
+
+- **`install.sh`: `ENGRAM_PYTHON` and a Python 3.10+ preflight.** Upstream's engine no longer
+  runs on Python 3.9 (an f-string in `memory_distill_verified.py`), and the daemon unit was
+  written with whatever `python3` came first on PATH. `ENGRAM_PYTHON` names the interpreter;
+  it is checked (3.10 or newer) before anything is built or placed, every Python step of the
+  installer runs on it, and the daemon unit's `ExecStart` is written with it.
+
+- **CI: a minimal install in a container.** New job `minimal-install` runs the real
+  `install.sh` in `rust:1-bookworm` (no Docker, Neo4j, Qdrant, uv, LLM or agent CLI) and
+  `tests/ci_minimal_install.sh` checks that the core binaries are installed and nothing an
+  add-on brings is (no engram-embed, engram-wiki-index, Graphiti venv/compose/.env, vector venv
+  or SilverBullet file), that `addons list` reports sqlite selected and the wiki off, that
+  `engram-recall` finds a memory and that `engram-mcp` lists the two core recall tools. The
+  portability job's binary list includes `engram-graph-copy`.
+
+- **`install.sh` builds the Rust binaries before it places any file, and a failed build stops
+  the install.** It used to build after the engine was copied and only warn on failure, so a
+  box whose build failed (for example the `engram-embed` link, below) kept every old Rust binary
+  beside new Python files, and `update.sh` re-applied local overrides on top of that mix. Now the
+  build is a preflight: on failure the installer prints the tail of the cargo output, exits 1 and
+  has changed nothing on disk. `ENGRAM_RUST_BUILD=best-effort` restores the old tolerance (warn,
+  keep the installed binaries, install the rest); `ENGRAM_RUST_BUILD=skip` never runs cargo
+  (tests, emergencies). A missing `cargo` is still only a warning. The binaries are read from
+  `CARGO_TARGET_DIR` when it is set (they used to be read from `<repo>/target` regardless).
+- **`engram-embed` is installed only on request (behaviour change on a fresh install).** The
+  installer builds with `--no-default-features` and adds the `embed-onnx` feature only for
+  `--embed-onnx` / `ENGRAM_EMBED_ONNX=yes`, or when `~/.claude/rust/engram-embed` is already
+  installed, so an upgrade keeps a server an operator may be running. `--no-embed-onnx` /
+  `ENGRAM_EMBED_ONNX=no` forces it off. A stale `target/release/engram-embed` from an earlier
+  default build is never installed, and an installed copy is never deleted. Nothing reads
+  `engram.yaml` for this: `embed.provider: fastembed` embeds in-process in Python and never
+  contacts `engram-embed`. The default `cargo build` still builds all ten binaries (CI and
+  Ubuntu are unchanged); the point is that the prebuilt onnxruntime needs glibc 2.38, which
+  EL9 (2.34) cannot link, and that one failure used to skip installing every Rust binary.
+- **The installer's legacy graph-backend warning is split by value.** `graph.backend: native`
+  (a Neo4j graph) still points at `engram-graph-to-sqlite`. `graphiti` / `graphiti_compat` now
+  says the graphiti add-on is not built into this engram, that the Graphiti graph is not read,
+  written or changed, and how to switch to the (empty) SQLite graph; it never recommends
+  `engram-graph-to-sqlite`, which copies only native `Engram*` graphs and would leave an empty
+  copy of a Graphiti graph. `addons.graph` is read first because it beats `graph.backend`.
+  Test: `tests/test_install_rust_build.sh`.
+
+- **Codex CLI as a first-class engram client.**
+  - `bin/engram_codex.py install|status|uninstall` registers the `engram-rust` MCP
+    server (own `ENGRAM_BIN`/`ENGRAM_CONFIG`; sets `default_tools_approval_mode = "writes"` in
+    the Codex MCP registration),
+    merges the prompt recall hook into `~/.codex/hooks.json`, writes an engram block into
+    `~/.codex/AGENTS.md`, and trusts the hook through `codex app-server` (Codex skips
+    untrusted hooks; `status` detects voided trust and `install` re-trusts). `install.sh`
+    runs it when `codex` is on `PATH` (`--codex` / `--no-codex`).
+  - `engram-mcp` and `engram-recall-hook` take `--nearest-store`: a session resolves to the
+    deepest claimed store at or above its cwd, never adopting `$HOME` or single-component
+    ancestors (`nearest_store_dir` in `engram-tenant` / `engram-paths`, mirrored in Python
+    as `engram_tenant.nearest_store_slug`). `engram-mcp` marks `memory_recall` and
+    `memory_recall_hybrid` `readOnlyHint`, so Codex's `writes` approval mode (set by
+    `engram_codex.py`, not by `engram-mcp`) auto-approves recall.
+  - `engram-recall-hook --interactive-only` stays silent for `codex exec`, subagent and
+    guardian-review sessions.
+  - `harvest.codex` (off by default): `memory_harvest.py --source codex` reads only
+    interactive (`cli`/`vscode`) top-level rollouts, user and assistant messages only,
+    staging each session into its own store.
+  - One store rule on every Codex path: the `engram.env` pin is authoritative; with no pin, the
+    nearest tenant-claimed store at or above the session's cwd (never `$HOME` or a
+    single-component ancestor). Recall (`--nearest-store`), harvest/graduation and manual saves
+    all follow it. Harvest reads the pin from the `engram.env` file (new shared helper
+    `engram_tenant.pinned_slug()`, which the daemon's `memory_slug()` now uses too, precedence
+    unchanged), routes every Codex session to it, and ignores a pin that is not a single path
+    component with a warning; so a pinned install stages and graduates only the pin. The daemon
+    and the Rust `resolve()` use env `CLAUDE_MEMORY_SLUG` > pin; `memory_lib.sh` keeps
+    upstream's pin > env order.
+  - The `engram.env` pin is parsed by a strict allow-list grammar for the whole file (blank,
+    full-line comment, `[export [-- ]]NAME=VALUE [# comment]`, bare `export [-- ]NAME...`); any
+    other line (heredoc, `if`/function/subshell, continuation, `&&`, `return`/`exit`, an open
+    quote, ...) makes the file unsupported: no pin and one warning. Atlas and the TUI now read the
+    pin through the same helper. Shared table: `tests/fixtures/engram_env_pins.json`; see
+    CONFIG.md "engram.env grammar".
+  - `ENGRAM_FORCE_SLUG`: for a caller that names its target store explicitly, `memory_lib.sh`
+    lets it win over the `engram.env` pin. Must be a single path component (validated, refused
+    otherwise). Used by the pipeline's Codex-store graduation loop (with `CLAUDE_MEMORY_SLUG`
+    set to the same store). The `AGENTS.md` save command does not use it, so a pinned install's
+    Codex saves land in the pin that recall reads. Test: `tests/test_force_slug.sh`,
+    `tests/test_pipeline_codex_loop.sh`.
+  - Tests: `tests/test_install_codex.sh`, `tests/test_harvest_codex.py`.
+- **Log rotation.** A new daemon task, `logs`, rotates any `~/.claude/logs/*.log` larger
+  than `logs.max_mb` (default 8) into gzipped `.N.gz` generations, keeping `logs.keep`
+  (default 3). The task runs every 79200 s (22 h, like the other daily tasks;
+  `daemon.intervals.logs`). Tests: `tests/test_daemon_upkeep.py`.
+- **llama.cpp health check no longer generates.** With `backend: llama_cpp`, the health
+  probe is `GET {base}/models` with the bearer `llama_cpp.api_key` instead of a chat completion,
+  which on a single-session server evicted the cached conversation of whatever chat ran last.
+  A configured `llama_cpp.model` that is not in the list is reported as a note in `detail`,
+  while `generate` stays true (llama-server ignores the request's `model` field). For
+  non-Ollama backends health reports the configured `model` instead of the Ollama-only `tier`
+  (`bin/engram_llm.py`).
+- **Staged candidates expire again with auto-graduation off.** `memory_stage_apply.py` expires
+  candidates older than `auto_graduate.staging_ttl_days` into `.staging/.expired/` (recoverable)
+  whenever the run has `--apply`, whatever `auto_graduate.enabled` says, so `.staging/` no longer
+  grows forever on an install that never enabled graduation. Without `--apply` it only reports
+  what it would expire. Graduation itself is still gated by `enabled`.
+- **`install.sh` skips the per-user units on a system install.** When a system-level
+  `engram-daemon.service` is enabled, the per-user `engram.timer` and `engram-api.service` are
+  left off (and disabled if a previous install enabled them).
+- **The wiki add-on (`addons.wiki`): `wiki_search` / `wiki_fetch` / `wiki_write` are MCP tools
+  again, opt-in.** The `wiki/vault` row joins the registry (always built, no Cargo feature;
+  `engram-app addons list` shows it). `21770b2` (merged as `53fada3`) took the three tools out of
+  the MCP server because an install with no vault could only answer "has no vault configured", and
+  said to bring them back "when a host actually has a vault". This is that, reversed as an opt-in
+  rather than as the old always-on: the tools are listed and served only where the wiki is on for
+  the tenant, and **an install with no vault lists exactly the two recall tools 1.9.2 listed** (same names,
+  descriptions and schemas; the Codex read-only annotations are the only addition).
+  - **`addons.wiki: auto | true | false`** (default `auto`). On for a tenant when the value is not
+    `false` and the tenant declares a non-blank `vault:`; `auto` and `true` serve the same tenants
+    (`true` with no vault anywhere is reported as a problem, `auto` is silent). An unquoted
+    `yes`/`on`/`no`/`off` reads as the matching word. A value that is not a mode (`Auto`, `y`, a
+    number, a list, a mapping) **loads** with the wiki off and is reported, so a config that carries
+    it keeps loading on every 2.x binary and on a 1.9.x (which ignores `addons.wiki`). Rust
+    (`Config::wiki_selection`, `Tenant::wiki_gate`) and `bin/engram_addons.py` read it the same;
+    the shared fixture's `wiki_modes`, `wiki_footprint` and `wiki_cases` pin the words, the
+    footprint and the problem texts, and CI runs the real binary and the Python helper on one
+    `addons: {wiki: on}` config and compares them. `engram.yaml.example` gains `wiki: auto` under
+    `addons:`. An `install.sh` from before this change stops on `addons.wiki` as an unknown key.
+  - **`engram-app addons list`** reports the wiki row (`selected` is whether it is on for at least
+    one tenant) and a `config.wiki` block: `mode` (`null` for a value that is not a mode), `raw`,
+    `source`, `effective`, `tenants` (every tenant, true where on) and `problem`. It is `null` when
+    no config loaded. Additive: `registry_version` stays 1.
+  - **MCP.** The tools come back from `pre-2.0-local` (schemas, annotations and handlers; nothing
+    else of that file). `tools/list` reloads the config and falls back to the session's start-up
+    answer if it cannot be read; each call re-checks the gate, so `addons.wiki: false`, a removed
+    `vault:` or a removed tenant stops the tools on the next call without a restart, and a moved
+    vault or changed `agent_subtree:` stops them and asks for a new session. A refused call is a
+    tool error (`wiki_search is not available: <reason>`). Only `wiki_write` is not read-only.
+    `memory_recall` describes the selected graph add-on: the `pre-2.0-local` text under `graphiti`
+    (where the local legs are suppressed), the 1.9.2 text otherwise.
+  - **Redaction (behaviour change).** `wiki_search` redacts title, breadcrumb and text of what it
+    returns (it returned the raw text; ranking still uses the raw text); `wiki_fetch` matches
+    `heading` as written or as redacted, so a heading copied from search output resolves, and its
+    "no section matching" error lists redacted breadcrumbs; `wiki_write` refuses a path for which
+    `looks_secret` is true (each segment tested alone, and an `sk-` inside a word such as `task-` does not count, so a long
+    ordinary path passes), without
+    echoing it.
+  - **Daemon.** The `wiki` task spawns `engram-wiki-index` only for wiki-on tenants, one per
+    tenant. A mode that is not a mode, `false`, no tenant on, the vectors off or an unsupported
+    provider are stamped skips (not listed as failed). **Behaviour change:** the wiki on with
+    `engram-wiki-index` not installed was a silent skip and is now a failed task (the log says to
+    run `install.sh`). A child that exits 4 is a failure with its own log line, not a skip. `health`
+    reports `wiki` (`mode`, `tenants`) and `wiki_problem`.
+  - **`engram-wiki-index`** runs `Tenant::wiki_gate` first and exits **4** with the reason while the
+    wiki is off or the tenant has no vault, before any switch, provider or Qdrant check (it
+    replaces the old no-vault error), so `--rebuild` and `--dry-run` cannot create or recreate a
+    collection while off.
+  - **Installer.** `--silverbullet` while the wiki is off exits 2 and places nothing; **behaviour
+    change:** on an install with no vault it used to warn and carry on. `engram-wiki-index` is
+    installed where the wiki is on or a copy exists (refreshed, never deleted) and is not installed
+    on a fresh install with the wiki off. The selection is read from the built `engram-app addons
+    list --json`, else `bin/engram_addons.py`; there is no shell parser. The run ends with `wiki: on
+    for N tenant(s)` or `wiki: off (<reason>)`. Switching the wiki off never deletes a vault, an
+    `engram_wiki__*` collection, a running editor, `silverbullet.env`, the Traefik route or an
+    installed binary.
+  - **Atlas.** `/api/atlas/tenants` gains a per-tenant `wiki` and an install-wide `wiki` block
+    (`mode`, `raw`, `effective`, `problem`); `wiki_url` is `null` where the wiki is off, and the
+    UI hides the Wiki nav item (off everywhere), the "Open wiki" link and the wiki suffix, and
+    shows the mode read-only. The config editors preserve `addons.wiki`.
+  - **Codex.** The `AGENTS.md` block names `wiki_search` then `wiki_fetch` "where the server also
+    lists" them: one static sentence, so the block still reads no config and `status` cannot drift
+    when a vault is added or removed.
+  - Not changed: the SilverBullet path still hard-codes `homelab|mjsv|bbhost|dseclab`, and Atlas
+    still builds a link for a tenant that has no editor container.
+- **Recall: the legs run at once, a fused Graphiti mode, and a relevance floor for the hook.**
+  Measured on a copy of a real store (78 memories, 42 on-topic and 8 off-topic prompts, bge-m3):
+  the right memory was in the hook's top 4 for every on-topic prompt, but every off-topic
+  prompt injected 4 memories too, because RRF fuses by rank only and nothing set a floor.
+  - **Concurrent legs.** Keyword, vector and graph now run concurrently, so a recall costs its
+    slowest leg rather than the sum. The keyword leg runs on the blocking pool: its SQLite
+    calls could stall the runtime, and with it the hook's own deadline. In the hook (fast mode)
+    every leg has its own deadline (vector and graph 2/5 of `recall.inject.timeout_ms`, keyword
+    3/5), so a stalled Neo4j costs the prompt its facts (`legs.graph: fast: timed out after
+    ...`) and not its keyword results, and the hook shuts its runtime down without waiting for
+    a leg that outlived its deadline.
+  - **The hook never waits for the keyword index.** A current index answers. A missing, stale
+    or locked one (200 ms lock wait; it was 3 s, which no async deadline could interrupt) is
+    skipped: the store is scanned (same BM25 ranking) and the index is synced after the
+    answer. Measured on a busy disk: a first index build took 14.7 s for 78 memories, so the
+    old sync-first hook injected nothing on every prompt until the index existed; the scan
+    takes about 60 ms. `KeywordIndex::is_current` is the new read-only check. With the
+    `sqlite` graph the hook no longer creates a missing `graph.db` on the runtime thread.
+  - **`recall.graphiti_fuse`** (default `false`). Under `addons.graph: graphiti`, full recall
+    returns Graphiti's order alone, so a memory whose episode is not yet extracted (about 40 s
+    each, capped per daemon run) is invisible to `memory_recall` until then. With the switch,
+    Graphiti's ranking is one RRF voter among the keyword and vector legs (`hybrid.weights`),
+    Graphiti's records keep their facts, and a failed Graphiti leg degrades to the local legs
+    (reported in `legs.graph`) instead of failing the recall. `memory_recall`'s description then
+    reads "... keyword index, vector search and the Graphiti graph, fused."
+  - **Cosine scores on results.** The vector leg keeps scores for its top 64 (one request, no
+    second embedding; only the top `k * 2` vote). Each result carries `cosine`, or
+    `cosine_at_most` when the leg answered without scoring it (the window's lowest score, or
+    the Qdrant threshold). Both are omitted when nothing is known.
+  - **`recall.inject.min_cosine` / `floor_mode`** (default off). A floor on the cosine of
+    injected memories. `shadow` (the default mode) changes nothing and appends one line per
+    prompt to `logs/rust-recall-inject/floor.jsonl` (mode 600; the redacted first 300
+    characters of the prompt, each result's scores and keep/drop decision, the legs and the
+    elapsed time; rotated at 4 MiB). `enforce` also drops the memories under the floor. A
+    memory with no score (the vector leg failed or timed out, or it is not indexed yet) is
+    always kept, and the floor runs before the per-session dedup, so a dropped memory can still
+    be injected later in the session. On the measurement above, 0.45 removed every off-topic
+    injection and lost no on-topic hit. That evidence is one store, so start in `shadow` and
+    look at the log before enforcing. A `min_cosine` outside (0, 1) and any `floor_mode`
+    other than `enforce` are read as off and as `shadow`, rather than making the config fail
+    to load (which would turn the hook off).
+
 ## 1.9.2 — power-cut safe writes
 
 - **A power cut no longer empties memories.** On 2026-11-27 the power failed 30 seconds after a
