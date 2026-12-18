@@ -7,8 +7,12 @@
 
 #[cfg(feature = "graphiti")]
 mod graphiti;
+pub mod observe;
+mod rerank;
 
-use engram_config::Config;
+pub use rerank::Dropped;
+
+use engram_config::{Config, RerankState};
 use engram_graph::{Capability, GraphAddon, GraphClient, GraphError};
 
 // The registry's `compiled` flag for the Graphiti add-on must equal the Cargo feature
@@ -23,7 +27,7 @@ use engram_retrieval::index::KeywordIndex;
 use engram_retrieval::{bm25, rrf, rrf_weighted};
 use engram_store::{Memory, load, load_file};
 use engram_tenant::{GraphScope, Tenant};
-use engram_vector::{Corpus, QdrantClient, Scope};
+use engram_vector::{Corpus, Scope, VectorStore};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -54,9 +58,15 @@ pub struct ResultItem {
     /// every indexed memory in scope and this one was not among them).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cosine_at_most: Option<f64>,
+    /// The cross-encoder's relevance score for the query and this memory, in the
+    /// reranker's own scale, when `addons.rerank` scored it. Absent when reranking is
+    /// off, failed or timed out (then `legs.rerank` says why), or when the memory ranked
+    /// beyond `rerank.candidates`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_score: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Output {
     pub query: String,
     pub results: Vec<ResultItem>,
@@ -67,6 +77,17 @@ pub struct Output {
     /// not produce them, so it is empty.
     pub neighbours: Vec<String>,
     pub legs: HashMap<String, String>,
+    /// Candidates `rerank.min_score` removed, with their scores. Absent unless it
+    /// removed something.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rerank_dropped: Vec<Dropped>,
+    /// How long the rerank call took, when one was made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_ms: Option<u64>,
+    /// What this recall measured about itself (per-leg latency and hit counts), for the
+    /// `log` observe add-on. Not part of the response contract.
+    #[serde(skip)]
+    pub trace: observe::RecallTrace,
 }
 
 /// What the graph leg produced.
@@ -113,7 +134,11 @@ pub async fn recall(
     k: usize,
 ) -> Result<Output, String> {
     let config = Config::load(config_path).map_err(|error| error.to_string())?;
-    recall_with_config(config, config_path, tenant, slug, query, k).await
+    let mut output = recall_with_config(config, config_path, tenant, slug, query, k).await?;
+    // With a reranker the pipeline works on a wider pool than `k`; the caller asked
+    // for `k`.
+    output.results.truncate(k);
+    Ok(output)
 }
 
 /// Recall for the prompt hook: the cheap legs only.
@@ -121,6 +146,24 @@ pub async fn recall(
 /// Fast mode runs the keyword index and the vector leg, plus ONE graph fact query,
 /// so a prompt stays well inside its 2.5s budget.
 pub async fn recall_fast(
+    config_path: &Path,
+    tenant: &Tenant,
+    slug: &str,
+    query: &str,
+    k: usize,
+) -> Result<Output, String> {
+    let mut output = recall_fast_pool(config_path, tenant, slug, query, k).await?;
+    output.results.truncate(k);
+    Ok(output)
+}
+
+/// [`recall_fast`] without the final cut to `k`: what the prompt hook uses.
+///
+/// Without a reranker the pool IS `k` results and this is `recall_fast`. With one it is
+/// the reranked candidates (`rerank.candidates`, at least `k`), best first, so the
+/// hook can apply its relevance floor to the whole pool and only then take `k`: a
+/// memory the floor drops is replaced by the next candidate, not by nothing.
+pub async fn recall_fast_pool(
     config_path: &Path,
     tenant: &Tenant,
     slug: &str,
@@ -206,6 +249,7 @@ async fn recall_with_backend_in(
     // rather than inside each leg means a refusal cannot be bypassed by a leg
     // that forgot to check — and the markdown store below is read straight off
     // disk, where no database filter would have helped.
+    let started = std::time::Instant::now();
     let scope = tenant
         .graph_scope(slug)
         .map_err(|error| error.to_string())?;
@@ -226,6 +270,17 @@ async fn recall_with_backend_in(
     let graphiti_mode = graphiti_mode(mode, &env.selection);
     let fused_graphiti = graphiti_mode && config.recall.graphiti_fuse;
     let local_legs = !graphiti_mode || fused_graphiti;
+    // The reranker re-scores the top `rerank.candidates` of the fusion, so the fusion
+    // and its legs are sized for that when it runs (never smaller than `k`). Graphiti's
+    // own ordering (the unfused mode) IS the product and is not reranked. With the
+    // reranker off `pool` is `k` and nothing below changes.
+    let rerank_state = config.rerank_state();
+    let reranking = rerank_state == RerankState::On && (!graphiti_mode || fused_graphiti);
+    let pool = if reranking {
+        k.max(config.rerank.candidates())
+    } else {
+        k
+    };
     // In fast mode each remote leg gets its OWN deadline, a fraction of the prompt
     // budget.
     //
@@ -240,16 +295,16 @@ async fn recall_with_backend_in(
     let leg_budget = (mode == Mode::Fast)
         .then(|| Duration::from_millis(config.recall.inject.timeout_ms.max(250) * 2 / 5));
     let graph_limit = if graphiti_mode && !fused_graphiti {
-        k
+        pool
     } else {
-        k * 2
+        pool * 2
     };
     // The legs are independent, so they run at once: the recall costs its slowest
     // leg, not the sum, and each leg records its own status.
     let mut keyword_legs = HashMap::new();
     let mut vector_legs = HashMap::new();
     let mut graph_legs = HashMap::new();
-    let keyword = async {
+    let keyword = timed(async {
         if !local_legs {
             keyword_legs.insert("keyword".into(), GRAPHITI_LEG_DISABLED.into());
             return Ok(Vec::new());
@@ -264,30 +319,31 @@ async fn recall_with_backend_in(
             &store,
             slug,
             query,
-            k * 2,
+            pool * 2,
             mode,
             deadline,
             &mut keyword_legs,
         )
         .await
-    };
-    let vector = async {
+    });
+    let vector = timed(async {
         if !local_legs {
             vector_legs.insert("vector".into(), GRAPHITI_LEG_DISABLED.into());
             return VectorLeg::empty();
         }
         vector_leg(
             &config,
+            config_path,
             tenant,
             query,
             slug,
-            k * 2,
+            pool * 2,
             &mut vector_legs,
             leg_budget,
         )
         .await
-    };
-    let graph = async {
+    });
+    let graph = timed(async {
         match (mode, leg_budget) {
             (Mode::Fast, Some(budget)) => {
                 let leg = tokio::time::timeout(
@@ -320,8 +376,9 @@ async fn recall_with_backend_in(
                 .await
             }
         }
-    };
-    let (keyword, vector, graph) = tokio::join!(keyword, vector, graph);
+    });
+    let ((keyword, keyword_ms), (vector, vector_ms), (graph, graph_ms)) =
+        tokio::join!(keyword, vector, graph);
     let keyword = keyword?;
     let mut legs = HashMap::new();
     legs.extend(keyword_legs);
@@ -358,7 +415,7 @@ async fn recall_with_backend_in(
                 weight_of("vector"),
                 weight_of("graph"),
             ],
-            k,
+            pool,
             config.recall.hybrid.k_rrf,
         )
         .into_iter()
@@ -380,6 +437,7 @@ async fn recall_with_backend_in(
     // A graph hit for a file that is not on disk in this slug's store is dropped.
     // Say so, rather than silently returning fewer results than the leg found:
     // with the wrong slug this produced zero results and a healthy-looking report.
+    let fused = ranked.len();
     let dropped = ranked
         .iter()
         .filter(|file| !by_file.contains_key(*file))
@@ -393,7 +451,7 @@ async fn recall_with_backend_in(
             ),
         );
     }
-    let results = ranked
+    let mut results: Vec<ResultItem> = ranked
         .into_iter()
         .filter_map(|file| {
             let memory = by_file.get(&file)?;
@@ -419,16 +477,74 @@ async fn recall_with_backend_in(
                     .is_none()
                     .then_some(vector.unscored_at_most)
                     .flatten(),
+                rerank_score: None,
             })
         })
         .collect();
+    // fuse -> rerank -> (min_score) -> the caller's floor and cut to `k`.
+    let outcome = if reranking {
+        // In fast mode the call lives inside the hook's budget (`recall.inject.timeout_ms`,
+        // the same number the hook's own deadline uses): what the legs left of it.
+        let remaining = (mode == Mode::Fast).then(|| {
+            Duration::from_millis(config.recall.inject.timeout_ms.max(250))
+                .saturating_sub(started.elapsed())
+        });
+        rerank::apply(&config, query, &mut results, &by_file, remaining, &mut legs).await
+    } else {
+        match &rerank_state {
+            RerankState::Broken(problem) => {
+                legs.insert("rerank".into(), format!("off: {problem}"));
+            }
+            RerankState::On => {
+                legs.insert(
+                    "rerank".into(),
+                    "skipped: the graphiti add-on returns Graphiti's own ordering".into(),
+                );
+            }
+            RerankState::Off => {}
+        }
+        rerank::Outcome::default()
+    };
+    let facts = graph.all_facts();
+    let trace = observe::RecallTrace {
+        mode: if mode == Mode::Fast { "fast" } else { "full" },
+        keyword: observe::LegTrace {
+            ms: keyword_ms,
+            hits: keyword.len(),
+        },
+        vector: observe::LegTrace {
+            ms: vector_ms,
+            hits: vector.files.len(),
+        },
+        graph: observe::LegTrace {
+            ms: graph_ms,
+            hits: graph.files.len() + facts.len(),
+        },
+        fused,
+        scored: results.iter().filter(|item| item.cosine.is_some()).count(),
+        total_ms: started.elapsed().as_millis() as u64,
+        log: config
+            .observe_selection()
+            .has(engram_config::ObserveAddon::Log),
+    };
     Ok(Output {
         query: query.into(),
         results,
-        facts: graph.all_facts(),
+        facts,
         neighbours: graph.neighbours.clone(),
         legs,
+        rerank_dropped: outcome.dropped,
+        rerank_ms: outcome.elapsed_ms,
+        trace,
     })
+}
+
+/// Run `leg` and report how long it took, in milliseconds. The clock starts when the
+/// leg is first polled, which `join!` does at once for all of them.
+async fn timed<T>(leg: impl std::future::Future<Output = T>) -> (T, u64) {
+    let started = std::time::Instant::now();
+    let answer = leg.await;
+    (answer, started.elapsed().as_millis() as u64)
 }
 
 /// How long the prompt hook's keyword leg waits for an index lock another process
@@ -644,8 +760,10 @@ impl VectorLeg {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn vector_leg(
     config: &Config,
+    config_path: &Path,
     tenant: &Tenant,
     query: &str,
     slug: &str,
@@ -664,22 +782,25 @@ async fn vector_leg(
             .with_timeout(config.embed_timeout_seconds());
         // Query prefix, not the document prefix: an asymmetric model indexed with
         // one and queried with neither searches a different part of the space.
+        // `recall.vector.max_query_chars` caps only this text. The keyword leg and
+        // the output's `query` keep the whole prompt.
         let vector = embeddings
-            .embedding(&config.embed.model, &config.query_text(query))
+            .embedding(&config.embed.model, &config.embed_query_text(query))
             .await?;
         // Scope to the active embedding space always, and to the slug when
         // configured: a reindex after a model change leaves both spaces in the
         // collection at once, and vectors from two models cannot be compared.
         //
-        // The TENANT boundary is the collection, not a filter clause — see
-        // QdrantClient::for_tenant. `scope_to_slug: false` therefore widens the
-        // search across this tenant's own stores and no further.
+        // The TENANT boundary is the collection (or, for the SQLite store, the
+        // file), not a filter clause — see VectorStore::connect. `scope_to_slug:
+        // false` therefore widens the search across this tenant's own stores and
+        // no further.
         let space = config.embedding_space_id();
         let scope = match config.recall.scope_to_slug {
             true => Scope::slug(&space, slug),
             false => Scope::space(&space),
         };
-        let hits = QdrantClient::for_tenant(config, tenant, Corpus::Memory)
+        let hits = VectorStore::connect(config, config_path, tenant, Corpus::Memory)?
             .search(vector, window, scope)
             .await?;
         Ok::<_, Box<dyn std::error::Error>>(hits)
@@ -723,6 +844,19 @@ const GRAPHITI_LEG_DISABLED: &str = "disabled: the graphiti add-on returns Graph
 /// `legs["graph"]` when the Graphiti leg answered.
 const GRAPHITI_LEG_OK: &str = "graphiti";
 
+// The leg texts [`observe::classify_leg`] reads as more than ok or error. They are
+// constants so the producers below and the classifier cannot drift apart.
+/// What every leg's text says when its own deadline passed (`timed out after 1000ms`).
+const TIMED_OUT: &str = "timed out after";
+/// `legs["graph"]` when the fast fact query answered.
+const FAST_FACTS_OK: &str = "fast facts";
+/// `legs["graph"]` in fast mode when the prompt has no word worth a lookup.
+const LEG_NO_TOKENS: &str = "fast: no usable query tokens";
+/// `legs["graph"]` in fast mode before the daemon has built the SQLite graph.
+const LEG_GRAPH_NOT_BUILT: &str = "fast: the sqlite graph has not been built yet";
+/// Inside [`fast_scope_refusal`]'s text.
+const SCOPE_REFUSAL_MARK: &str = "scopes by tenant only";
+
 /// Whether this recall is the Graphiti add-on's: full recall, Graphiti selected, and
 /// this binary has it. `is_compiled()` rather than `cfg!` keeps the add-on registry the
 /// one gate; the feature only decides whether the code below exists.
@@ -761,7 +895,7 @@ fn fast_scope_refusal(
     (!addon.supports(Capability::ScopeSlug) && !tenant_scope_allows(config, pinned, scope)).then(
         || {
             format!(
-                "fast: the {} add-on scopes by tenant only; untenanted, its facts serve only \
+                "fast: the {} add-on {SCOPE_REFUSAL_MARK}; untenanted, its facts serve only \
                  the pinned store",
                 addon.name()
             )
@@ -911,7 +1045,7 @@ async fn fast_graph_leg(
     let mut leg = GraphLeg::empty();
     let tokens = graph_query_tokens(query);
     if tokens.is_empty() {
-        legs.insert("graph".into(), "fast: no usable query tokens".into());
+        legs.insert("graph".into(), LEG_NO_TOKENS.into());
         return leg;
     }
     // Before connecting: a refused read opens no transport and reads no password. An
@@ -931,10 +1065,7 @@ async fn fast_graph_leg(
     if env.selection.addon == Ok(GraphAddon::Sqlite)
         && !engram_paths::graph_db_path(config_path).exists()
     {
-        legs.insert(
-            "graph".into(),
-            "fast: the sqlite graph has not been built yet".into(),
-        );
+        legs.insert("graph".into(), LEG_GRAPH_NOT_BUILT.into());
         return leg;
     }
     let client = match GraphClient::connect_selected(&env.selection, config, config_path) {
@@ -970,7 +1101,7 @@ async fn fast_facts(
             facts.sort();
             facts.dedup();
             leg.loose_facts = facts;
-            legs.insert("graph".into(), "fast facts".into());
+            legs.insert("graph".into(), FAST_FACTS_OK.into());
         }
         Err(error) => {
             legs.insert("graph".into(), format!("fast: {error}"));
@@ -983,7 +1114,7 @@ async fn embed_query(config: &Config, query: &str) -> Result<Vec<f32>, String> {
         .map_err(|error| error.to_string())?
         .with_api_key(config.embed.api_key.present())
         .with_timeout(config.embed_timeout_seconds())
-        .embedding(&config.embed.model, &config.query_text(query))
+        .embedding(&config.embed.model, &config.embed_query_text(query))
         .await
         .map_err(|error| error.to_string())
 }
@@ -1028,6 +1159,26 @@ mod tests {
     /// The pre-tenancy identity (the single legacy group), which most tests use.
     fn legacy_tenant() -> Tenant {
         Tenant::resolve(&config("backend: ollama\n"), None).unwrap()
+    }
+
+    /// The telemetry line a caller would write for `output` (the hook's shape).
+    fn observed(output: &Output) -> serde_json::Value {
+        observe::build_record(
+            &observe::Observation {
+                source: observe::Source::Hook,
+                tenant: None,
+                slug: "-test",
+                prompt_chars: 20,
+                outcome: observe::Outcome::Ok,
+                output: Some(output),
+                floor: None,
+                injected: 0,
+                injected_facts: 0,
+                total_ms: output.trace.total_ms,
+                budget_ms: None,
+            },
+            1,
+        )
     }
 
     fn hit(file: &str, score: f64) -> engram_vector::Hit {
@@ -1531,7 +1682,192 @@ mod tests {
             elapsed < Duration::from_millis(4000),
             "the vector leg consumed the whole prompt budget: {elapsed:?}"
         );
+        // ...and the telemetry line says the same, with the leg's own latency.
+        let line = observed(&output);
+        assert_eq!(line["legs"]["vector"]["status"], "timeout", "{line}");
+        assert_eq!(line["legs"]["vector"]["reason"], "timeout");
+        assert!(
+            (1500..4000).contains(&line["legs"]["vector"]["ms"].as_u64().unwrap()),
+            "the vector leg ran to its 2/5 deadline (1.6s): {line}"
+        );
+        assert_eq!(line["legs"]["keyword"]["status"], "ok");
+        assert_eq!(line["legs"]["keyword"]["hits"], 1);
+        assert_eq!(line["mode"], "fast");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A loopback server that answers every request with a 4-dimension embedding and
+    /// records each request body. It also answers Qdrant's paths (with an empty hit
+    /// list), so a recall's vector leg runs end to end.
+    async fn capturing_embedder() -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let body_at = loop {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..body_at]).to_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    while raw.len() < body_at + length {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    let request = String::from_utf8_lossy(&raw[body_at..]).to_string();
+                    let reply = if head.contains("/embeddings") {
+                        seen.lock().unwrap().push(request);
+                        r#"{"data":[{"embedding":[0.1,0.2,0.3,0.4]}]}"#
+                    } else {
+                        r#"{"result":{"points":[]}}"#
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (port, bodies)
+    }
+
+    async fn run_recall(
+        fast: bool,
+        config_path: &Path,
+        tenant: &Tenant,
+        prompt: &str,
+    ) -> Result<Output, String> {
+        if fast {
+            recall_fast(config_path, tenant, "-test", prompt, 4).await
+        } else {
+            recall(config_path, tenant, "-test", prompt, 4).await
+        }
+    }
+
+    fn embed_inputs(bodies: &Mutex<Vec<String>>) -> Vec<String> {
+        bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| {
+                serde_json::from_str::<serde_json::Value>(body).unwrap()["input"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// `recall.vector.max_query_chars` caps what the embedder is sent, in the hook's fast
+    /// recall and in the full recall alike, while the keyword leg still reads the whole
+    /// prompt (a word past the cut is still found by BM25).
+    #[tokio::test]
+    async fn max_query_chars_caps_the_embedded_query_only() {
+        for (mode_name, fast) in [("fast", true), ("full", false)] {
+            let dir = scratch_root().join(format!(
+                "engram-hybrid-qcap-{mode_name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            let store = dir.join("projects/-test/memory");
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(
+                store.join("reference_tail.md"),
+                "---\nname: tail-memory\ndescription: the zymurgy notes\n---\n\
+                 zymurgy is the study of fermentation.\n",
+            )
+            .unwrap();
+            let (port, bodies) = capturing_embedder().await;
+            let config_path = dir.join("engram.yaml");
+            let write_config = |cap: usize| {
+                std::fs::write(
+                    &config_path,
+                    format!(
+                        "graph: {{backend: sqlite}}\n\
+                         vector_store: {{enabled: true, url: 'http://127.0.0.1:{port}'}}\n\
+                         embed: {{provider: llama_cpp, url: 'http://127.0.0.1:{port}/v1', model: m, dim: 4, query_prefix: 'q: '}}\n\
+                         recall: {{vector: {{max_query_chars: {cap}}}, inject: {{timeout_ms: 4000}}}}\n"
+                    ),
+                )
+                .unwrap();
+            };
+            // 13 words of padding, then the one word only the keyword leg needs.
+            let prompt = format!("{} zymurgy", "alpha beta gamma delta ".repeat(13));
+            let tenant = legacy_tenant();
+
+            // no cap: the whole prompt reaches the embedder
+            write_config(0);
+            let uncapped = run_recall(fast, &config_path, &tenant, &prompt)
+                .await
+                .unwrap();
+            assert_eq!(
+                embed_inputs(&bodies).last().map(String::as_str),
+                Some(format!("q: {prompt}").as_str()),
+                "{mode_name}"
+            );
+
+            // capped: the prefix, then the head cut on a word boundary
+            bodies.lock().unwrap().clear();
+            write_config(50);
+            let capped = run_recall(fast, &config_path, &tenant, &prompt)
+                .await
+                .unwrap();
+            let inputs = embed_inputs(&bodies);
+            let last = inputs.last().expect("the vector leg embedded the query");
+            let text = last.strip_prefix("q: ").expect("the query prefix stays");
+            assert!(
+                text.chars().count() <= 50 && text.len() >= 30,
+                "{mode_name}: {text:?}"
+            );
+            assert!(prompt.starts_with(text), "{mode_name}: {text:?}");
+            assert!(
+                text.ends_with("delta")
+                    || text.ends_with("gamma")
+                    || text.ends_with("beta")
+                    || text.ends_with("alpha"),
+                "{mode_name}: cut mid-word: {text:?}"
+            );
+            assert!(!text.contains("zymurgy"), "{mode_name}");
+            assert_eq!(
+                capped.legs["vector"], "ok",
+                "{mode_name}: {:?}",
+                capped.legs
+            );
+            // the prompt is untouched in the answer, and the keyword leg still found
+            // the memory through the word the embedder never saw
+            assert_eq!(capped.query, prompt, "{mode_name}");
+            for output in [&uncapped, &capped] {
+                assert_eq!(
+                    output.results.first().map(|hit| hit.file.as_str()),
+                    Some("reference_tail.md"),
+                    "{mode_name}: {:?}",
+                    output.legs
+                );
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// The hook never makes a prompt wait for an index build: a stale index answers
@@ -1736,6 +2072,15 @@ mod tests {
         assert_eq!(a.cosine, Some(0.31));
         assert_eq!(a.cosine_at_most, None);
         assert_eq!(*limits.lock().unwrap(), [serde_json::json!(SCORE_WINDOW)]);
+        // The trace: three scored hits voted or windowed, one memory came back, and it
+        // carries a cosine. The vector leg answered, so it is `ok`.
+        let line = observed(&output);
+        assert_eq!(line["mode"], "full");
+        assert_eq!(line["legs"]["vector"]["status"], "ok", "{line}");
+        assert_eq!(line["legs"]["vector"]["hits"], 2, "the two voters");
+        assert_eq!(line["results"], 1);
+        assert_eq!(line["scored"], 1);
+        assert_eq!(line["fused"], 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1881,6 +2226,118 @@ mod tests {
         let config_path = dir.join("engram.yaml");
         std::fs::write(&config_path, &yaml).unwrap();
         (dir, config_path, tenant)
+    }
+
+    fn ranked(ids: &[&str]) -> Vec<engram_retrieval::Hit> {
+        ids.iter()
+            .enumerate()
+            .map(|(position, id)| engram_retrieval::Hit {
+                file: (*id).into(),
+                score: 1.0 / (position as f64 + 1.0),
+            })
+            .collect()
+    }
+
+    fn capped(ids: &[&str], cap: usize, k: usize) -> Vec<String> {
+        cap_chunks_per_page(
+            ranked(ids),
+            |id| id.rsplit_once('#').map(|(page, _)| page.to_string()),
+            cap,
+            k,
+        )
+        .into_iter()
+        .map(|hit| hit.file)
+        .collect()
+    }
+
+    #[test]
+    fn the_page_cap_keeps_rank_order_and_backfills_to_k() {
+        let ids = ["a#0", "a#1", "a#2", "b#0", "a#3", "c#0", "b#1", "d#0"];
+        // cap 1: the best chunk of each page, in rank order, then backfilled to k
+        assert_eq!(capped(&ids, 1, 3), ["a#0", "b#0", "c#0"]);
+        assert_eq!(capped(&ids, 1, 10), ["a#0", "b#0", "c#0", "d#0"]);
+        // cap 2
+        assert_eq!(capped(&ids, 2, 5), ["a#0", "a#1", "b#0", "c#0", "b#1"]);
+        // a cap that never bites changes nothing
+        assert_eq!(capped(&ids, 9, 4), ["a#0", "a#1", "a#2", "b#0"]);
+        // fewer candidates than k: what there is
+        assert_eq!(capped(&["a#0", "a#1"], 1, 5), ["a#0"]);
+        // a chunk with no page cannot be answered and does not take a slot
+        let skipped = cap_chunks_per_page(
+            ranked(&["ghost", "a#0"]),
+            |id| (id != "ghost").then(|| "a".to_string()),
+            2,
+            1,
+        );
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].file, "a#0");
+    }
+
+    /// One page with four sections that all match, one page with a single match: with no
+    /// cap the long page takes the answer, with `wiki_max_chunks_per_page: 1` each page
+    /// appears once, and `k` is still met from deeper candidates when pages allow.
+    #[tokio::test]
+    async fn wiki_search_honours_the_per_page_chunk_cap() {
+        let section = |name: &str| {
+            format!(
+                "## {name}\n\nzebrafish notes for {name}: the zebrafish colony needs the \
+                 {name} protocol written down, with enough prose to stand alone as a chunk.\n\n"
+            )
+        };
+        let long: String = ["Alpha", "Beta", "Gamma", "Delta"]
+            .iter()
+            .map(|name| section(name))
+            .collect();
+        let pages = [
+            ("Long.md", format!("# Long\n\n{long}")),
+            ("Short.md", format!("# Short\n\n{}", section("Epsilon"))),
+            ("Other.md", format!("# Other\n\n{}", section("Zeta"))),
+        ];
+        let borrowed: Vec<(&str, &str)> = pages.iter().map(|(p, b)| (*p, b.as_str())).collect();
+        let (dir, config_path, tenant) = wiki_fixture("page-cap", &borrowed);
+        let pages_of = |out: &WikiOutput| -> Vec<String> {
+            out.results.iter().map(|hit| hit.path.clone()).collect()
+        };
+
+        let off = wiki_search(&config_path, &tenant, "zebrafish", 3)
+            .await
+            .unwrap();
+        assert_eq!(off.results.len(), 3);
+
+        let yaml = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            format!("{yaml}recall:\n  wiki_max_chunks_per_page: 1\n"),
+        )
+        .unwrap();
+        let on = wiki_search(&config_path, &tenant, "zebrafish", 3)
+            .await
+            .unwrap();
+        let mut distinct = pages_of(&on);
+        assert_eq!(distinct.len(), 3, "k is still met: {distinct:?}");
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 3, "one chunk per page: {:?}", pages_of(&on));
+
+        // k above the page count: every page once, nothing invented
+        let wide = wiki_search(&config_path, &tenant, "zebrafish", 8)
+            .await
+            .unwrap();
+        assert_eq!(wide.results.len(), 3, "{:?}", pages_of(&wide));
+
+        // cap 2 lets the long page back in, twice at most
+        std::fs::write(
+            &config_path,
+            yaml + "recall:\n  wiki_max_chunks_per_page: 2\n",
+        )
+        .unwrap();
+        let two = wiki_search(&config_path, &tenant, "zebrafish", 8)
+            .await
+            .unwrap();
+        let long_hits = pages_of(&two).iter().filter(|p| *p == "Long.md").count();
+        assert_eq!(long_hits, 2, "{:?}", pages_of(&two));
+        assert_eq!(two.results.len(), 4, "{:?}", pages_of(&two));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     const TEST_SECRET: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -2215,6 +2672,80 @@ mod tests {
             "guard the guard — the response must be non-empty: {rendered}"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A vector endpoint that refuses the connection is an `error` (unreachable), a
+    /// switched-off vector store is `disabled`, and neither is a timeout: the three
+    /// outcomes the 2.0 hook could not tell apart.
+    #[tokio::test]
+    async fn the_trace_tells_error_from_disabled_from_timeout() {
+        let dir = scratch_root().join(format!(
+            "engram-hybrid-trace-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let store = dir.join("projects/-test/memory");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join("a.md"),
+            "---\nname: alpha\ndescription: d\n---\nthe gateway resolves through unbound\n",
+        )
+        .unwrap();
+        // A port nothing listens on.
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "graph: {{backend: sqlite}}\naddons: {{observe: [log]}}\n\
+                 vector_store: {{enabled: true, url: 'http://127.0.0.1:{closed}'}}\n\
+                 embed: {{provider: llama_cpp, url: 'http://127.0.0.1:{closed}/v1', model: m, dim: 4}}\n"
+            ),
+        )
+        .unwrap();
+        let output = recall_fast(
+            &config_path,
+            &legacy_tenant(),
+            "-test",
+            "gateway resolves unbound",
+            4,
+        )
+        .await
+        .unwrap();
+        let line = observed(&output);
+        assert_eq!(line["legs"]["vector"]["status"], "error", "{line}");
+        assert_eq!(line["legs"]["vector"]["reason"], "unreachable", "{line}");
+        assert_eq!(line["legs"]["keyword"]["status"], "ok");
+        assert!(output.trace.log, "addons.observe: [log] turns the line on");
+
+        // The same recall with the vector store off, and observe left alone.
+        std::fs::write(
+            &config_path,
+            "graph: {backend: sqlite}\nvector_store: {enabled: false}\n",
+        )
+        .unwrap();
+        let output = recall_fast(
+            &config_path,
+            &legacy_tenant(),
+            "-test",
+            "gateway resolves unbound",
+            4,
+        )
+        .await
+        .unwrap();
+        let line = observed(&output);
+        assert_eq!(line["legs"]["vector"]["status"], "disabled", "{line}");
+        assert!(line["legs"]["vector"].get("reason").is_none());
+        assert_eq!(line["legs"]["vector"]["hits"], 0);
+        assert!(!output.trace.log, "off by default");
+        // no fact query ran for lack of a graph, and that is a skip, not a failure
+        assert_eq!(line["legs"]["graph"]["status"], "skipped", "{line}");
+        // what the legs report is what the caller sees: no prompt text anywhere
+        assert!(!line.to_string().contains("gateway"), "{line}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
@@ -2772,7 +3303,11 @@ pub async fn wiki_search(
     let mut legs = HashMap::new();
 
     let local = local_chunks(tenant, &mut legs);
-    let keyword: Vec<String> = engram_retrieval::rank(&local, query, k * 3)
+    // With a per-page cap the candidate lists are deeper, so dropping a page's surplus
+    // chunks still leaves `k` hits to backfill from.
+    let page_cap = config.recall.wiki_max_chunks_per_page;
+    let depth = if page_cap > 0 { k * 6 } else { k * 3 };
+    let keyword: Vec<String> = engram_retrieval::rank(&local, query, depth)
         .into_iter()
         .map(|hit| hit.file)
         .collect();
@@ -2797,13 +3332,32 @@ pub async fn wiki_search(
         })
         .collect();
 
-    let vector = wiki_vector_leg(&config, tenant, query, k * 3, &mut by_id, &mut legs).await;
+    let vector = wiki_vector_leg(
+        &config,
+        config_path,
+        tenant,
+        query,
+        depth,
+        &mut by_id,
+        &mut legs,
+    )
+    .await;
 
     let ranked = rrf(
         &[keyword.clone(), vector.clone()],
-        k,
+        if page_cap > 0 { usize::MAX } else { k },
         config.recall.hybrid.k_rrf,
     );
+    let ranked = if page_cap > 0 {
+        cap_chunks_per_page(
+            ranked,
+            |id| by_id.get(id).map(|hit| hit.path.clone()),
+            page_cap,
+            k,
+        )
+    } else {
+        ranked
+    };
     let results = ranked
         .into_iter()
         .filter_map(|hit| {
@@ -2830,6 +3384,36 @@ pub async fn wiki_search(
         results,
         legs,
     })
+}
+
+/// The first `k` of `ranked` with at most `cap` chunks of any one page: a chunk whose
+/// page already has `cap` is skipped and the next candidate takes its place, so the
+/// answer still has `k` hits whenever the candidates hold that many. A chunk with no
+/// page (`page_of` returns `None`) cannot be answered and is skipped too. `ranked`
+/// keeps its order.
+fn cap_chunks_per_page(
+    ranked: Vec<engram_retrieval::Hit>,
+    page_of: impl Fn(&str) -> Option<String>,
+    cap: usize,
+    k: usize,
+) -> Vec<engram_retrieval::Hit> {
+    let mut per_page: HashMap<String, usize> = HashMap::new();
+    let mut kept = Vec::with_capacity(k.min(ranked.len()));
+    for hit in ranked {
+        if kept.len() >= k {
+            break;
+        }
+        let Some(page) = page_of(&hit.file) else {
+            continue;
+        };
+        let taken = per_page.entry(page).or_default();
+        if *taken >= cap {
+            continue;
+        }
+        *taken += 1;
+        kept.push(hit);
+    }
+    kept
 }
 
 /// Walk the vault and return its chunks for the keyword leg, re-reading and
@@ -2923,6 +3507,7 @@ fn local_chunks(tenant: &Tenant, legs: &mut HashMap<String, String>) -> Vec<Loca
 
 async fn wiki_vector_leg(
     config: &Config,
+    config_path: &Path,
     tenant: &Tenant,
     query: &str,
     k: usize,
@@ -2941,7 +3526,7 @@ async fn wiki_vector_leg(
         let vector = embeddings
             .embedding(&config.embed.model, &config.query_text(query))
             .await?;
-        let hits = QdrantClient::for_tenant(config, tenant, Corpus::Wiki)
+        let hits = VectorStore::connect(config, config_path, tenant, Corpus::Wiki)?
             .search_chunks(vector, k, Scope::space(&space))
             .await?;
         Ok::<_, Box<dyn std::error::Error>>(hits)
@@ -3264,4 +3849,370 @@ pub fn wiki_write(
         "wrote {} bytes to {relative}{note}; it will be indexed on the next wiki pass",
         safe.len()
     ))
+}
+
+/// Recall end to end on the embedded vector store (`addons.vector: sqlite`): a fake
+/// embedder, the SQLite store filled the way the indexers fill it, and the same
+/// `recall_fast` the prompt hook calls. No Qdrant is configured, reachable or needed.
+#[cfg(test)]
+mod sqlite_vector_tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use engram_models::OpenAiCompatibleClient;
+    use engram_vector::{IndexPoint, VectorStore, WikiPoint};
+
+    const DIM: u32 = 4;
+
+    /// The fake embedding model: a word picks a direction, so "similar" is decided by
+    /// the test and not by a model. Note `pachyderm` and `elephant` share a direction
+    /// while sharing no word, which is what makes the vector leg the only way to link
+    /// them.
+    fn direction(text: &str) -> [f32; 4] {
+        let text = text.to_lowercase();
+        if text.contains("pachyderm") || text.contains("elephant") {
+            [1.0, 0.0, 0.0, 0.0]
+        } else if text.contains("gateway") {
+            [0.0, 1.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0, 0.0]
+        }
+    }
+
+    async fn fake_embedder() -> u16 {
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let input = body["input"].as_str().unwrap_or_default().to_string();
+                Json(serde_json::json!({"data": [{"embedding": direction(&input)}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        config_path: PathBuf,
+        config: Config,
+    }
+
+    /// An install selecting the sqlite store. `qdrant_url` points at a port nothing
+    /// listens on, so any attempt to use Qdrant would surface in `legs["vector"]`.
+    fn install(tag: &str, port: u16, extra: &str) -> Fixture {
+        let dir = scratch_root().join(format!(
+            "engram-hybrid-sqlitevec-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = dir.join("projects/-test/memory");
+        std::fs::create_dir_all(&store).unwrap();
+        for (file, name, body) in [
+            (
+                "reference_pachyderm.md",
+                "pachyderm-notes",
+                "A pachyderm lives in the zoo.",
+            ),
+            (
+                "reference_gateway.md",
+                "gateway-notes",
+                "The gateway resolves through unbound.",
+            ),
+            ("reference_misc.md", "misc-notes", "Nothing in particular."),
+        ] {
+            std::fs::write(
+                store.join(file),
+                format!(
+                    "---\nname: {name}\ndescription: d\nmetadata:\n  type: reference\n---\n{body}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let yaml = format!(
+            "graph: {{backend: sqlite}}\n\
+             addons: {{vector: sqlite}}\n\
+             vector_store: {{enabled: true, url: 'http://127.0.0.1:1'{extra}}}\n\
+             embed: {{provider: llama_cpp, url: 'http://127.0.0.1:{port}/v1', model: m, dim: {DIM}}}\n"
+        );
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(&config_path, &yaml).unwrap();
+        let config = Config::load(&config_path).unwrap();
+        Fixture {
+            dir,
+            config_path,
+            config,
+        }
+    }
+
+    /// What `engram-index` does for each memory: embed, then upsert.
+    async fn index_memories(fixture: &Fixture) {
+        let config = &fixture.config;
+        let tenant = Tenant::resolve(config, None).unwrap();
+        let store =
+            VectorStore::connect(config, &fixture.config_path, &tenant, Corpus::Memory).unwrap();
+        store.ensure(config.embed.dim, false).await.unwrap();
+        let embeddings = OpenAiCompatibleClient::new(config.embed_endpoint()).unwrap();
+        let space = config.embedding_space_id();
+        for (file, text) in [
+            ("reference_pachyderm.md", "A pachyderm lives in the zoo."),
+            (
+                "reference_gateway.md",
+                "The gateway resolves through unbound.",
+            ),
+            ("reference_misc.md", "Nothing in particular."),
+        ] {
+            let vector = embeddings
+                .embedding(&config.embed.model, &config.document_text(text))
+                .await
+                .unwrap();
+            store
+                .upsert(IndexPoint {
+                    file,
+                    name: file,
+                    description: "d",
+                    memory_type: "reference",
+                    slug: "-test",
+                    tenant: tenant.graph_group(),
+                    sha: "sha",
+                    space: &space,
+                    vector,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The hook's recall finds a memory by meaning alone, from the embedded store.
+    #[tokio::test]
+    async fn the_hook_recall_finds_a_memory_by_meaning_from_the_sqlite_store() {
+        let port = fake_embedder().await;
+        let fixture = install("meaning", port, "");
+        index_memories(&fixture).await;
+        assert_eq!(
+            Config::load(&fixture.config_path)
+                .unwrap()
+                .vector_selection()
+                .addon,
+            Ok(engram_addons::VectorAddon::Sqlite)
+        );
+
+        // "elephant" shares no word with the pachyderm memory
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "where is the elephant",
+            3,
+        )
+        .await
+        .expect("fast recall");
+        assert_eq!(output.legs["vector"], "ok", "{:?}", output.legs);
+        let first = output.results.first().expect("a result");
+        assert_eq!(first.file, "reference_pachyderm.md", "{:?}", output.results);
+        assert!(first.sources.iter().any(|s| s == "vector"), "{first:?}");
+        let cosine = first.cosine.expect("the vector leg scored it");
+        assert!((cosine - 1.0).abs() < 1e-4, "{cosine}");
+
+        // the file is where the registry says, and Qdrant was never needed
+        assert!(
+            fixture.dir.join("index/vector-engram_memory.db").is_file(),
+            "{:?}",
+            std::fs::read_dir(fixture.dir.join("index")).map(|d| d.count())
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// `vector_store.recall.threshold` is the floor of the cosine, as on Qdrant: the
+    /// weak hits do not vote, and the leg says how weak an unscored memory can be.
+    #[tokio::test]
+    async fn the_cosine_floor_applies_to_the_sqlite_store() {
+        let port = fake_embedder().await;
+        let fixture = install("floor", port, ", recall: {threshold: 0.5}");
+        index_memories(&fixture).await;
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "elephant",
+            3,
+        )
+        .await
+        .unwrap();
+        let voted: Vec<&str> = output
+            .results
+            .iter()
+            .filter(|hit| hit.sources.iter().any(|s| s == "vector"))
+            .map(|hit| hit.file.as_str())
+            .collect();
+        assert_eq!(voted, ["reference_pachyderm.md"], "{:?}", output.results);
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// An install that has never been indexed answers from its other legs, reports the
+    /// vector leg as answering with nothing, and creates no file by being asked.
+    #[tokio::test]
+    async fn a_never_indexed_sqlite_store_is_an_empty_leg_and_creates_nothing() {
+        let port = fake_embedder().await;
+        let fixture = install("unindexed", port, "");
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "gateway unbound",
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.legs["vector"], "ok", "{:?}", output.legs);
+        assert_eq!(
+            output.results.first().map(|hit| hit.file.as_str()),
+            Some("reference_gateway.md"),
+            "the keyword leg still answers"
+        );
+        assert!(
+            !fixture
+                .dir
+                .join("index")
+                .join("vector-engram_memory.db")
+                .exists(),
+            "a recall created the vector store"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// An add-on name this binary does not know is a vector leg that says so; the
+    /// config loads and recall keeps answering.
+    #[tokio::test]
+    async fn an_unknown_vector_add_on_turns_the_leg_off_with_a_hint() {
+        let port = fake_embedder().await;
+        let fixture = install("unknown", port, "");
+        let yaml = std::fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace("vector: sqlite", "vector: pgvector");
+        std::fs::write(&fixture.config_path, yaml).unwrap();
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "gateway unbound",
+            3,
+        )
+        .await
+        .unwrap();
+        let leg = &output.legs["vector"];
+        assert!(leg.contains("unknown vector add-on 'pgvector'"), "{leg}");
+        assert!(leg.contains("known: qdrant, sqlite"), "{leg}");
+        assert!(
+            output.legs["keyword"].starts_with("ok"),
+            "{:?}",
+            output.legs
+        );
+        assert!(!output.results.is_empty());
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// The default is unchanged: nothing says `addons.vector`, so the store is Qdrant,
+    /// and a recall against an address nothing serves reports a transport error rather
+    /// than quietly using a local file.
+    #[tokio::test]
+    async fn without_addons_vector_the_store_is_still_qdrant() {
+        let port = fake_embedder().await;
+        let fixture = install("default", port, "");
+        let yaml = std::fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace("addons: {vector: sqlite}\n", "");
+        std::fs::write(&fixture.config_path, yaml).unwrap();
+        let output = recall_fast(
+            &fixture.config_path,
+            &legacy_tenant_for(&fixture.config),
+            "-test",
+            "gateway unbound",
+            3,
+        )
+        .await
+        .unwrap();
+        assert_ne!(output.legs["vector"], "ok", "{:?}", output.legs);
+        assert!(
+            !output.legs["vector"].contains("add-on"),
+            "{:?}",
+            output.legs
+        );
+        assert!(
+            !fixture.dir.join("index/vector-engram_memory.db").exists(),
+            "Qdrant was configured, so no vector file may appear"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    fn legacy_tenant_for(config: &Config) -> Tenant {
+        Tenant::resolve(config, None).unwrap()
+    }
+
+    /// The wiki's vector leg reads chunks from the embedded store, and a hit is answered
+    /// from the stored text although the page is not on disk (an unmounted vault).
+    #[tokio::test]
+    async fn wiki_search_uses_the_sqlite_chunks() {
+        let port = fake_embedder().await;
+        let dir = scratch_root().join(format!(
+            "engram-hybrid-sqlitewiki-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(vault.join("Runbooks")).unwrap();
+        std::fs::write(
+            vault.join("Runbooks/Gateway.md"),
+            "# Gateway\n\nThe gateway resolves.\n",
+        )
+        .unwrap();
+        let yaml = format!(
+            "addons: {{vector: sqlite}}\n\
+             vector_store: {{enabled: true, url: 'http://127.0.0.1:1'}}\n\
+             embed: {{provider: llama_cpp, url: 'http://127.0.0.1:{port}/v1', model: m, dim: {DIM}}}\n\
+             tenants:\n  t:\n    slugs: ['-t']\n    vault: {}\n",
+            vault.display()
+        );
+        let config_path = dir.join("engram.yaml");
+        std::fs::write(&config_path, &yaml).unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let tenant = Tenant::resolve(&config, Some("t")).unwrap();
+
+        let store = VectorStore::connect(&config, &config_path, &tenant, Corpus::Wiki).unwrap();
+        store.ensure(DIM, false).await.unwrap();
+        let space = config.embedding_space_id();
+        store
+            .upsert_chunks(&[WikiPoint {
+                tenant: tenant.graph_group(),
+                path: "Zoo/Animals.md",
+                title: "Animals",
+                heading_path: "Animals > Large",
+                index: 0,
+                count: 1,
+                tags: &[],
+                text: "The pachyderm enclosure is on the north side.",
+                sha: "sha",
+                space: &space,
+                source_mtime: 0,
+                vector: direction("pachyderm").to_vec(),
+            }])
+            .await
+            .unwrap();
+        assert!(dir.join("index/vector-engram_wiki__t.db").is_file());
+
+        let out = wiki_search(&config_path, &tenant, "elephant", 5)
+            .await
+            .unwrap();
+        assert_eq!(out.legs["vector"], "ok", "{:?}", out.legs);
+        let hit = out
+            .results
+            .iter()
+            .find(|hit| hit.path == "Zoo/Animals.md")
+            .unwrap_or_else(|| panic!("the chunk was not found: {:?}", out.results));
+        assert!(hit.sources.iter().any(|s| s == "vector"), "{hit:?}");
+        assert!(hit.text.contains("north side"), "{}", hit.text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

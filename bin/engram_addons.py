@@ -18,11 +18,22 @@ Selection precedence (first non-empty after trimming wins):
 Matching is exact after trimming: no case folding. `native` is the legacy spelling of
 `neo4j` and `graphiti_compat` of `graphiti`, wherever they appear.
 
+The vector store is a selection too, with no environment override and no legacy
+spelling: `addons.vector` is `qdrant` (the default) or `sqlite` (the embedded store), the
+file name of a SQLite store is `vector_db_name`, and the unknown-name hint is
+`vector_refusal`; the fixture's `vector_*` rows pin all three. `vector_store.enabled`
+still decides whether there is a vector leg at all.
+
 The wiki is a mode, not a selection: `addons.wiki` is one install-wide switch
 (`auto`, `true`, `false`) and a tenant is served when the mode is not off AND the tenant
 declares a non-blank `vault:`. The word table, the problem texts and the per-tenant
 result are the Rust side's (crates/engram-addons `WikiMode`, crates/engram-config
 `Config::wiki_selection`), pinned by the fixture's `wiki_modes` and `wiki_cases`.
+
+Store sync is a selection with an off word: `addons.sync` is `none` (the default) or `git`
+(crates/engram-addons `SyncMode`, crates/engram-config `Config::sync_selection`, pinned by
+the fixture's `sync_modes` and `sync_cases`). The `sync:` block itself (remote, branch, ...)
+is read by bin/engram_sync.py, which this module does not know.
 """
 from __future__ import annotations
 
@@ -30,6 +41,11 @@ GRAPH_ADDONS = ("sqlite", "neo4j", "graphiti")
 GRAPH_ALIASES = {"native": "neo4j", "graphiti_compat": "graphiti"}
 
 ENV_VAR = "ENGRAM_GRAPH_BACKEND"
+
+# The vector add-ons, in the fixture's `vector_addons` order. `qdrant` is what an install
+# that never wrote `addons.vector` runs, as before 2.1.
+VECTOR_ADDONS = ("qdrant", "sqlite")
+VECTOR_DEFAULT = "qdrant"
 
 # The wiki modes, in the fixture's `wiki_modes.names` order. A mode is spelt by its
 # canonical word and, for true/false, the YAML 1.1 boolean words: PyYAML reads an
@@ -115,6 +131,9 @@ def config_error(cfg):
         if addons.get("graph") is not None and not isinstance(addons["graph"], str):
             return "addons.graph must be a string (a graph add-on name), not %s" % (
                 type(addons["graph"]).__name__)
+        if addons.get("vector") is not None and not isinstance(addons["vector"], str):
+            return "addons.vector must be a string (a vector add-on name), not %s" % (
+                type(addons["vector"]).__name__)
     if cfg.get("graph") is not None:
         graph = cfg["graph"]
         if not isinstance(graph, dict):
@@ -206,6 +225,45 @@ def graph_refusal(cfg: dict, env=None):
             "`engram-graph-to-sqlite`, then %s" % (named, switch))
 
 
+# ---- the vector add-on -------------------------------------------------------
+def vector_raw(cfg) -> str:
+    """The selected vector value as written, trimmed: `addons.vector` when it is a
+    non-blank string, else the default (`qdrant`)."""
+    value = _text(_section(cfg, "addons").get("vector"))
+    return value or VECTOR_DEFAULT
+
+
+def vector_source(cfg) -> str:
+    """Where vector_raw() read the selection: addons | default."""
+    return SOURCE_ADDONS if _text(_section(cfg, "addons").get("vector")) else SOURCE_DEFAULT
+
+
+def vector_addon(cfg):
+    """The canonical vector add-on the config selects (matching trims and is exact);
+    None for a name not known here."""
+    raw = vector_raw(cfg)
+    return raw if raw in VECTOR_ADDONS else None
+
+
+def vector_refusal(cfg):
+    """Why the vector leg cannot run on this config's `addons.vector`, or None. Only an
+    unknown name is refused; the text is crates/engram-config
+    `VectorSelection::refusal`'s, byte for byte (the fixture's `vector_unknown_hint`)."""
+    if vector_addon(cfg) is not None:
+        return None
+    return ("unknown vector add-on '%s' (known: %s); set addons.vector: sqlite or "
+            "addons.vector: qdrant. The vector leg is off until then"
+            % (vector_raw(cfg), ", ".join(VECTOR_ADDONS)))
+
+
+def vector_db_name(collection: str) -> str:
+    """The file a SQLite vector store lives in, `index/<this>` next to the config: the
+    collection percent-encoded byte by byte, as crates/engram-paths `vector_db_name`
+    does (the fixture's `vector_db_names` pin both)."""
+    from urllib.parse import quote
+    return "vector-" + quote(collection, safe="") + ".db"
+
+
 # ---- the wiki add-on --------------------------------------------------------
 def _wiki_resolve(cfg):
     """(mode, raw, source): mode is "auto" | "true" | "false", or None for a value that
@@ -292,4 +350,261 @@ def wiki_problem(cfg):
                 "the wiki is off until it is fixed" % raw)
     if mode == "true" and not any(_has_vault(t) for t in _tenants(cfg).values()):
         return "addons.wiki is true but no tenant declares a vault, so the wiki has nothing to serve"
+    return None
+
+
+# ---- the embed providers ----------------------------------------------------
+# The embed rows of the registry besides `onnx` (the engram-embed server, which no
+# config key selects): one per `embed.provider` value. Mirrors crates/engram-addons
+# `embed` and `Config::embed_provider`; tests/fixtures/embed_providers.json pins both.
+EMBED_PROVIDERS = ("llama_cpp", "ollama", "fastembed")
+EMBED_ALIASES = {"openai": "llama_cpp"}
+
+
+def embed_provider(cfg) -> str:
+    """The effective embedding provider: an explicit `embed.provider` (trimmed, case
+    folded, `openai` an alias of `llama_cpp`), else `ollama` while the generation
+    `backend` is ollama (the default), else `fastembed`. A value that names no
+    provider counts as none. Same rule as `engram_llm._embed_provider`."""
+    embed = _section(cfg, "embed")
+    value = embed.get("provider")
+    name = value.strip().lower() if isinstance(value, str) else ""
+    name = EMBED_ALIASES.get(name, name)
+    if name in EMBED_PROVIDERS:
+        return name
+    backend = cfg.get("backend") if isinstance(cfg, dict) else None
+    backend = (str(backend).strip().lower() if backend else "") or "ollama"
+    return "ollama" if backend == "ollama" else "fastembed"
+
+
+# ---- the rerank add-on ------------------------------------------------------
+# `addons.rerank` selects a cross-encoder that re-scores the fused recall candidates:
+# `none` (the default) or `llama_cpp`. Like the wiki, any YAML value loads; a value that
+# names no add-on leaves reranking off and is reported. The words and the problem texts
+# are crates/engram-config `Config::rerank_selection` / `rerank_problem`'s, pinned by
+# tests/fixtures/addon_rerank.json (read by tests/test_addons_rerank.py). Reranking
+# itself runs only in the Rust binaries; nothing in Python calls the server.
+RERANK_ADDONS = ("none", "llama_cpp")
+RERANK_DEFAULT = "none"
+RERANK_SOURCE_ADDONS = "addons"
+RERANK_SOURCE_DEFAULT = "default"
+
+
+def _rerank_resolve(cfg):
+    """(addon, raw, source): addon is a canonical name, or None for a value that names
+    no add-on (raw is then its trimmed text, a number as text, `(a list)` or
+    `(a mapping)`). Never raises."""
+    value = _section(cfg, "addons").get("rerank")
+    if value is None:
+        return RERANK_DEFAULT, RERANK_DEFAULT, RERANK_SOURCE_DEFAULT
+    # bool before int: a Python bool is an int
+    if isinstance(value, bool):
+        if value:
+            return None, "true", RERANK_SOURCE_ADDONS
+        return "none", "none", RERANK_SOURCE_ADDONS
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return RERANK_DEFAULT, RERANK_DEFAULT, RERANK_SOURCE_DEFAULT
+        if text in RERANK_ADDONS:
+            return text, text, RERANK_SOURCE_ADDONS
+        return None, text, RERANK_SOURCE_ADDONS
+    if isinstance(value, (list, tuple)):
+        return None, "(a list)", RERANK_SOURCE_ADDONS
+    if isinstance(value, dict):
+        return None, "(a mapping)", RERANK_SOURCE_ADDONS
+    return None, str(value), RERANK_SOURCE_ADDONS
+
+
+def rerank_raw(cfg) -> str:
+    """The canonical word whenever the value names an add-on, else its trimmed text."""
+    return _rerank_resolve(cfg)[1]
+
+
+def rerank_addon(cfg):
+    """"none" | "llama_cpp", or None for a value that names no add-on."""
+    return _rerank_resolve(cfg)[0]
+
+
+def rerank_source(cfg) -> str:
+    """Where rerank_addon() read the selection: addons | default."""
+    return _rerank_resolve(cfg)[2]
+
+
+def rerank_problem(cfg):
+    """Why `addons.rerank` cannot do what it asks, or None: a name no add-on has, or
+    `llama_cpp` with no `rerank.url`. The texts are `Config::rerank_problem`'s, byte
+    for byte. None as well for a config that does not load (see config_error)."""
+    if config_error(cfg):
+        return None
+    addon, raw, _ = _rerank_resolve(cfg)
+    if addon is None:
+        return ("addons.rerank: unknown rerank add-on '%s' (known: %s); "
+                "reranking is off until it is fixed" % (raw, ", ".join(RERANK_ADDONS)))
+    if addon == "llama_cpp" and not _text(_section(cfg, "rerank").get("url")):
+        return ("addons.rerank is llama_cpp but rerank.url is not set; reranking is off "
+                "until it is")
+    return None
+
+
+# ---- the observe add-ons ----------------------------------------------------
+# `addons.observe` is a SET of add-on names (a list, or one comma-separated string);
+# the default is the empty set. Twin of crates/engram-config `Config::observe_selection`
+# and `observe_problem`, pinned by tests/fixtures/observe_cases.json.
+OBSERVE_ADDONS = ("log", "prometheus")
+OBSERVE_NONE_WORD = "none"
+OBSERVE_SOURCE_ADDONS = "addons"
+OBSERVE_SOURCE_DEFAULT = "default"
+# PyYAML reads these as booleans and serde_yaml as strings; both sides map them alike.
+_YAML11_TRUE = ("true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON")
+_YAML11_FALSE = ("false", "False", "FALSE", "no", "No", "NO", "off", "Off", "OFF")
+
+
+def _observe_describe(value) -> str:
+    """One `addons.observe` entry as the text a problem names it by."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        text = value.strip()
+        if text in _YAML11_TRUE:
+            return "true"
+        if text in _YAML11_FALSE:
+            return "false"
+        return text
+    if value is None:
+        return "null"
+    if isinstance(value, (list, tuple)):
+        return "(a list)"
+    if isinstance(value, dict):
+        return "(a mapping)"
+    return str(value)
+
+
+def observe_selection(cfg):
+    """(enabled, unknown, source): the observe add-ons that are on (registry order, no
+    duplicates), the entries that are not observe add-ons (ignored), and where the answer
+    came from (`addons` | `default`). Never raises."""
+    value = _section(cfg, "addons").get("observe")
+    entries = []
+    if value is None:
+        return [], [], OBSERVE_SOURCE_DEFAULT
+    if isinstance(value, bool):
+        if value:
+            entries = ["true"]
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return [], [], OBSERVE_SOURCE_DEFAULT
+        if text != OBSERVE_NONE_WORD and text not in _YAML11_FALSE:
+            entries = [_observe_describe(part) for part in text.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        entries = [_observe_describe(item) for item in value]
+    else:
+        entries = [_observe_describe(value)]
+    enabled, unknown = set(), []
+    for entry in entries:
+        if entry in OBSERVE_ADDONS:
+            enabled.add(entry)
+        elif entry not in unknown:
+            unknown.append(entry)
+    return [name for name in OBSERVE_ADDONS if name in enabled], unknown, OBSERVE_SOURCE_ADDONS
+
+
+def observe_enabled(cfg, name: str) -> bool:
+    """Whether one observe add-on (`log`, `prometheus`) is on."""
+    return name in observe_selection(cfg)[0]
+
+
+def observe_problem(cfg):
+    """Why `addons.observe` does not do what it asks, or None. Byte-identical to
+    crates/engram-config `Config::observe_problem`. None as well for a config that does
+    not load: that is reported by config_error."""
+    if config_error(cfg):
+        return None
+    enabled, unknown, _ = observe_selection(cfg)
+    if unknown:
+        names = ", ".join("'%s'" % name for name in unknown)
+        return ("addons.observe: unrecognised %s (use log, prometheus, or none); %s ignored"
+                % (names, "it is" if len(unknown) == 1 else "they are"))
+    if "prometheus" in enabled and "log" not in enabled:
+        return ("addons.observe has prometheus without log: /metrics is derived from the "
+                "recall log, so it has nothing to report")
+    return None
+
+
+# ---- the store-sync add-on --------------------------------------------------
+SYNC_MODES = ("none", "git")
+SYNC_DEFAULT = "none"
+# `none` also takes the YAML 1.1 false words: PyYAML reads an unquoted `off` as a boolean
+# and serde_yaml as a string, so both parsers accept them either way.
+SYNC_WORDS = {
+    "git": "git",
+    **{word: "none" for word in ("none", "false", "False", "FALSE", "no", "No", "NO",
+                                  "off", "Off", "OFF")},
+}
+_YAML_TRUE_WORDS = ("true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON")
+
+# Where sync_source() says the mode came from. Same names as the shared fixture.
+SYNC_SOURCE_ADDONS = "addons"
+SYNC_SOURCE_DEFAULT = "default"
+
+
+def _sync_resolve(cfg):
+    """(mode, raw, source): mode is "none" | "git", or None for a value that is not a
+    mode (raw is then its trimmed text, a number as text, `true` for a boolean true or
+    one of the YAML 1.1 true words, `(a list)` or `(a mapping)`). Never raises: an
+    unknown value loads with sync off."""
+    value = _section(cfg, "addons").get("sync")
+    default = (SYNC_DEFAULT, SYNC_DEFAULT, SYNC_SOURCE_DEFAULT)
+    if value is None:
+        return default
+    if isinstance(value, bool):  # before int: a Python bool is an int
+        return ("none", "none", SYNC_SOURCE_ADDONS) if not value else (None, "true", SYNC_SOURCE_ADDONS)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        mode = SYNC_WORDS.get(text)
+        if mode:
+            return mode, mode, SYNC_SOURCE_ADDONS
+        return None, ("true" if text in _YAML_TRUE_WORDS else text), SYNC_SOURCE_ADDONS
+    if isinstance(value, (list, tuple)):
+        return None, "(a list)", SYNC_SOURCE_ADDONS
+    if isinstance(value, dict):
+        return None, "(a mapping)", SYNC_SOURCE_ADDONS
+    return None, str(value), SYNC_SOURCE_ADDONS
+
+
+def sync_raw(cfg) -> str:
+    """The `raw` column of the value grammar: the canonical word whenever the value is a
+    mode, else its trimmed text."""
+    return _sync_resolve(cfg)[1]
+
+
+def sync_mode(cfg):
+    """"none" | "git", or None for a value that is not a mode."""
+    return _sync_resolve(cfg)[0]
+
+
+def sync_source(cfg) -> str:
+    """Where sync_mode() read the mode: addons | default."""
+    return _sync_resolve(cfg)[2]
+
+
+def sync_enabled(cfg) -> bool:
+    """Whether the daemon's `sync` task has work: `addons.sync: git` on a config that
+    loads. An unknown value is off, never a guess."""
+    return not config_error(cfg) and sync_mode(cfg) == "git"
+
+
+def sync_problem(cfg):
+    """Why sync cannot do what `addons.sync` asks, or None: a value that is not a mode.
+    The text is crates/engram-config `Config::sync_problem`'s, byte for byte. None as
+    well for a config that does not load: that is reported by config_error."""
+    if config_error(cfg):
+        return None
+    mode, raw, _ = _sync_resolve(cfg)
+    if mode is None:
+        return ("addons.sync: unrecognised value '%s' (use none or git); "
+                "sync is off until it is fixed" % raw)
     return None

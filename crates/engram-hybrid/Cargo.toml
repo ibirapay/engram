@@ -27,6 +27,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["process", "rt", "sync", "time"] }
 
 [dev-dependencies]
+engram-addons = { path = "../engram-addons" }
 axum = "0.8"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde_yaml = "0.9"

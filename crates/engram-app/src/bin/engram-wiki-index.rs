@@ -21,7 +21,7 @@
 use clap::Parser;
 use engram_models::OpenAiCompatibleClient;
 use engram_tenant::{Tenant, WikiOff};
-use engram_vector::{Corpus, QdrantClient, WikiPoint};
+use engram_vector::{Corpus, VectorStore, WikiPoint};
 use engram_wiki::{CHUNKER_VERSION, ChunkParams};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, process::ExitCode};
@@ -141,13 +141,14 @@ async fn run(args: Args) -> Result<Report, IndexError> {
         paths.len()
     );
 
-    let vectors = QdrantClient::for_tenant(&config, &tenant, Corpus::Wiki);
+    let vectors = VectorStore::connect(&config, &config_path, &tenant, Corpus::Wiki)
+        .map_err(|e| e.to_string())?;
     let space = config.embedding_space_id();
     let mut report = Report::default();
 
     if !args.dry_run {
         vectors
-            .ensure_collection(config.embed.dim, args.rebuild)
+            .ensure(config.embed.dim, args.rebuild)
             .await
             .map_err(|e| e.to_string())?;
     }

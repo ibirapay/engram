@@ -137,12 +137,21 @@ What the daemon tasks do beyond the obvious:
   with `daemon.graphiti_export: true`, and writes a verbatim copy of the memories (see below). See
   "The graphiti add-on".
 
-## Vector store (Qdrant) — optional
-A semantic index over the `.md` store for dense recall + fast (ANN) dedup. **Off by
-default**; with it disabled or Qdrant unreachable, engram falls back to pure markdown.
-Enable with `./install.sh --vector` (which also flips `enabled: true` and registers the
-`engram-vector` MCP server). Embeddings reuse `engram_llm.embed()` (768-dim), so the
-vector space matches the graph.
+- **`sync`.** `addons.sync: git` only: `engram_sync.py push`, default interval `79200` s (or
+  `sync.interval_seconds`; `daemon.intervals.sync` wins when both are set). Anything but `git` is a silent
+  permanent skip that spawns nothing. A clean push, and a push that the secret scanner partly refused
+  (exit 4, logged), stamp; a moved remote, an unreachable remote or a missing script are failures
+  (not stamped, retried next tick, the unit shows failed). See "Store sync".
+
+## Vector store — optional
+A semantic index over the `.md` store for dense recall (and, on Qdrant, fast ANN dedup).
+**Off by default**; with it disabled or its store unreachable, engram falls back to pure
+markdown. `vector_store.enabled` decides whether there is a vector leg at all, and
+`addons.vector` decides which store serves it: **Qdrant** (the default, a server) or the
+**embedded SQLite store** (a file, no service; see "Vector add-ons" below). Enable with
+`./install.sh --vector` (which also flips `enabled: true`; with Qdrant it registers the
+`engram-vector` MCP server and builds its venv). Embeddings reuse `engram_llm.embed()`
+(768-dim), so the vector space matches the graph.
 
 ```yaml
 vector_store:
@@ -165,6 +174,118 @@ The vector recall/search MCP tools accept a `type` filter
 (`user|feedback|project|reference`) and, by default, scope results to the current
 store's `slug` (toggle below).
 
+`url`, `api_key`, `on_disk` and `timeout_seconds` (and the three environment overrides) are
+Qdrant's; `enabled`, `collection` / `wiki_collection` (they name the SQLite files too) and
+`recall.threshold` apply to both stores.
+
+### Vector add-ons
+
+```yaml
+addons:
+  vector: qdrant                 # qdrant (the default) | sqlite
+```
+
+| | `qdrant` | `sqlite` |
+|---|---|---|
+| What it is | a Qdrant server over HTTP (`vector_store.url`) | one SQLite file per tenant and corpus under `<engram home>/index/` |
+| Runs | `docker compose up -d` in `~/.claude/vector` (or a Qdrant you already have) | nothing: no service, no venv, no container |
+| Search | Qdrant's cosine index | brute-force cosine over f32 BLOBs, in the process |
+| Right for | a shared index, or many tens of thousands of points | what engram stores are: hundreds of memories per store, a wiki vault of a few thousand chunks |
+| Written by | the Rust indexers, or the Python `vector_sync.py` | the Rust indexers only (`engram-index`, `engram-wiki-index`; the daemon and the save hook run them) |
+| Needs | any embedding provider | an OpenAI-compatible embedding endpoint (`embed.url`), as the wiki always did |
+
+Absent, null or blank means `qdrant`: **an install that never writes the key changes nothing**.
+Names match exactly after trimming (no case folding), and there is no environment override. An
+unknown name loads, selects nothing, turns the vector leg off with a hint
+(`unknown vector add-on 'pgvector' (known: qdrant, sqlite); set addons.vector: sqlite or
+addons.vector: qdrant. The vector leg is off until then`) and is reported by `addons list`
+(`config.vector`); a non-string does not load, like `addons.graph`. `addons list` marks the
+selected vector row only while `vector_store.enabled` is on (with the leg off, nothing serves it,
+so both rows read `no`), and `config.vector` carries `addon`, `raw`, `source` (`addons` or
+`default`) and `enabled`.
+
+**Where the SQLite store lives.** `<engram home>/index/vector-<collection>.db`, where the
+collection is what Qdrant would call it: `engram_memory__<tenant>` / `engram_wiki__<tenant>` on a
+tenanted install, `engram_memory` / `engram_wiki` on an untenanted one, percent-encoded byte by
+byte (everything but `A-Z a-z 0-9 _ . ~ -` becomes `%XX`, so two collections never share a file).
+One file per tenant and corpus, not one for the install, because the collection name *is* the
+tenant boundary: reaching another identity's vectors means naming its file, never forgetting a
+filter, and each tenant keeps its own embedding dimension. The two corpora have different shapes
+and must not share a store, and forgetting a tenant's index is one `rm`. Nothing creates the file
+by reading it: a recall on a never-indexed install finds nothing and touches nothing; the first
+write makes the directory, the file, WAL mode and the schema.
+
+**What is in the file.** A `schema_version` table (a file written by a *newer* engram is refused,
+and never touched), a `meta` table (`corpus`, and `dim`, the vector dimension), and one table:
+`memory_points` (one row per `(slug, file)`, the same uuid5 id as Qdrant) or `wiki_chunks` (one row
+per chunk, keyed by `wiki_point_id`). Vectors are stored L2-normalised as little-endian f32 BLOBs,
+so a cosine is a dot product, with the row's `dim`, its embedding `space`, its freshness `sha` and
+the payload a hit is shown by. A `CHECK` makes a BLOB that is not whole f32s of its row's
+dimension impossible.
+
+**The guards are Qdrant's.** *Dimension*: `ensure` of another dimension is refused ("Rebuild the
+index before changing embedding spaces") unless `--rebuild`, and a vector or a query of the wrong
+length is refused. *Embedding space*: every row remembers the `embedding_space_id` that produced
+it, and every search filters on the active one, so after a same-dimension model change the two
+spaces are never ranked together (a search returns fewer hits until the reindex reaches the rest);
+the space is part of the freshness `sha`, so the next index pass replaces the old rows. *Scope*:
+slug and tenant behave as on Qdrant (`recall.scope_to_slug: false` widens a search across the
+tenant's own stores and no further), `recall.threshold` is a cosine floor that keeps scores *at or
+above* it, and the recall's 64-hit score window is the caller's, unchanged. A wiki document whose
+chunks carry more than one freshness key (an index pass cut off half way) is never reported fresh.
+
+**Speed.** The cost is linear in the points in scope, and mostly SQLite handing the BLOBs
+over, not the arithmetic. Measured on the build box (release build, warm page cache, a top-64
+search with the slug scope on): **1 000 vectors of 1 024 dimensions in 4.6 ms** (median of 15;
+min 4.5, max 4.7). `cargo test -p engram-vector --release --test conformance -- thousand
+--nocapture` prints the number on your machine and asserts under 20 ms (a debug build asserts a
+loose 1.5 s bound, since it is unoptimised). Past a few tens of thousands of points use Qdrant.
+
+**Python.** The Python vector tooling (`vector/vector_store.py`, `vector_sync.py`, the
+`engram-vector` MCP server, the near-duplicate finder behind `memory_auto_curate.py`, and the
+dashboard's `/api/vector/*` endpoints) is **Qdrant-only**. It has no reader for the SQLite file:
+searching it from Python would re-embed the query through an embedder that can differ from the
+Rust one and would duplicate the file layout. Under `addons.vector: sqlite` each of them reports
+"Qdrant-only" and skips instead of failing or probing a Qdrant nobody selected (`vector_sync.py
+--status` says so; `/api/vector/stats` answers `reachable: null`, `addon: sqlite`; the Atlas
+system page shows "Vector · sqlite, Embedded", not a red Qdrant card; the daemon's health line
+carries `vector: sqlite` instead of `qdrant: false`; the weekly `curate` task logs why it skips,
+because its near-duplicate finder is Qdrant's ANN search; `memory_light_curate.py` falls back to
+its cosine finder as it does when Qdrant is down). Recall, the prompt hook, `engram-mcp`
+(`memory_recall`, `wiki_search`) and both indexers work on either store. Since `vector_sync.py` is
+Qdrant-only, the daemon's `vector` task under `sqlite` runs `engram-index` and nothing else (no
+Python fallback: with no `engram-index` installed, or an embedding provider the Rust indexer
+cannot serve, it says so and does not run), and its `wiki` task does not probe Qdrant.
+
+**Installing.** `./install.sh --vector --vector-addon sqlite` on a fresh install writes
+`addons.vector: sqlite` and `vector_store.enabled: true`, builds **no** vector venv, registers no
+`engram-vector` MCP server, starts no Qdrant, and seeds the store with `engram-index --rebuild`
+(best-effort: it needs the embedding endpoint). `--vector-addon` (or `ENGRAM_VECTOR_ADDON`) is for
+fresh installs, like `--graph-addon`: an existing `engram.yaml` is never edited, a flag that
+disagrees with it exits 2 with nothing changed, and an existing config that says `sqlite` is
+honoured as written. `--no-vector` means the same for both stores: no vector step.
+
+#### Switching vector add-ons
+
+Switching copies nothing: **it is a re-index**. The store is rebuildable from the markdown and the
+embedder, which is also why there is no copier.
+
+```bash
+# 1. set addons.vector: sqlite (or qdrant) in engram.yaml, vector_store.enabled: true
+# 2. fill the new store, per memory store (and per tenant on a tenanted install):
+engram-index --config ~/.claude/engram.yaml --slug <store> --rebuild     # [--tenant <name>]
+engram-wiki-index --config ~/.claude/engram.yaml --tenant <name> --rebuild    # per wiki tenant
+# or just wait: the daemon's vector and wiki tasks refill it incrementally.
+```
+
+Until it is filled, recall answers from its other legs (the vector leg reports `ok` with no
+hits). The old store is **left alone**: the Qdrant collections stay in Qdrant, and the SQLite
+files stay under `index/`, so switching back is switching the key (the old store is as fresh as
+it was left; `engram-index` then catches up what changed). Delete the unused one yourself when
+you are sure: `rm ~/.claude/index/vector-*.db`, or drop the `engram_memory__*` / `engram_wiki__*`
+collections. Going from `qdrant` to `sqlite` also gives up what is Qdrant-only above, and
+`provider`, `url` and `api_key` stop mattering.
+
 ## Hybrid recall (Reciprocal Rank Fusion)
 `memory_recall` / `memory_recall_hybrid` (on `engram-rust`) fuse graph + vector +
 keyword (BM25) into one ranking keyed by the memory filename, embedding the query
@@ -172,6 +293,169 @@ once; they degrade to vector+keyword on no-graph installs. `engram-graph` and
 `engram-vector` no longer expose recall tools (they re-embedded the query, so a
 recall through one plus `engram-rust` hit the embedding model twice). Each ranker
 degrades independently.
+
+## Reranking (`addons.rerank`)
+
+RRF fuses the keyword, vector and graph legs by **rank only**, so the hook injects `k`
+memories on nearly every prompt, related or not. A cross-encoder reads the prompt together
+with each candidate and returns a real relevance score; the rerank add-on asks one for the
+top fused candidates and reorders them, and can drop the ones scoring too low. It is **off by
+default** and with it off recall is byte for byte what it was.
+
+```yaml
+addons:
+  rerank: llama_cpp              # none (default) | llama_cpp
+rerank:
+  url: http://127.0.0.1:8082     # the rerank server (a base URL, .../v1, or the full .../v1/rerank)
+  model: bge-reranker-v2-m3      # sent as `model`; llama-server ignores it, hosted servers need it. Omitted when empty
+  api_key: ""                    # sent as `Authorization: Bearer`; never written back by the editor
+  candidates: 12                 # how many fused results are reranked (1-50)
+  timeout_ms: 800                # the rerank call's own deadline; in the hook also capped by what is left of inject.timeout_ms
+  min_score: null                # drop reranked candidates scoring below this; unset = drop nothing
+  doc_chars: 1800                # cap on each candidate's text, in characters (at least 200)
+```
+
+| key | default | meaning |
+| --- | --- | --- |
+| `addons.rerank` | `none` | `none` or `llama_cpp`. Matching trims and is case-sensitive. YAML `false` is `none`. Any other value loads, leaves reranking off and is reported (below). |
+| `rerank.url` | empty | The server. Required when `addons.rerank: llama_cpp`; must be an absolute http(s) URL without credentials. `http://h:8082`, `http://h:8082/v1` and `http://h:8082/v1/rerank` all post to `/v1/rerank`; a URL ending in `/rerank` is used as written. |
+| `rerank.model` | empty | The `model` field of the request. |
+| `rerank.api_key` | empty | Bearer token. Redacted in every API view, like the other `api_key`s. |
+| `rerank.candidates` | `12` | The fused results sent to the reranker. `0` means the default, more than 50 is 50. |
+| `rerank.timeout_ms` | `800` | The call's deadline. `0` means the default. |
+| `rerank.min_score` | unset | A candidate scoring strictly below it is dropped. The scale is the server's own (see below). |
+| `rerank.doc_chars` | `1800` | The text of a candidate is what the vector indexer embeds (name, description and the first 1500 bytes of the body, secrets redacted), cut to this many characters. The prompt is cut to its first 1000 characters. |
+
+The registry row (`addons list`: kind `rerank`, name `llama_cpp`, contract version 1, service
+`rerank.url`) offers the capabilities `rerank` (reorder by score) and `score_threshold`
+(`rerank.min_score`).
+
+The query and the candidates' text go to `rerank.url`, both with secret-shaped strings redacted:
+use a server you would send the embedding requests to. Reranking adds the call's latency
+(up to `timeout_ms`) to every prompt it runs on, is advisory and never fails a recall.
+
+### Where it sits
+
+`fuse -> rerank the top candidates -> min_score drop -> cosine floor -> take k`
+
+* The legs and the fusion are sized for `max(k, rerank.candidates)` when reranking is on;
+  nothing changes in their size when it is off.
+* The first `candidates` fused results are scored and sorted best first (ties keep their
+  fused order). Results beyond them, which exist only when `k` is larger than `candidates`,
+  follow unscored. `min_score` drops scored candidates below it.
+* **The prompt hook** (`engram-recall-hook`) then applies `recall.inject.min_cosine` to the
+  whole reranked pool and only then takes `recall.inject.k`, so a memory the floor drops is
+  replaced by the next candidate instead of leaving a gap. Without a reranker the pool is
+  exactly `k` results and nothing differs from before.
+* **Full recall** (the MCP `memory_recall`, `engram-recall`, the API) reranks and cuts to the
+  `k` asked for. The unfused Graphiti mode keeps Graphiti's own order and does not rerank
+  (`legs.rerank` says so); with `recall.graphiti_fuse` the fused list is reranked.
+* The graph facts the hook prints (`Graph facts (1-hop)`) are not scored by the reranker and
+  are not touched by `min_score`.
+
+### Fallbacks
+
+Reranking never fails a recall and never makes the hook late. Every problem leaves the fused
+order exactly as it would have been without a reranker and records why in `legs.rerank`:
+
+| `legs.rerank` | cause |
+| --- | --- |
+| `ok` | the candidates were scored |
+| `fallback: timed out after 800ms; the fused order was kept` | no answer within the deadline |
+| `fallback: rerank server returned HTTP 503; ...` | any non-2xx status |
+| `fallback: rerank request failed: ...; ...` | connection refused, reset, DNS (the address is not repeated) |
+| `fallback: malformed rerank reply: ...; ...` | not JSON, no list, a missing/duplicate/out-of-range `index`, a missing or non-numeric score, or not every candidate scored (a partial reply is never used) |
+| `skipped: Nms of the prompt budget left; ...` | the hook's budget had under 400 ms left after the legs (300 ms is reserved for what follows the call) |
+| `skipped: no candidates` | the recall found nothing to score |
+| `off: addons.rerank: unknown rerank add-on 'x' (known: none, llama_cpp); ...` | an unknown value, reported the way an unknown graph add-on is; reranking is off |
+| `off: addons.rerank is llama_cpp but rerank.url is not set; ...` | selected with no URL |
+
+In the hook the call's deadline is `min(rerank.timeout_ms, inject.timeout_ms - elapsed - 300ms)`:
+the legs run first (at most 3/5 of the budget), the rerank gets what is left, so the hook never
+outlasts `inject.timeout_ms` because of it. `engram-app addons list` shows the add-on
+(`rerank/llama_cpp`, selected or not), the state, and the same problem text. Nothing is printed
+there while it is left at the default.
+
+### What a result carries
+
+`results[].rerank_score` (the server's score; absent when the memory was not scored),
+`rerank_ms` (the call's wall time) and, when `min_score` removed something,
+`rerank_dropped: [{file, rerank_score}]`. These fields appear only when `addons.rerank` is on.
+
+### The shadow log
+
+With a reranker on, every hook run appends a line to `logs/rust-recall-inject/floor.jsonl`
+even when `min_cosine` is unset (then `floor` is `null`, `mode` is `off` and every `decision`
+is `null`), so a reranker can be evaluated with nothing enforced. Each item gains
+`rerank_score` and `injected` (whether it is among the `k` the hook injects, before the
+per-session dedup), and the line gains a `rerank` object:
+
+```json
+{"ts": 1764500000, "session": "...", "slug": "-root", "prompt": "...", "floor": null, "mode": "off",
+ "elapsed_ms": 410, "legs": {"keyword": "ok", "vector": "ok", "graph": "fast facts", "rerank": "ok"},
+ "facts": 2, "rerank": {"ms": 138, "k": 4, "dropped": []},
+ "items": [{"file": "a.md", "sources": ["keyword", "vector"], "cosine": 0.61, "cosine_at_most": null,
+            "decision": null, "rerank_score": 4.2, "injected": true}]}
+```
+
+To pick `min_score`, leave it unset, collect `rerank_score` for on-topic and off-topic prompts
+from this log and choose a value between them. A server's scale is its own: llama-server
+returns the model's raw logit (not a probability, and negative for an unrelated pair), Jina
+and Cohere style servers return 0 to 1; do not copy a threshold from another server.
+
+### The server contract (`rerank` contract version 1)
+
+```
+POST <url>/v1/rerank                     Authorization: Bearer <api_key>  (when set)
+{"model": "...", "query": "...", "documents": ["...", ...], "top_n": N, "return_documents": false}
+```
+
+Accepted replies (any order, extra fields ignored, `relevance_score` or `score` as the number):
+
+```
+{"results": [{"index": 0, "relevance_score": 3.2}, ...]}      llama-server, Jina, Cohere
+{"results": [{"index": 0, "score": 3.2}, ...]}
+{"data": [{"index": 0, "relevance_score": 3.2}, ...]}
+[{"index": 0, "score": 3.2}, ...]                               a bare list
+```
+
+Every candidate must be scored exactly once. The request uses `documents`, the Jina/Cohere
+and llama-server field; a server that wants `texts` (Hugging Face text-embeddings-inference's
+native `/rerank`) is not covered without a shim.
+
+### Example: bge-reranker-v2-m3 with llama-server
+
+Get a GGUF of `BAAI/bge-reranker-v2-m3` (convert it with llama.cpp's `convert_hf_to_gguf.py`
+or use a community conversion), then run a second llama-server beside the embedding one:
+
+```bash
+llama-server -m bge-reranker-v2-m3-Q8_0.gguf --reranking --pooling rank \
+  --host 127.0.0.1 --port 8082 -c 8192 -ub 2048 -ngl 99
+curl -s http://127.0.0.1:8082/v1/rerank -H 'Content-Type: application/json' \
+  -d '{"query": "gpu driver", "documents": ["nvidia cuda notes", "pasta recipe"], "top_n": 2}'
+```
+
+`--reranking` enables the endpoint and `--pooling rank` selects the classifier head. The
+context and `-ub` (physical batch) must hold the prompt plus one candidate (up to roughly
+1000 + 1800 characters); a pair that does not fit is refused by the server and shows up as
+a `fallback: ... HTTP 500` (lower `rerank.doc_chars` or raise `-ub`). Then:
+
+```yaml
+addons:
+  rerank: llama_cpp
+rerank:
+  url: http://127.0.0.1:8082
+  model: bge-reranker-v2-m3
+```
+
+### Evaluating it offline
+
+`tests/recall_eval/rerank_sim.py BIN_DIR` runs the real `engram-recall --fast` over a bundled
+synthetic corpus (or `--store` / `--cases` of your own, always on a copy) against a fake rerank
+server on loopback, and prints hit@4, MRR@4 and how many memories a prompt injects for the
+fused order, the reranker and a sweep of `min_score` values. Its default scorer is a lexical
+stand-in, so it checks the pipeline, not the model; `--scores FILE` replays scores recorded
+from a real reranker. `tests/test_recall_rerank_sim.py` runs it in CI when a binary is built.
 
 ## The graph
 
@@ -195,17 +479,61 @@ always built in. `onnx` is built with the `embed-onnx` Cargo feature, and `neo4j
 with Cargo features of the same names (off by default; `install.sh` turns each on when the config
 selects it, see "The neo4j add-on" and "The graphiti add-on" below).
 
-Three more kinds are **descriptors only**: rows that `addons list` shows so the whole build is in
+The `vector` kind has two rows, `qdrant` (service `vector_store.url`, compose
+`vector/docker-compose.yml`) and `sqlite` (no service, no install step), and a real seam: a
+trait pair in `engram-vector`, implemented by both stores, and `addons.vector` to pick one (see
+"Vector add-ons" above). Both are always built (no Cargo feature) and claim no capabilities. A
+vector row is `selected` when it is the one `addons.vector` names *and* `vector_store.enabled`
+is on.
+
+Two more kinds are **descriptors only**: rows that `addons list` shows so the whole build is in
 one table, with no trait, no Cargo feature and no capabilities, because each has a single
 implementation (or, for agents, no engram-side code to swap). They are always built, and their
 `selected` column follows the key that already picks them; nothing about them is configured
-under `addons:`.
+under `addons:`. (A fourth kind, `observe`, is different: `log` and `prometheus` are
+switched on by `addons.observe`, see "Recall health" below.)
 
 | kind | rows | `selected` |
 |---|---|---|
-| `vector` | `qdrant` (service `vector_store.url`, compose `vector/docker-compose.yml`) | `vector_store.enabled` |
 | `llm` | `ollama` (`ollama.host`), `llama_cpp` (`llama_cpp.url`), `claude`, `ccg` | the top-level `backend:` names it |
-| `agent` | `claude_code`, `codex`, `hermes`, `opencode` | `-` (the installer wires each client it finds) |
+| `agent` | `claude_code`, `codex`, `hermes`, `opencode` | `-` (the installer wires each client it finds); see `connected` below |
+| `sync` | `git` (store sync, see "Store sync") | `addons.sync` is `git` |
+
+The `embed` kind has one more family of descriptor rows besides `onnx`: one per `embed.provider`
+value, `llama_cpp` (alias `openai`; any OpenAI-compatible `/v1/embeddings` endpoint, service
+`embed.url`, the provider the Rust indexer serves), `ollama` (service `ollama.host`) and
+`fastembed` (in-process CPU embedding from Python, no service). Their `selected` is the
+effective provider: an explicit `embed.provider` (case and surrounding blanks ignored), else
+`ollama` while the generation `backend:` is `ollama` (the default), else `fastembed`, the same
+rule as `engram_llm._embed_provider`, so exactly one of the three is `true` whenever the config
+loads. `onnx` stays `null`: nothing in `engram.yaml` selects it. `tests/fixtures/embed_providers.json`
+pins the names, the alias and the resolution for the Rust registry and `bin/engram_addons.py`
+(`EMBED_PROVIDERS`, `embed_provider()`).
+
+**Agent `connected`.** Each `agent` row carries `connected` and `wiring` next to `selected`
+(both `null` on every other kind). `connected` answers "is engram wired into this client?"
+from the client's own config files, read-only, with nothing run: `true` when every piece the
+installer wires is present, `false` when the client is there and a piece is missing, `null` when
+none of its config exists (not installed, or this process runs under another `HOME`). `wiring` says
+which piece, as booleans only; no value from those files is ever read out.
+
+| client | looked at | pieces |
+|---|---|---|
+| `claude_code` | `settings.json` in `$CLAUDE_CONFIG_DIR`, in the directory of `engram.yaml` and in `~/.claude`; `.claude.json` in `$CLAUDE_CONFIG_DIR` and in `$HOME` | `mcp`: `mcpServers.engram-rust`; `hook`: a `UserPromptSubmit` command running `engram-recall-hook` |
+| `codex` | `$CODEX_HOME` (default `~/.codex`): `config.toml`, `hooks.json` | `mcp`: a `[mcp_servers.engram-rust]` table; `hook`: the same `UserPromptSubmit` command |
+| `hermes` | `$HERMES_HOME` (default `~/.hermes`): `config.yaml` | `mcp`: `mcp_servers.engram` (or `engram-rust`); `hook`: a `hooks.pre_llm_call` command running `hermes-recall-hook` |
+| `opencode` | `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`): `opencode.json*`, `plugins/` | `mcp`: an `"engram…"` server key (the installer's own test); `plugin`: `plugins/engram-recall.ts`, or any plugin running `engram-recall-hook` |
+
+It describes the process that asks: Atlas runs `addons list` as itself, so an Atlas started under
+a different `HOME` or without `CLAUDE_CONFIG_DIR` reports `null` or `false` for a client wired
+somewhere else. The Atlas Add-ons page shows it as Connected / Not connected / Not detected on
+each agent card, with the pieces. It does not check that the client trusts the hook (Codex
+asks for that separately; `engram_codex.py status` does) or that the binary still runs.
+
+`sync` is the one kind in this table that IS configured under `addons:`: `addons.sync` is `none` (the
+default, today's behaviour) or `git`. An unrecognised value loads with sync off and is reported, like an
+unknown `addons.graph`: `addons.sync: unrecognised value 'x' (use none or git); sync is off until it is
+fixed` (in `addons list`, and in the daemon log).
 
 `engram-app addons list` prints the table (`--json` for scripts: `registry_version`, one row per add-on
 with its `compiled` flag, capabilities and `selected`, and a `config` block, excerpted below). It reads
@@ -241,7 +569,9 @@ does everywhere is under "The wiki add-on switch" in the wiki chapter below.
 
 ```json
 "config": { "loaded": true, "graph": { "addon": "sqlite", "raw": "sqlite",
-            "source": "addons", "ignored_graph_backend": null }, "unknown_keys": [] }
+            "source": "addons", "ignored_graph_backend": null },
+            "vector": { "addon": "qdrant", "raw": "qdrant", "source": "default", "enabled": false },
+            "unknown_keys": [] }
 ```
 
 `source` is `env`, `addons`, `graph_backend` or `default`; `addon` is `null` for a name this
@@ -389,7 +719,36 @@ recall:
     min_cosine: 0                # relevance floor; 0 = off (0.45 measured on bge-m3)
     floor_mode: shadow           # shadow = log only | enforce = drop under the floor
   graphiti_fuse: false           # graphiti add-on: fuse Graphiti with keyword + vector
+  graphiti_file_rank: count      # graphiti add-on: order files by fact count | best edge rank
+  vector:
+    max_query_chars: 0           # cap on the query text sent to the embedder; 0 = no cap
 ```
+
+**File order in Graphiti mode.** `recall.graphiti_file_rank` decides how the add-on orders the
+files of a recall. `count` (the default, and the order before 2.1) ranks a file by how many of
+the returned facts name it, so a file named by three weak facts outranks a file named by the one
+fact Graphiti ranked first. `best` ranks a file by its best (lowest) edge rank, the position of
+its best fact in Graphiti's own result list, and breaks a tie by fact count. The facts listed
+under each file, the `k` cut and the fused mode (`graphiti_fuse`, where this order is one RRF
+voter) work the same either way. The ordering runs in `graph/memory_graph_recall.py`, which reads
+the key from the `engram.yaml` the recall passes it (`ENGRAM_CONFIG`); an unknown word is
+`count`, never a load error. Re-run `install.sh` (or `update.sh`) so the installed script is the
+one that knows the key; an older script ignores it and keeps ordering by count.
+
+**Capping the embedded query.** The hook's vector leg has 2/5 of `inject.timeout_ms` to embed the
+prompt and search Qdrant. On a CPU embedder (bge-m3 on a CPU llama-server runs at about 110
+tokens/s) a prompt over roughly 350 characters misses that deadline, the leg reads
+`timed out after ...ms`, and the relevance floor logs those memories as `unknown`.
+`recall.vector.max_query_chars` truncates **only the text sent to the embedder**: the head of the
+prompt, cut on a word boundary (or at the limit when the first `max_query_chars` characters hold
+no whitespace), never inside a multi-byte character; the limit counts characters, and
+`embed.query_prefix` is added on top of it. The keyword leg, the graph fact read and the
+`query` echoed in the answer keep the whole prompt. It applies to the vector leg of the hook
+(fast) and of a full `memory_recall`, and to the full recall's native-graph semantic leg, because
+all of them embed the query the same way; `wiki_search` embeds its query untruncated (an explicit
+tool call has no 1 s deadline). `0` (the default) sends the whole prompt, as before; a value of
+about 300 keeps a CPU embedder inside its deadline. A shorter query embeds a little less of the
+prompt, so measure the floor (`inject.min_cosine`) again after turning it on.
 
 The legs of a recall run concurrently, so a recall costs its slowest leg. In the hook, the
 vector leg and the graph fact read each get 2/5 of `inject.timeout_ms` and the keyword leg 3/5,
@@ -737,6 +1096,122 @@ It is built to be cheap and quiet:
 
 A prompt shorter than 25 characters, or starting with `/` or `!`, is skipped.
 
+## Recall health (the observe add-ons)
+
+```yaml
+addons:
+  observe: [log, prometheus]     # default: none (off). log | prometheus | none
+```
+
+The recall hook can degrade without anyone noticing: with the vector leg timing out, the hook
+still answers from the keyword and graph legs, and the only trace used to be the shadow floor
+log, where "unknown" decisions piled up. The `observe` add-ons make that visible. Both are off
+unless `addons.observe` lists them, so an install that never mentions the key behaves exactly as
+before (no telemetry file, no `/metrics`).
+
+`addons.observe` is a **set** of names, not a selection (`graph`) or a mode (`wiki`): each
+listed add-on is on, independently. A YAML list is the normal spelling; one name or a
+comma-separated string (`log`, `"log, prometheus"`) works too. Nothing is on for: the key absent,
+null, `[]`, a blank string, `none`, `false` and the YAML 1.1 words `no` / `off` (matched exactly:
+`Log` is not `log`). A name that is not an observe add-on loads and is ignored, and
+`engram-app addons list` reports it, as it does for `addons.wiki`: a typo must not make the config
+fail to load, because that turns the recall hook off. `prometheus` without `log` is reported too
+(it has nothing to read). An engram older than 2.1 lists `observe` under "unknown keys" and
+ignores it.
+
+| add-on | does | needs |
+|---|---|---|
+| `log` | appends one JSON line per recall to `<log dir>/observe/recall.jsonl` | nothing |
+| `prometheus` | serves `GET /metrics` (Prometheus text) on `engram-app`, derived from that log | `log`, and `engram-app` running |
+
+### The `log` add-on
+
+The log directory is `ENGRAM_LOG_DIR` when set (the one the daemon and the Python tools use),
+else `<engram home>/logs`. Every recall appends one line: the prompt hook (`source: hook`, fast
+mode), the MCP tools `memory_recall` / `memory_recall_hybrid` (`mcp`) and `GET /api/v1/recall`
+(`api`), both full mode. `engram-recall` on the command line does not log.
+
+```json
+{"v":1,"ts":1733400000,"source":"hook","mode":"fast","outcome":"ok","tenant":"work","slug":"-root",
+ "prompt_chars":812,
+ "legs":{"keyword":{"status":"ok","ms":12,"hits":8},
+         "vector":{"status":"timeout","ms":1000,"hits":0,"reason":"timeout"},
+         "graph":{"status":"ok","ms":40,"hits":3}},
+ "fused":4,"results":4,"scored":0,
+ "floor":{"min_cosine":0.45,"mode":"shadow","kept":0,"dropped":0,"unknown":4},
+ "injected":3,"injected_facts":2,"total_ms":1003,"budget_ms":2500}
+```
+
+- `outcome` is `ok` (it answered; read the legs for what failed), `timeout` (the hook's whole
+  `recall.inject.timeout_ms` ran out: no `legs`, because nothing came back) or `error` (the
+  recall failed outright; `error` then holds a closed code: `store`, `tenant`, `config`,
+  `graphiti`, `timeout` or `other`).
+- A leg's `status` is `ok`, `timeout` (its own deadline: 2/5 of the hook budget for vector and
+  graph, 3/5 for keyword), `error` (it failed, or answered degraded), `skipped` (nothing to do:
+  no usable query words, the SQLite graph not built yet, a scope it must not serve) or `disabled`
+  (`vector_store.enabled: false`, or Graphiti's own ordering replaced the local legs). `reason`
+  appears for `timeout` and `error` only, from a closed list: `timeout`, `unreachable`, `auth`,
+  `addon`, `degraded`, `store`, `http`, `database`, `embedding`, `other`. `ms` is the leg's own
+  latency and `hits` what it returned (files; plus facts for the graph leg).
+- `fused` is how many files survived the fusion, `results` how many were read from the store and
+  `scored` how many of those carry a cosine. `floor` is present when `recall.inject.min_cosine` is
+  set (the hook only); it counts the floor's verdicts per memory, in shadow and enforce mode, before
+  anything is dropped. `injected` and `injected_facts` are what reached the model (for MCP and API
+  recalls, what the answer holds); `total_ms` is the caller's latency and `budget_ms` the hook's.
+- **Never in the file:** the prompt (only `prompt_chars`, its length in characters), memory names,
+  descriptions, bodies, facts, file names, or the text of an error (an error can echo the query;
+  only the closed `reason` survives). Tenant name and store slug are identifiers, not content.
+
+Writing is best effort and built to cost the hook nothing: one `write(2)` of one line to an
+`O_APPEND` file after the injection has been printed, no fsync, every failure (no directory, full
+disk, read-only mount) swallowed. The file is mode 0600 in a 0700 directory and rotates to
+`recall.jsonl.1` past 8 MiB, so it holds between 8 and 16 MiB (tens of thousands of recalls); the
+daemon's `logs` task only touches `*.log` and leaves it alone. The schema only ever gains
+fields; `v` bumps for a change a reader cannot ignore.
+
+Atlas reads it: **Recall health** in the navigation (`GET /api/atlas/recall-health?window=24h`,
+windows `30m`, `6h`, `7d`, ... up to 30 days) shows recalls and recalls per hour, per-leg p50/p95
+latency, timeout and error rates, the share of relevance-floor decisions that were `unknown`, the
+commonest failure and a time series. Without a log (the add-on is off, or nothing was recalled in
+the window) it answers `available: false` with a hint saying which.
+
+### The `prometheus` add-on
+
+`GET /metrics` on the engram HTTP API (`engram-app`, `127.0.0.1:8787` by default) answers
+Prometheus text exposition 0.0.4. It sits behind **the same bearer token as every other route**
+except `/healthz`; a scraper sends it:
+
+```yaml
+scrape_configs:
+  - job_name: engram
+    static_configs: [{targets: ["127.0.0.1:8787"]}]
+    authorization: {credentials_file: /root/.claude/engram-api.token}   # <engram home>/engram-api.token
+```
+
+While `addons.observe` does not list `prometheus` the route answers 404 with a hint (the config is
+read on every request, so no restart is needed). Series, all derived from the log:
+
+| metric | type | labels |
+|---|---|---|
+| `engram_recalls_total` | counter | `source`, `mode`, `outcome` |
+| `engram_recall_leg_total` | counter | `leg`, `status` (every leg x status is present, zero included) |
+| `engram_recall_leg_duration_seconds` | histogram | `leg` (only recalls where the leg ran) |
+| `engram_recall_duration_seconds` | histogram | `source` |
+| `engram_recall_injected_memories_total`, `engram_recall_injected_facts_total` | counter | |
+| `engram_recall_floor_total` | counter | `decision` (`kept`, `dropped`, `unknown`) |
+| `engram_observe_log_enabled` | gauge | 1 when `log` is on |
+| `engram_observe_log_parse_errors_total` | counter | |
+
+Why the log and not in-process counters: the recalls worth counting happen in other processes.
+The hook is a one-shot process per prompt and the MCP server one per session, so a counter inside
+`engram-app` (the only long-lived process) would see none of them; the log is the one place every
+recall already lands. `engram-app` keeps a byte offset into it and folds each scrape's new lines
+into cumulative counters, so a scrape costs the lines written since the last. The first scrape
+after a start reads what the retained log holds; a restart is an ordinary counter reset. A line
+written while a rotation happens between two scrapes can be missed, so scrape more often than the
+log rotates. Label values come from closed sets (anything else is `other`), so a corrupt line cannot
+add series.
+
 ## Graph file
 `~/.claude/index/graph.db` holds the graph (see above). `ENGRAM_GRAPH_DB` points the readers
 and the writer at another file. There is no graph service to start and no password. (Under
@@ -880,6 +1355,7 @@ appears.
 | Layer | Mechanism |
 |---|---|
 | Qdrant | A collection per tenant (`engram_memory__<name>`, `engram_wiki__<name>`). The name comes from the resolved tenant, so reaching another identity's vectors means *naming* its collection rather than forgetting a filter. |
+| SQLite vectors | The same, as a file per tenant and corpus (`index/vector-engram_memory__<name>.db`, `index/vector-engram_wiki__<name>.db`) when `addons.vector: sqlite`. |
 | SQLite graph | A `tenant` and a `slug` column on every table, and in every query. |
 | Markdown store | A slug belongs to exactly one tenant. An explicit `--slug` naming another identity's store is refused, not filtered — the store is read straight off disk, where no database filter would help. |
 | Vault | Every path is canonicalized and verified to resolve inside the tenant's vault, so a symlink pointing at another vault is refused. Agent writes are confined again, to `agent_subtree`. |
@@ -892,11 +1368,20 @@ reindexed into the per-tenant collection (`engram-index`), and the graph re-sync
 new tenant (`engram-native-graph-sync`). A slug claimed by two tenants fails config
 validation, because that is exactly the leak the model exists to prevent.
 
+**Finding stores no tenant owns.** A store under `~/.claude/projects/*/memory` whose slug is in
+no tenant's `slugs:` is refused by recall, the indexer and the graph, so on a tenanted install it
+is easy to forget. The Atlas **Tenants** page lists them under "Unassigned stores" (slug, memory
+count, last modified, newest first), from the read-only `GET /api/atlas/unassigned-stores`
+(`stores`, `count`, `memories`, `hint`; `enabled: false` and no stores on an untenanted install,
+where the legacy tenant owns every store). Nothing there changes anything: to assign a store, add
+its slug to a tenant's `slugs:` and migrate it as above. A symlinked `memory` directory that
+points at another store is listed once, under the real directory.
+
 ## The wiki corpus (Obsidian vaults)
 
 A tenant's `vault:` points at an Obsidian vault, indexed **read-only** apart from
 one agent-writable subtree. It is a separate corpus from memories: its own Qdrant
-collection, its own payload shape, its own MCP tools.
+collection (or SQLite file under `addons.vector: sqlite`), its own payload shape, its own MCP tools.
 
 Separate on purpose. A memory is one atomic fact; a wiki chunk is a fragment of a
 long document. Fusing them into one ranking would let a 40-chunk page outvote every
@@ -978,7 +1463,8 @@ a tenant has a vault), when no tenant is on (one log line under `true`, none und
 when the vectors are off or the embedding provider is one the Rust indexer cannot serve. It
 returns failure (retried at the next tick) when `engram.yaml` does not load, when the wiki is on
 and `engram-wiki-index` is not installed (the log says to run `install.sh`; this used to be a
-silent skip), when Qdrant is down, when a child fails, and when a child exits 4: the daemon
+silent skip), when Qdrant is down (only when `addons.vector` is `qdrant`: the embedded store is a file, so there
+is nothing to probe), when a child fails, and when a child exits 4: the daemon
 only starts tenants it read as on, so a refusal means the two parsers disagree or the config
 changed during the pass, and the log line is `wiki: engram-wiki-index refused <tenant>, which
 the daemon read as on: <reason>`. The health line carries `wiki` (`mode` and the count of
@@ -1048,6 +1534,31 @@ a heading copied from `wiki_search` or `wiki_fetch` output still resolves, and i
 matching" error lists redacted breadcrumbs. This is a behaviour change from 1.x, where the
 search result carried the raw text.
 
+**Search quality (2.1).** Two keys shape what `wiki_search` returns; both default to the 2.0
+behaviour.
+
+```yaml
+recall:
+  wiki_max_chunks_per_page: 0    # at most N chunks of one page per answer; 0 = no cap
+vector_store:
+  recall:
+    wiki_threshold:              # min cosine for a wiki chunk; unset = no threshold
+```
+
+- `recall.wiki_max_chunks_per_page` stops one long page from filling the whole answer with its
+  own sections. The fused ranking (keyword and vector, RRF) is walked in order; a chunk whose
+  page already has N chunks in the answer is skipped and the next candidate takes its place, so
+  the answer still has `k` hits when the vault holds that many. To make that possible both legs
+  look twice as deep (6 x `k` candidates instead of 3 x `k`) while the cap is on. `0` is no
+  cap. With the cap, fewer than `k` hits come back only when fewer than `k` chunks survive the
+  cap among the candidates.
+- `vector_store.recall.wiki_threshold` is sent to Qdrant as `score_threshold` on the wiki chunk
+  search, so a chunk scoring under it never reaches the answer. Unset (the default) sends no
+  threshold. It is separate from `vector_store.recall.threshold`, which has only ever applied to
+  the memory corpus, because wiki chunks and memories score on different scales. A set value
+  is honoured as written (`0` included); it applies to the vector leg only, so the keyword leg
+  still answers when nothing clears it. Measure before setting one, as for `threshold`.
+
 ### Agent writes
 
 Only under `<vault>/<agent_subtree>` (default `_agent/`). Four independent guards, then one more check on the path itself:
@@ -1081,8 +1592,8 @@ not edit; that guarantee does **not** extend to widening the subtree.
 
 A daily [restic](https://restic.net) backup of the **authoritative** data — the
 `.md` memory stores and the Obsidian vaults, plus `engram.yaml`
-so a restore stands the system back up. The Qdrant index and the SQLite graph are **not**
-backed up: they are rebuildable from the `.md` store (`--rebuild`, and a graph sync that
+so a restore stands the system back up. The vector index (Qdrant, or the `vector-*.db` files)
+and the SQLite graph are **not** backed up: they are rebuildable from the `.md` store (`--rebuild`, and a graph sync that
 re-runs the LLM per memory), so backing them up would be redundant weight.
 
 Off by default. The daemon's `backup` task no-ops until you enable it and supply
@@ -1137,6 +1648,147 @@ yourself — restoring memories in place would be destructive.
 `.obsidian/` and `.trash/`), `engram.yaml`, and `graph/.env`. Transcripts
 (`*.jsonl`) and the rebuildable indexes are excluded.
 
+
+## Store sync (the `sync/git` add-on)
+
+An off-box, **versioned** copy of the memory stores in a git remote you own (a private repo on any
+git host, or a bare repo on another machine), with a safe restore. Off by default; nothing here runs
+until `addons.sync: git` and `sync.remote` are set. It is the cheap, readable counterpart of the
+encrypted restic backup above: every sync is a commit, so `git log -p` is the history of every
+memory, and a restore takes one store (or one older version of it) back without restic.
+
+```yaml
+addons:
+  sync: git                    # none (default) | git
+sync:
+  remote: git@github.com:me/engram-memory.git   # required; an ssh URL, https URL, or a path
+  branch: main                 # default main
+  interval_seconds: 79200      # default 79200 (22 h): the daemon's "daily"
+  include_staging: false       # default false: copy .staging/ candidates too
+  tenants: [alpha, beta]       # default: every tenant
+  author: { name: engram sync, email: engram-sync@localhost }   # the commit identity
+```
+
+| key | default | meaning |
+|---|---|---|
+| `addons.sync` | `none` | `none` or `git`. Anything else loads with sync off and a reported problem. |
+| `sync.remote` | none, **required** | The git remote. An ssh URL (`git@host:me/r.git`, `ssh://...`), `https://host/...`, `git://`, `file://` or a plain path. A remote that embeds credentials (`https://user:token@host/`, `ssh://user:pw@host/`), starts with `-`, or uses a remote helper (`ext::...`) is refused. |
+| `sync.branch` | `main` | The branch pushed. |
+| `sync.interval_seconds` | `79200` | Minimum seconds between daemon runs. The daemon only looks at a task when its timer ticks (the shipped systemd timer, `engram.timer`, fires once a day at 05:00; the container loop every 60 s), so this is a floor, not a schedule. `daemon.intervals.sync` overrides it. |
+| `sync.include_staging` | `false` | Also copy each store's `.staging/` (quarantined harvest candidates). Turning it off again removes them from the tip; history keeps them. |
+| `sync.tenants` | all | Which tenants to copy. Names must exist under `tenants:`. |
+| `sync.author` | `engram sync <engram-sync@localhost>` | `name` and `email` of the commits (author and committer). |
+
+**Set-up with an ssh remote.** Create an empty private repo, then give this box a key that can push
+to it and nothing else (a deploy key with write access on GitHub, or a dedicated user on your own
+server). The daemon has no terminal, so the key must work without a prompt: an unencrypted key, or
+an agent. Test it as the daemon's user, then turn it on:
+
+```
+git ls-remote git@github.com:me/engram-memory.git     # must answer without asking anything
+# engram.yaml: addons.sync: git and the sync: block above
+engram_sync.py push        # the first run; the daemon repeats it daily
+engram_sync.py status
+```
+
+git never prompts (`GIT_TERMINAL_PROMPT=0`, no controlling terminal) and uses your ssh config and
+credential helpers as they are. **No credentials are ever stored in `engram.yaml`**, and any URL
+shown in output, logs or errors has its userinfo replaced by `***`.
+
+### What is synced
+
+The working repo is `~/.claude/sync/repo` (`ENGRAM_SYNC_DIR` moves `sync/`), laid out as
+`<tenant>/<slug>/<file>.md` (`_untenanted/<slug>/` on an install without tenants), plus a
+`.engram-sync.json` marker. Per store only regular `.md` files are copied, up to 1 MiB each; hidden
+directories (`.quarantine`, `.trash`, `.approvals`, `.expired`), symlinks and other file types never
+are. A store that no tenant claims is not copied (the daemon's rule everywhere). One commit per run
+that changed something, `sync: +added ~changed -deleted across N store(s)`; an unchanged run makes no
+commit and pushes nothing.
+
+**Not synced, on purpose:** the graph databases (SQLite, Neo4j, Graphiti) and the vector indexes
+(Qdrant) are derived from the stores and rebuilt by the daemon's `graph` and `vector` tasks (or a
+re-index) after a restore; Obsidian vaults, `engram.yaml` and credentials. For those, and for an
+encrypted copy, use "Backups". The graphiti add-on's opt-in `export/<tenant>/` (a local, derived copy
+of one tenant's graph group, `daemon.graphiti_export`) is unrelated: it never leaves the box and sync
+does not read it.
+
+### The secret gate
+
+Every file is scanned with `engram_secrets` **before** it is written to the working repo, with the
+gate `memory_stage_apply` applies to what enters a store (every `SECRET_RE` match is a finding,
+except public values such as EVM and chain addresses and `originSessionId` metadata; recognised
+credentials always are). The file **name** is scanned too. A file with a finding is **refused**: not
+copied, not committed. The run still pushes everything else and exits `4`; the daemon logs it and
+stamps the run. Refusals are reported as `path (line N)`, in the output, in `status` and in
+`~/.claude/sync/state.json`, **never the value** (a file name that is itself the secret is masked).
+A file that was clean when it was synced and later gains a secret keeps its last committed version in
+the repo; fix the file and the next run syncs it. If the scanner cannot be loaded nothing is synced.
+
+**Last line of defence.** Just before every commit the staged blobs themselves (the index, not the
+working tree) are scanned with the same gate. A flagged file is unstaged and put back to its last
+committed version (removed if it never had one), the rest is committed, and the run exits `4`; if the
+index still holds a secret after that, the run aborts with nothing committed. This is also why a
+refused file's copy in the working repo is reset to the committed version instead of left modified.
+
+**Source stores are read without following links.** Each live store is opened below the engram dir
+with `O_NOFOLLOW` at `projects/`, the slug and `memory`, and read through directory descriptors;
+symlinked files and sub-directories inside a store are skipped, never followed. A store that is
+reached through a symlink is read only when it is an alias of **another store of the same selected
+tenant** (then it is skipped and the canonical store is synced once, under its own name). A link to
+anywhere else, another tenant's store included, is refused: reported as `REFUSED store <tenant>/<slug>`,
+never read, exit `4`, and its copy in the repo is left alone. Tenant selection therefore cannot be
+bypassed with a link.
+
+### The remote moved
+
+History is never rewritten and there is no force push. Before touching anything a run asks the remote
+for the branch tip and fetches it. If the remote has commits the working repo lacks (another box, a
+web edit) the run **stops with exit 3 before it mirrors or commits anything**, so nothing is lost
+and nothing is half done, and says how to look (`git -C ~/.claude/sync/repo log --oneline
+HEAD..origin/main`). The daemon reports the task as failed until you act. To continue over a remote
+that is strictly ahead, run `engram_sync.py push --fast-forward` (moves the working repo to the
+remote tip, then adds the new commit on top; the stores are the source of truth for the paths they
+own). A **diverged** history is never merged automatically: reconcile it in the working repo by hand.
+A fresh box (no working repo yet) adopts the remote history instead of diverging from it. An
+unreachable remote exits 1 after committing locally; the next run pushes both. A store directory that
+is missing, or that has no files while the repo holds some, is left alone (`--allow-empty-store`
+lets an empty store delete its copy).
+
+### The remote is not trusted
+
+The working repo holds whatever the remote holds. A fetched tree that contains a symlink or a
+submodule is **refused before it is checked out** (exit 1, nothing mirrored, nothing pushed), git runs
+with `core.symlinks=false`, and every read and write in the working repo and in a restore destination
+uses no-follow directory descriptors with exclusively created temp files: a symlink in any tenant,
+store or sub-directory component, or a plain file replaced by a link, is refused instead of followed.
+`restore --apply` checks every component of every destination (the `projects/<slug>/memory` path
+below the engram dir, sub-directories, files) before it takes the backup or writes the first file; a
+store you keep behind a symlink is therefore refused, so restore with `--to` and move the files.
+
+### Operating it
+
+```
+engram_sync.py push [--fast-forward] [--allow-empty-store] [--json]
+engram_sync.py status [--json]      # last push, pending changes, remote reachable? (pushes nothing)
+engram_sync.py restore --tenant T --slug S [--at COMMIT] [--to DIR | --apply [--force]] [--dry-run]
+```
+
+Exit codes: `0` done, `1` failed (unreachable remote, git error), `2` bad config or usage, `3` the
+remote moved or diverged, `4` pushed, but the secret scanner refused files.
+
+**Restore** never writes by accident. With neither `--to` nor `--apply` it is a dry run that lists the
+files. `--to DIR` writes the store's files into an **empty or new** directory (refused otherwise, and
+for a symlink), so you can diff and move them yourself. `--apply` writes into the live store path of a
+configured store: it refuses a non-empty store; `--force` first takes a backup with
+`engram_backup.py backup` (so restic must be set up, with its environment present) and stops, changing
+nothing, if that backup fails. Files are replaced one by one, atomically; files that are not in the
+snapshot are never deleted. `--at` takes a commit, branch or tag (default: the newest known). A box with no
+working repo fetches it from the remote first. After a restore the graph and vector indexes catch up
+on their own, or re-index at once. Store slugs begin with a dash (`-root-proj`): `--slug -root-proj` works.
+
+**Python and git.** `engram_sync.py` needs Python 3.9 or newer, PyYAML (to read `engram.yaml`, like
+`engram_backup.py`) and a `git` on the PATH; nothing else. It runs git with explicit `-C`, no shell, no
+hooks, no user attributes or excludes, and only the file, git, ssh, http and https transports.
 
 ## SilverBullet (browser editor over the vaults)
 

@@ -1,3 +1,5 @@
+pub mod rerank;
+
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;

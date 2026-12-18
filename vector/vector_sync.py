@@ -5,6 +5,8 @@ The .md store is the source of truth; Qdrant is a rebuildable semantic index ove
 it (parallels graph_sync.py for Neo4j). Sha-synced: only new/changed files get
 re-embedded. Every command is a clean no-op when the vector store is disabled or
 Qdrant is unreachable, so save/delete hooks and the daemon never fail because of it.
+QDRANT ONLY: with `addons.vector: sqlite` every command reports that and does nothing —
+the embedded store is the Rust indexer's (engram-index).
 
   --insert [--only F.md ...]  embed+upsert NEW/CHANGED memories; drop points whose
                               .md no longer exists. --only limits to named files
@@ -213,6 +215,11 @@ def cmd_status() -> int:
     if not memory_ai.vector_enabled(cfg):
         print(f"store memories: {len(files)}")
         print("vector store:   disabled (pure-markdown fallback)")
+        return 0
+    not_ours = vc.qdrant_only_reason(cfg)
+    if not_ours:
+        print(f"store memories: {len(files)}")
+        print(f"vector store:   not served by this tool — {not_ours}")
         return 0
     try:
         store = _store()

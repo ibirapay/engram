@@ -10,6 +10,8 @@ Covers:
   * fixture parity of graph_raw / graph_addon / graph_source;
   * fixture parity of the wiki mode (`wiki_modes`, `wiki_cases`): the word table, the
     canonical `raw`, the source, the tenants the wiki is on for and the problem text;
+  * fixture parity of the store-sync mode (`sync_modes`, `sync_cases`): the word table, the
+    canonical `raw`, the source and the problem text;
   * the operator hint for a selection this install cannot run (graph_refusal), which
     is source-aware and never recommends engram-graph-to-sqlite for a Graphiti graph;
   * the daemon: graph_backend() honours addons.graph, task_graph() refuses a non-sqlite
@@ -189,6 +191,21 @@ def test_wiki_cases_match_the_fixture():
         check(f"{name}: an unknown tenant is off", addons.wiki_on(cfg, "no-such-tenant"), False)
 
 
+def test_embed_providers_match_the_fixture():
+    fixture = json.loads((ROOT / "tests" / "fixtures" / "embed_providers.json").read_text())
+    check("embed providers", list(addons.EMBED_PROVIDERS), fixture["embed_providers"])
+    check("embed aliases", addons.EMBED_ALIASES, fixture["embed_aliases"])
+    for case in fixture["embed_cases"]:
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        check(f"embed case {case['name']}", addons.embed_provider(cfg), case["expected_provider"])
+    # degenerate configs never raise and fall back to the default
+    for cfg in (None, {}, {"embed": None}, {"embed": "x"}, {"embed": {"provider": 3}},
+                {"backend": None}, {"backend": ""}):
+        check(f"embed degenerate {cfg!r}", addons.embed_provider(cfg), "ollama")
+    check("embed degenerate with another backend",
+          addons.embed_provider({"backend": "claude", "embed": {"provider": None}}), "fastembed")
+
+
 def test_wiki_degenerate_configs():
     # Nothing here raises, and nothing is on.
     for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"wiki": None}},
@@ -211,6 +228,93 @@ def test_wiki_degenerate_configs():
     check("bool false", addons.wiki_raw({"addons": {"wiki": False}}), "false")
     check("mapping", addons.wiki_raw({"addons": {"wiki": {"a": 1}}}), "(a mapping)")
     check("list", addons.wiki_raw({"addons": {"wiki": [1]}}), "(a list)")
+
+
+# ---- the vector add-on -------------------------------------------------------
+def test_vector_cases_match_the_fixture():
+    check("vector_addons", list(addons.VECTOR_ADDONS), FIXTURE["vector_addons"])
+    check("vector default", addons.VECTOR_DEFAULT, FIXTURE["vector_default"])
+    cases = FIXTURE["vector_selection_cases"]
+    assert len(cases) >= 8, len(cases)
+    for case in cases:
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        name = case["name"]
+        check(f"{name}: raw", addons.vector_raw(cfg), case["expected_raw"])
+        check(f"{name}: addon", addons.vector_addon(cfg), case["expected_addon"])
+        check(f"{name}: source", addons.vector_source(cfg), case["expected_source"])
+        check(f"{name}: loads", addons.config_error(cfg), None)
+        refusal = addons.vector_refusal(cfg)
+        if case["expected_addon"] is None:
+            want = FIXTURE["vector_unknown_hint"].replace("{raw}", case["expected_raw"])
+            check(f"{name}: hint", refusal, want)
+        else:
+            check(f"{name}: no hint", refusal, None)
+    for spelling in FIXTURE["vector_rejected_spellings"]:
+        stripped = spelling.strip()
+        if stripped:
+            check(f"rejected {spelling!r}", addons.vector_addon({"addons": {"vector": spelling}}), None)
+        else:
+            # blank means "not written": the default
+            check(f"blank {spelling!r}", addons.vector_addon({"addons": {"vector": spelling}}), "qdrant")
+    for case in FIXTURE["vector_unloadable_cases"]:
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        error = addons.config_error(cfg)
+        check(f"{case['name']}: config_error", bool(error) and "addons.vector must be a string" in error, True)
+    for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"vector": 7}}):
+        check(f"degenerate {cfg!r}", addons.vector_raw(cfg), "qdrant")
+        check(f"degenerate {cfg!r} source", addons.vector_source(cfg), "default")
+
+
+def test_vector_db_names_match_the_fixture():
+    cases = FIXTURE["vector_db_names"]["cases"]
+    assert len(cases) >= 6, len(cases)
+    for collection, filename in cases:
+        check(f"vector_db_name({collection!r})", addons.vector_db_name(collection), filename)
+    # injective: an encoded name never equals a raw one
+    check("injective", addons.vector_db_name("a b") != addons.vector_db_name("a%20b"), True)
+
+
+def test_sync_word_table_matches_the_fixture():
+    modes = FIXTURE["sync_modes"]
+    check("sync modes", list(addons.SYNC_MODES), modes["names"])
+    check("sync default", addons.SYNC_DEFAULT, modes["default"])
+    table = {}
+    for canonical, words in modes["words"].items():
+        for word in words:
+            table[word] = canonical
+    check("sync words", addons.SYNC_WORDS, table)
+    for word, canonical in table.items():
+        for spelled in (word, "  " + word + "\t"):
+            cfg = {"addons": {"sync": spelled}}
+            check(f"sync word {spelled!r}", addons.sync_mode(cfg), canonical)
+            check(f"sync word {spelled!r} raw", addons.sync_raw(cfg), canonical)
+            check(f"sync word {spelled!r} enabled", addons.sync_enabled(cfg), canonical == "git")
+    for word in modes["rejected"]:
+        cfg = {"addons": {"sync": word}}
+        if word.strip():
+            check(f"sync rejected {word!r}", addons.sync_mode(cfg), None)
+            check(f"sync rejected {word!r} enabled", addons.sync_enabled(cfg), False)
+        else:
+            check(f"sync blank {word!r}", addons.sync_mode(cfg), "none")
+
+
+def test_sync_cases_match_the_fixture():
+    cases = FIXTURE["sync_cases"]
+    assert len(cases) >= 15, len(cases)
+    for case in cases:
+        name = case["name"]
+        cfg = yaml.safe_load(case["yaml"]) or {}
+        check(f"{name}: loads", addons.config_error(cfg), None)
+        check(f"{name}: raw", addons.sync_raw(cfg), case["expected_raw"])
+        check(f"{name}: mode", addons.sync_mode(cfg), case["expected_mode"])
+        check(f"{name}: source", addons.sync_source(cfg), case["expected_source"])
+        check(f"{name}: problem", addons.sync_problem(cfg), case["expected_problem"])
+        check(f"{name}: enabled", addons.sync_enabled(cfg), case["expected_mode"] == "git")
+    # Nothing here raises, and nothing is on.
+    for cfg in ({}, None, {"addons": None}, {"addons": "x"}, {"addons": {"sync": None}}):
+        check(f"sync degenerate {cfg!r}", (addons.sync_mode(cfg), addons.sync_enabled(cfg)), ("none", False))
+    # a config Rust would refuse is never "on"
+    check("sync on an unloadable config", addons.sync_enabled({"addons": {"graph": 3, "sync": "git"}}), False)
 
 
 def test_degenerate_configs_resolve_to_the_default():
@@ -599,6 +703,11 @@ def main():
     test_wiki_word_table_matches_the_fixture()
     test_wiki_cases_match_the_fixture()
     test_wiki_degenerate_configs()
+    test_embed_providers_match_the_fixture()
+    test_vector_cases_match_the_fixture()
+    test_vector_db_names_match_the_fixture()
+    test_sync_word_table_matches_the_fixture()
+    test_sync_cases_match_the_fixture()
     test_degenerate_configs_resolve_to_the_default()
     test_shipped_example_selects_sqlite()
     test_refusal_wording_is_source_aware()
@@ -617,7 +726,7 @@ def main():
         for line in FAILURES:
             print("  " + line)
         sys.exit(1)
-    print("ok — engram_addons parity with the shared fixture (graph and wiki); the daemon and Atlas honour addons.graph")
+    print("ok — engram_addons parity with the shared fixture (graph, wiki and sync); the daemon and Atlas honour addons.graph")
 
 
 if __name__ == "__main__":

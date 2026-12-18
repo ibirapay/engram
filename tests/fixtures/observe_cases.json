@@ -1,0 +1,227 @@
+{
+ "doc": "addons.observe (the observe add-ons, a SET of names; default empty). Shared by crates/engram-config (Config::observe_selection / observe_problem) and tests/test_observe_config.py (bin/engram_addons.py observe_selection / observe_problem). yaml = engram.yaml text; expected_enabled = the add-ons that are on in registry order (log, prometheus); expected_unknown = entries that are not observe add-ons, as written and trimmed (a boolean or an unquoted yes/on/off as true/false, a number as text, (a list), (a mapping)); expected_source = addons (a value was written, [] and none included) | default (absent, null or blank); expected_problem = the pinned problem text or null. An unrecognised entry never fails the load: it is ignored and reported.",
+ "cases": [
+  {
+   "name": "no addons block is empty",
+   "yaml": "backend: ollama\n",
+   "expected_enabled": [],
+   "expected_unknown": [],
+   "expected_source": "default",
+   "expected_problem": null
+  },
+  {
+   "name": "a list with one name",
+   "yaml": "backend: ollama\naddons:\n  observe: [log]\n",
+   "expected_enabled": [
+    "log"
+   ],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "both names",
+   "yaml": "backend: ollama\naddons:\n  observe: [log, prometheus]\n",
+   "expected_enabled": [
+    "log",
+    "prometheus"
+   ],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "registry order, not written order",
+   "yaml": "backend: ollama\naddons:\n  observe: [prometheus, log]\n",
+   "expected_enabled": [
+    "log",
+    "prometheus"
+   ],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "one name as a string",
+   "yaml": "backend: ollama\naddons:\n  observe: log\n",
+   "expected_enabled": [
+    "log"
+   ],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "a comma separated string",
+   "yaml": "backend: ollama\naddons:\n  observe: \"log, prometheus\"\n",
+   "expected_enabled": [
+    "log",
+    "prometheus"
+   ],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "the word none",
+   "yaml": "backend: ollama\naddons:\n  observe: none\n",
+   "expected_enabled": [],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "unquoted off (a YAML 1.1 boolean in PyYAML)",
+   "yaml": "backend: ollama\naddons:\n  observe: off\n",
+   "expected_enabled": [],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "unquoted no",
+   "yaml": "backend: ollama\naddons:\n  observe: no\n",
+   "expected_enabled": [],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "false",
+   "yaml": "backend: ollama\naddons:\n  observe: false\n",
+   "expected_enabled": [],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "an empty list is an explicit empty set",
+   "yaml": "backend: ollama\naddons:\n  observe: []\n",
+   "expected_enabled": [],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "a blank string is nothing said",
+   "yaml": "backend: ollama\naddons:\n  observe: \"\"\n",
+   "expected_enabled": [],
+   "expected_unknown": [],
+   "expected_source": "default",
+   "expected_problem": null
+  },
+  {
+   "name": "null is nothing said",
+   "yaml": "backend: ollama\naddons:\n  observe: null\n",
+   "expected_enabled": [],
+   "expected_unknown": [],
+   "expected_source": "default",
+   "expected_problem": null
+  },
+  {
+   "name": "prometheus alone has nothing to report",
+   "yaml": "backend: ollama\naddons:\n  observe: [prometheus]\n",
+   "expected_enabled": [
+    "prometheus"
+   ],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": "addons.observe has prometheus without log: /metrics is derived from the recall log, so it has nothing to report"
+  },
+  {
+   "name": "an unknown name is ignored and reported",
+   "yaml": "backend: ollama\naddons:\n  observe: [log, bogus]\n",
+   "expected_enabled": [
+    "log"
+   ],
+   "expected_unknown": [
+    "bogus"
+   ],
+   "expected_source": "addons",
+   "expected_problem": "addons.observe: unrecognised 'bogus' (use log, prometheus, or none); it is ignored"
+  },
+  {
+   "name": "two unknown names",
+   "yaml": "backend: ollama\naddons:\n  observe: [bogus, other]\n",
+   "expected_enabled": [],
+   "expected_unknown": [
+    "bogus",
+    "other"
+   ],
+   "expected_source": "addons",
+   "expected_problem": "addons.observe: unrecognised 'bogus', 'other' (use log, prometheus, or none); they are ignored"
+  },
+  {
+   "name": "matching is exact: no case folding",
+   "yaml": "backend: ollama\naddons:\n  observe: [Log]\n",
+   "expected_enabled": [],
+   "expected_unknown": [
+    "Log"
+   ],
+   "expected_source": "addons",
+   "expected_problem": "addons.observe: unrecognised 'Log' (use log, prometheus, or none); it is ignored"
+  },
+  {
+   "name": "duplicates collapse",
+   "yaml": "backend: ollama\naddons:\n  observe: [log, log]\n",
+   "expected_enabled": [
+    "log"
+   ],
+   "expected_unknown": [],
+   "expected_source": "addons",
+   "expected_problem": null
+  },
+  {
+   "name": "true is not a name",
+   "yaml": "backend: ollama\naddons:\n  observe: true\n",
+   "expected_enabled": [],
+   "expected_unknown": [
+    "true"
+   ],
+   "expected_source": "addons",
+   "expected_problem": "addons.observe: unrecognised 'true' (use log, prometheus, or none); it is ignored"
+  },
+  {
+   "name": "unquoted yes is reported as true",
+   "yaml": "backend: ollama\naddons:\n  observe: yes\n",
+   "expected_enabled": [],
+   "expected_unknown": [
+    "true"
+   ],
+   "expected_source": "addons",
+   "expected_problem": "addons.observe: unrecognised 'true' (use log, prometheus, or none); it is ignored"
+  },
+  {
+   "name": "a number is not a name",
+   "yaml": "backend: ollama\naddons:\n  observe: 3\n",
+   "expected_enabled": [],
+   "expected_unknown": [
+    "3"
+   ],
+   "expected_source": "addons",
+   "expected_problem": "addons.observe: unrecognised '3' (use log, prometheus, or none); it is ignored"
+  },
+  {
+   "name": "a mapping is not a name",
+   "yaml": "backend: ollama\naddons:\n  observe: {log: true}\n",
+   "expected_enabled": [],
+   "expected_unknown": [
+    "(a mapping)"
+   ],
+   "expected_source": "addons",
+   "expected_problem": "addons.observe: unrecognised '(a mapping)' (use log, prometheus, or none); it is ignored"
+  },
+  {
+   "name": "a boolean inside a list",
+   "yaml": "backend: ollama\naddons:\n  observe: [log, off]\n",
+   "expected_enabled": [
+    "log"
+   ],
+   "expected_unknown": [
+    "false"
+   ],
+   "expected_source": "addons",
+   "expected_problem": "addons.observe: unrecognised 'false' (use log, prometheus, or none); it is ignored"
+  }
+ ]
+}

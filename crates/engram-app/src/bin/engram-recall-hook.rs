@@ -7,7 +7,8 @@
 
 use clap::Parser;
 use engram_config::{Config, FloorMode};
-use engram_hybrid::{Output, ResultItem, recall_fast};
+use engram_hybrid::observe::{self, FloorCounts, Observation, Outcome, Source};
+use engram_hybrid::{Output, ResultItem, recall_fast_pool};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -129,6 +130,13 @@ async fn run() {
         .as_ref()
         .map(|config| config.recall.inject.clone())
         .unwrap_or_default();
+    // `addons.observe: [log]`: one telemetry line per recall. Read here, while the
+    // config is still in hand; a config that does not load has it off.
+    let observe_on = config.as_ref().is_ok_and(|config| {
+        config
+            .observe_selection()
+            .has(engram_config::ObserveAddon::Log)
+    });
     if !inject.enabled {
         return;
     }
@@ -189,6 +197,8 @@ async fn run() {
         .join("logs")
         .join("rust-recall-inject");
     let state_path = state_dir.join(format!("{session}.json"));
+    let tenant_name = tenant.name().map(str::to_string);
+    let prompt_chars = prompt.chars().count();
     sweep_stale_state(&state_dir);
     let mut seen = load_seen(&state_path);
 
@@ -196,31 +206,67 @@ async fn run() {
     // same as having no timeout from the user's point of view.
     //
     // recall_fast, not recall: the full path adds the graph's keyword and semantic
-    // legs, which this per-prompt budget does not need.
+    // legs, which this per-prompt budget does not need. The `_pool` form: with a
+    // reranker (`addons.rerank`) it returns the reranked candidates, so the floor below
+    // can drop a memory and the next candidate takes its place; without one it is
+    // exactly `k` results, as before. Either way `k` is applied after the floor.
+    let k = inject.k.max(1);
     let budget = Duration::from_millis(inject.timeout_ms.max(250));
     let started = std::time::Instant::now();
     let recalled = tokio::time::timeout(
         budget,
-        recall_fast(&config_path, &tenant, &slug, prompt, inject.k.max(1)),
+        recall_fast_pool(&config_path, &tenant, &slug, prompt, k),
     )
     .await;
     let elapsed = started.elapsed();
     let floor = inject.floor();
+    // The telemetry line, minus what is decided after the recall (see `observe::complete`).
+    let observation = |outcome, output, floor| Observation {
+        source: Source::Hook,
+        tenant: tenant_name.as_deref(),
+        slug: &slug,
+        prompt_chars,
+        outcome,
+        output,
+        floor,
+        injected: 0,
+        injected_facts: 0,
+        total_ms: elapsed.as_millis() as u64,
+        budget_ms: Some(budget.as_millis() as u64),
+    };
     let mut result = match recalled {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
             if let Some(floor) = floor {
-                let record = floor_record(&session, &slug, prompt, floor, elapsed, Err(&error));
+                let record = floor_record(
+                    &session,
+                    &slug,
+                    prompt,
+                    Some(floor),
+                    k,
+                    elapsed,
+                    Err(&error),
+                );
                 append_floor_log(&state_dir, &record);
             }
+            observe::record_error(observe_on, &observation(Outcome::Error, None, None), &error);
             return;
         }
         Err(_) => {
             if let Some(floor) = floor {
                 let reason = format!("timed out after {}ms", budget.as_millis());
-                let record = floor_record(&session, &slug, prompt, floor, elapsed, Err(&reason));
+                let record = floor_record(
+                    &session,
+                    &slug,
+                    prompt,
+                    Some(floor),
+                    k,
+                    elapsed,
+                    Err(&reason),
+                );
                 append_floor_log(&state_dir, &record);
             }
+            observe::record(observe_on, &observation(Outcome::Timeout, None, None));
             return;
         }
     };
@@ -228,15 +274,40 @@ async fn run() {
     // The relevance floor runs BEFORE the per-session dedup: a memory it drops is not
     // marked seen, so it can still be injected later in the session when a prompt is
     // actually about it.
-    if let Some(floor) = floor {
-        let record = floor_record(&session, &slug, prompt, floor, elapsed, Ok(&result));
-        append_floor_log(&state_dir, &record);
-        if floor.1 == FloorMode::Enforce {
-            result
-                .results
-                .retain(|item| floor_decision(item, floor.0) != Decision::Drop);
+    let counts = floor.map(|floor| floor_counts(&result.results, floor));
+    // Built while the output is whole; the injected counts are filled in at the exits.
+    let line = observe_on.then(|| {
+        observe::build_record(
+            &observation(Outcome::Ok, Some(&result), counts),
+            observe::now_secs(),
+        )
+    });
+    let finish = |injected: usize, injected_facts: usize| {
+        if let Some(line) = line {
+            observe::complete(
+                true,
+                line,
+                injected,
+                injected_facts,
+                started.elapsed().as_millis() as u64,
+            );
         }
+    };
+    // The log is the floor's shadow log, and it also records what the reranker did
+    // (`legs.rerank` exists only when `addons.rerank` is selected), so a reranker can be
+    // evaluated with the floor off.
+    if floor.is_some() || result.legs.contains_key("rerank") {
+        let record = floor_record(&session, &slug, prompt, floor, k, elapsed, Ok(&result));
+        append_floor_log(&state_dir, &record);
     }
+    if let Some(floor) = floor
+        && floor.1 == FloorMode::Enforce
+    {
+        result
+            .results
+            .retain(|item| floor_decision(item, floor.0) != Decision::Drop);
+    }
+    result.results.truncate(k);
 
     let facts = fresh_facts(&result.facts, &seen, inject.max_facts);
     let fresh = result
@@ -245,6 +316,7 @@ async fn run() {
         .filter(|item| seen.insert(item.file.clone()))
         .collect::<Vec<_>>();
     if fresh.is_empty() && facts.is_empty() {
+        finish(0, 0);
         return;
     }
     seen.extend(facts.iter().map(|fact| fact_key(fact)));
@@ -267,6 +339,8 @@ async fn run() {
         }
     }
     println!("</relevant-memory>");
+    // After the injection is written: telemetry never delays the answer.
+    finish(fresh.len(), facts.len());
 }
 
 /// Graph facts not yet injected this session, capped by recall.inject.max_facts.
@@ -297,6 +371,29 @@ fn floor_decision(item: &ResultItem, floor: f64) -> Decision {
     }
 }
 
+/// What the floor makes of every recalled memory, for the telemetry line. Counted
+/// whether the floor is in shadow or enforce mode, and before enforcement drops any.
+fn floor_counts(items: &[ResultItem], (min_cosine, mode): (f64, FloorMode)) -> FloorCounts {
+    let mut counts = FloorCounts {
+        min_cosine,
+        mode: match mode {
+            FloorMode::Shadow => "shadow",
+            FloorMode::Enforce => "enforce",
+        },
+        kept: 0,
+        dropped: 0,
+        unknown: 0,
+    };
+    for item in items {
+        match floor_decision(item, min_cosine) {
+            Decision::Keep => counts.kept += 1,
+            Decision::Drop => counts.dropped += 1,
+            Decision::Unknown => counts.unknown += 1,
+        }
+    }
+    counts
+}
+
 /// Characters of the (redacted) prompt kept in the floor log: enough to label the
 /// prompt later, not a transcript.
 const FLOOR_LOG_PROMPT_CHARS: usize = 300;
@@ -307,11 +404,18 @@ const FLOOR_LOG_MAX_BYTES: u64 = 4 << 20;
 /// One floor-log line: what was recalled, each memory's score and the decision, the
 /// legs' statuses and the elapsed time — the data for calibrating the floor and for
 /// the hook's latency under load. Written in shadow and enforce mode alike.
+///
+/// `floor` is `None` when only the reranker asked for the line (`min_cosine` unset):
+/// `floor` is then `null`, `mode` is `off` and every `decision` is `null`. With a
+/// reranker the line also carries, per item, `rerank_score` and `injected` (whether the
+/// memory is among the `k` the hook injects, before the per-session dedup), and a
+/// `rerank` object with the call's `ms`, `k` and the candidates `min_score` `dropped`.
 fn floor_record(
     session: &str,
     slug: &str,
     prompt: &str,
-    (floor, mode): (f64, FloorMode),
+    floor: Option<(f64, FloorMode)>,
+    k: usize,
     elapsed: Duration,
     result: Result<&Output, &str>,
 ) -> serde_json::Value {
@@ -328,10 +432,11 @@ fn floor_record(
         "session": session,
         "slug": slug,
         "prompt": prompt,
-        "floor": floor,
-        "mode": match mode {
-            FloorMode::Shadow => "shadow",
-            FloorMode::Enforce => "enforce",
+        "floor": floor.map(|(floor, _)| floor),
+        "mode": match floor.map(|(_, mode)| mode) {
+            Some(FloorMode::Shadow) => "shadow",
+            Some(FloorMode::Enforce) => "enforce",
+            None => "off",
         },
         "elapsed_ms": elapsed.as_millis() as u64,
     });
@@ -339,19 +444,37 @@ fn floor_record(
         Ok(output) => {
             record["legs"] = serde_json::json!(output.legs);
             record["facts"] = serde_json::json!(output.facts.len());
+            let reranked = output.legs.contains_key("rerank");
+            let enforcing = matches!(floor, Some((_, FloorMode::Enforce)));
+            let mut eligible = 0;
             record["items"] = output
                 .results
                 .iter()
                 .map(|item| {
-                    serde_json::json!({
+                    let decision = floor.map(|(floor, _)| floor_decision(item, floor));
+                    let mut entry = serde_json::json!({
                         "file": item.file,
                         "sources": item.sources,
                         "cosine": item.cosine,
                         "cosine_at_most": item.cosine_at_most,
-                        "decision": format!("{:?}", floor_decision(item, floor)).to_lowercase(),
-                    })
+                        "decision": decision.map(|decision| format!("{decision:?}").to_lowercase()),
+                    });
+                    if reranked {
+                        let kept = !(enforcing && decision == Some(Decision::Drop));
+                        eligible += usize::from(kept);
+                        entry["rerank_score"] = serde_json::json!(item.rerank_score);
+                        entry["injected"] = serde_json::json!(kept && eligible <= k);
+                    }
+                    entry
                 })
                 .collect();
+            if reranked {
+                record["rerank"] = serde_json::json!({
+                    "ms": output.rerank_ms,
+                    "k": k,
+                    "dropped": output.rerank_dropped,
+                });
+            }
         }
         Err(error) => record["error"] = serde_json::json!(error),
     }
@@ -461,6 +584,7 @@ fn sweep_stale_state(dir: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn unattributed_facts_are_injected_once_per_session() {
@@ -483,6 +607,7 @@ mod tests {
             facts: Vec::new(),
             cosine,
             cosine_at_most,
+            rerank_score: None,
         }
     }
 
@@ -518,6 +643,29 @@ mod tests {
     }
 
     #[test]
+    fn floor_counts_tally_the_three_decisions() {
+        let items = [
+            item("keep.md", Some(0.7), None),
+            item("drop.md", Some(0.2), None),
+            item("bound.md", None, Some(0.1)),
+            item("unknown.md", None, None),
+            item("unknown2.md", None, Some(0.9)),
+        ];
+        let counts = floor_counts(&items, (0.45, FloorMode::Shadow));
+        assert_eq!(
+            (counts.kept, counts.dropped, counts.unknown),
+            (1, 2, 2),
+            "{counts:?}"
+        );
+        assert_eq!(counts.mode, "shadow");
+        assert_eq!(counts.min_cosine, 0.45);
+        assert_eq!(
+            floor_counts(&[], (0.45, FloorMode::Enforce)).mode,
+            "enforce"
+        );
+    }
+
+    #[test]
     fn a_floor_record_carries_scores_decisions_and_a_redacted_prompt() {
         let output = Output {
             query: String::new(),
@@ -528,6 +676,7 @@ mod tests {
             facts: vec!["f".into()],
             neighbours: Vec::new(),
             legs: [("vector".to_string(), "ok".to_string())].into(),
+            ..Output::default()
         };
         let prompt = format!(
             "use api_key=sk-proj-abcdefghijklmnopqrstuvwxyz1234 then {}",
@@ -537,7 +686,8 @@ mod tests {
             "s1",
             "-root",
             &prompt,
-            (0.45, FloorMode::Shadow),
+            Some((0.45, FloorMode::Shadow)),
+            4,
             Duration::from_millis(42),
             Ok(&output),
         );
@@ -555,13 +705,87 @@ mod tests {
             "s1",
             "-root",
             "p",
-            (0.45, FloorMode::Enforce),
+            Some((0.45, FloorMode::Enforce)),
+            4,
             Duration::from_millis(2500),
             Err("timed out after 2500ms"),
         );
         assert_eq!(failed["mode"], "enforce");
         assert_eq!(failed["error"], "timed out after 2500ms");
         assert!(failed.get("items").is_none());
+    }
+
+    /// With a reranker the floor sees the whole pool and `k` is taken after it: an
+    /// enforced drop is replaced by the next candidate, and the line says which `k` the
+    /// hook injects and what the reranker scored.
+    #[test]
+    fn a_reranked_record_marks_what_is_injected_after_the_floor() {
+        let mut low = item("low.md", Some(0.2), None);
+        low.rerank_score = Some(7.5);
+        let mut mid = item("mid.md", Some(0.6), None);
+        mid.rerank_score = Some(3.0);
+        let mut high = item("high.md", Some(0.7), None);
+        high.rerank_score = Some(-1.0);
+        let output = Output {
+            query: String::new(),
+            results: vec![low, mid, high, item("tail.md", Some(0.9), None)],
+            facts: Vec::new(),
+            neighbours: Vec::new(),
+            legs: [("rerank".to_string(), "ok".to_string())].into(),
+            rerank_dropped: Vec::new(),
+            rerank_ms: Some(31),
+            ..Output::default()
+        };
+        let line = |floor| {
+            floor_record(
+                "s",
+                "-p",
+                "p",
+                floor,
+                2,
+                Duration::from_millis(5),
+                Ok(&output),
+            )
+        };
+        let enforced = line(Some((0.45, FloorMode::Enforce)));
+        let flags: Vec<bool> = enforced["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["injected"].as_bool().unwrap())
+            .collect();
+        assert_eq!(flags, [false, true, true, false]);
+        assert_eq!(enforced["items"][0]["decision"], "drop");
+        assert_eq!(enforced["items"][0]["rerank_score"], 7.5);
+        assert_eq!(enforced["rerank"]["ms"], 31);
+        assert_eq!(enforced["rerank"]["k"], 2);
+        // shadow: nothing is dropped, so the first two are the injected ones
+        let shadow = line(Some((0.45, FloorMode::Shadow)));
+        assert_eq!(shadow["items"][0]["injected"], true);
+        assert_eq!(shadow["items"][2]["injected"], false);
+        // no floor at all: decisions are null, the rest is as above
+        let none = line(None);
+        assert_eq!(none["mode"], "off");
+        assert!(none["floor"].is_null());
+        assert!(none["items"][0]["decision"].is_null());
+        assert_eq!(none["items"][1]["injected"], true);
+        // a recall without a reranker has none of these keys
+        let plain = Output {
+            legs: HashMap::new(),
+            ..output
+        };
+        let record = floor_record(
+            "s",
+            "-p",
+            "p",
+            Some((0.45, FloorMode::Shadow)),
+            2,
+            Duration::from_millis(5),
+            Ok(&plain),
+        );
+        assert!(record.get("rerank").is_none());
+        assert!(record["items"][0].get("rerank_score").is_none());
+        assert!(record["items"][0].get("injected").is_none());
     }
 
     #[test]

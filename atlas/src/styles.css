@@ -394,3 +394,19 @@ button, select { cursor: pointer; }
 .addon-card .metadata div { grid-template-columns: 110px minmax(0, 1fr); }
 @media (max-width: 1100px) { .addon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 700px) { .addon-grid { grid-template-columns: 1fr; } .addon-kind .section-heading > span { display: none; } }
+
+/* Recall health: metric cards, a small bar series, and the per-leg table (llm-table). */
+.recall-cards { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.recall-cards .metric-card strong { font-size: 22px; }
+.recall-panel { padding: 14px 16px; margin: 14px 0; }
+.recall-legend { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; }
+.recall-legend .dot + .dot, .recall-legend .dot:not(:first-child) { margin-left: 10px; }
+.recall-series { display: flex; align-items: flex-end; gap: 2px; height: 96px; margin-top: 10px; }
+.recall-bar { flex: 1 1 0; min-width: 2px; height: 100%; display: flex; flex-direction: column-reverse; justify-content: flex-start; }
+.recall-bar-ok { background: var(--status-indexed); border-radius: 2px 2px 0 0; opacity: .8; }
+.recall-bar-bad { background: var(--status-stale); border-radius: 2px 2px 0 0; }
+.recall-bar:hover span { opacity: 1; filter: brightness(1.2); }
+.recall-meta { margin-top: 16px; }
+.recall-meta div { grid-template-columns: 170px minmax(0, 1fr); }
+@media (max-width: 1100px) { .recall-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 700px) { .recall-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .recall-meta div { grid-template-columns: 1fr; } }

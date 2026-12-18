@@ -197,6 +197,39 @@ pub fn graph_db_path(config: &Path) -> PathBuf {
         .join("graph.db")
 }
 
+/// The SQLite vector store for one collection (`addons.vector: sqlite`):
+/// `<engram home>/index/vector-<collection>.db`, next to the config.
+///
+/// One file per tenant and corpus, because the collection name IS the tenant boundary
+/// (see `engram_tenant::Tenant::memory_collection`): reaching another identity's
+/// vectors means naming its file, not forgetting a filter. The collection is
+/// percent-encoded byte by byte (everything but `A-Z a-z 0-9 _ . ~ -` becomes `%XX`),
+/// which is `urllib.parse.quote(name, safe="")`, so the Python side computes the same
+/// name; it is also injective, so two collections can never share a file. The pairs in
+/// `tests/fixtures/addon_aliases.json` (`vector_db_names`) pin both implementations.
+pub fn vector_db_path(config: &Path, collection: &str) -> PathBuf {
+    config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .join("index")
+        .join(vector_db_name(collection))
+}
+
+/// The file name [`vector_db_path`] uses.
+pub fn vector_db_name(collection: &str) -> String {
+    let mut name = String::from("vector-");
+    for byte in collection.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'~' | b'-') {
+            name.push(byte as char);
+        } else {
+            name.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    name.push_str(".db");
+    name
+}
+
 /// Where the persistent keyword index for `slug` lives: `<engram home>/index/`, next
 /// to the config. NOT inside the store: the store is mirrored and scanned as Markdown,
 /// and this file is derived and rebuildable.
@@ -438,6 +471,30 @@ fn home_dir() -> PathBuf {
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// The vector store's file name is the fixture's, which the Python twin reads too.
+    #[test]
+    fn the_vector_db_name_matches_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/addon_aliases.json"))
+                .unwrap();
+        let cases = fixture["vector_db_names"]["cases"].as_array().unwrap();
+        assert!(cases.len() >= 6);
+        for case in cases {
+            let collection = case[0].as_str().unwrap();
+            assert_eq!(vector_db_name(collection), case[1].as_str().unwrap());
+        }
+        assert_eq!(
+            vector_db_path(Path::new("/home/a/.claude/engram.yaml"), "engram_memory__w"),
+            Path::new("/home/a/.claude/index/vector-engram_memory__w.db")
+        );
+        assert_eq!(
+            vector_db_path(Path::new("engram.yaml"), "engram_wiki"),
+            Path::new("./index/vector-engram_wiki.db")
+        );
+        // injective: the encoded `%` keeps an encoded name from colliding with a raw one
+        assert_ne!(vector_db_name("a b"), vector_db_name("a%20b"));
+    }
 
     /// A hook is TOLD its project directory; it must not guess from its own cwd.
     ///
