@@ -582,11 +582,14 @@ mod tests {
     /// with prose — both must parse, not freeze the sync (2026-12-11 outage).
     #[test]
     fn fenced_and_padded_extraction_is_accepted() {
-        let fenced = parse_extraction("```json\n{\"facts\":[\"a durable claim\"],\"triples\":[]}\n```")
-            .expect("fenced JSON rejected");
+        let fenced =
+            parse_extraction("```json\n{\"facts\":[\"a durable claim\"],\"triples\":[]}\n```")
+                .expect("fenced JSON rejected");
         assert_eq!(fenced.facts, vec!["a durable claim".to_string()]);
-        let padded = parse_extraction("Sure!\n{\"facts\":[\"a durable claim\"],\"triples\":[]}\nHope this helps.")
-            .expect("prose-padded JSON rejected");
+        let padded = parse_extraction(
+            "Sure!\n{\"facts\":[\"a durable claim\"],\"triples\":[]}\nHope this helps.",
+        )
+        .expect("prose-padded JSON rejected");
         assert_eq!(padded.facts.len(), 1);
         // A fence around TRUNCATED JSON is still a failure.
         assert!(parse_extraction("```json\n{\"facts\": [\"a\"], \"triples\": \n```").is_err());
