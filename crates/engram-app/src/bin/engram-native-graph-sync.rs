@@ -360,11 +360,22 @@ async fn sync_memory(
 /// degrading to a facts-only extraction with zero triples that was then stamped
 /// current — so a model having a bad day permanently erased a memory's triples.
 /// Returning `Err` leaves the memory unstamped and therefore retryable.
+///
+/// The local llama.cpp model wraps otherwise-valid JSON in markdown fences
+/// (```json … ```) despite the "Return JSON only" instruction — since ~2026-12-11
+/// every nightly extraction failed on the fence and the graph froze at "synced 0".
+/// Slicing first-`{`…last-`}` tolerates fences, think-blocks and trailing prose
+/// while keeping the fail-closed contract: anything that is still not one JSON
+/// object remains an error and stays retryable.
 fn parse_extraction(raw: &str) -> Result<Extraction, String> {
-    serde_json::from_str::<Extraction>(raw).map_err(|error| {
+    let candidate = match (raw.find('{'), raw.rfind('}')) {
+        (Some(start), Some(end)) if end > start => &raw[start..=end],
+        _ => raw,
+    };
+    serde_json::from_str::<Extraction>(candidate).map_err(|error| {
         format!(
             "fact extraction returned unparseable JSON ({error}): {}",
-            raw.trim().chars().take(200).collect::<String>()
+            candidate.trim().chars().take(200).collect::<String>()
         )
     })
 }
@@ -479,6 +490,20 @@ mod tests {
     fn a_well_formed_empty_extraction_is_accepted() {
         let parsed = parse_extraction("{\"facts\":[],\"triples\":[]}").unwrap();
         assert!(parsed.facts.is_empty() && parsed.triples.is_empty());
+    }
+
+    /// The local model fences its JSON (```json … ```) and sometimes pads it
+    /// with prose — both must parse, not freeze the sync (2026-12-11 outage).
+    #[test]
+    fn fenced_and_padded_extraction_is_accepted() {
+        let fenced = parse_extraction("```json\n{\"facts\":[\"a durable claim\"],\"triples\":[]}\n```")
+            .expect("fenced JSON rejected");
+        assert_eq!(fenced.facts, vec!["a durable claim".to_string()]);
+        let padded = parse_extraction("Sure!\n{\"facts\":[\"a durable claim\"],\"triples\":[]}\nHope this helps.")
+            .expect("prose-padded JSON rejected");
+        assert_eq!(padded.facts.len(), 1);
+        // A fence around TRUNCATED JSON is still a failure.
+        assert!(parse_extraction("```json\n{\"facts\": [\"a\"], \"triples\": \n```").is_err());
     }
 
     fn triple(
