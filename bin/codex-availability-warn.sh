@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # codex-availability-warn.sh — SessionStart hook.
-# Makes the otherwise-silent Codex fail-open VISIBLE on the TUI:
-#  1. If last night's unattended memory apply ran while Codex was unavailable
-#     (gate failed open), warn once and clear the marker.
-#  2. If the Codex advisor is unavailable right now, warn that the pre-commit/
-#     deploy review gate is failing open (commits + nightly apply go unreviewed).
+# Makes an unavailable code-advisor VISIBLE on the TUI (the file name is historical: the
+# Codex CLI is no longer the engine, and settings.json/install.sh point at this path):
+#  1. If last night's unattended memory apply ran while the code-advisor was unavailable,
+#     warn once and clear the marker.
+#  2. If the code-advisor is unavailable right now (`--status` exits non-zero), warn that
+#     reviews cannot run.
 # Read-only, fast, fail-quiet. Plain stdout is surfaced at session start.
 set -uo pipefail
 export PATH="$HOME/.local/bin:$PATH"
@@ -22,23 +23,23 @@ NIGHTLY_DIR="$CLAUDE_HOME/logs/fixation/nightly"
 MARK="$NIGHTLY_DIR/.codex-was-down"
 DEFER="$NIGHTLY_DIR/.deferred-for-human"
 
-# 1. Nightly fail-open marker (one-shot) — Codex was UNAVAILABLE, gate ran blind.
+# 1. Nightly marker (one-shot) — the code-advisor was unavailable; the marker says what the run did.
 if [[ -f "$MARK" ]]; then
   WHEN="$(cat "$MARK" 2>/dev/null)"
-  echo "⚠️  Last night's memory apply ran WITHOUT Codex review (advisor was unavailable${WHEN:+, run $WHEN}). Review ~/.claude/logs/fixation/nightly/latest/REPORT.md"
+  echo "⚠️  Last night's memory maintenance had no code-advisor review${WHEN:+: $WHEN}. Details: ~/.claude/logs/fixation/nightly/latest/REPORT.md"
   rm -f "$MARK" 2>/dev/null
 fi
 
-# 2. Deferred-for-human marker (one-shot) — Codex WORKED and flagged items the
+# 2. Deferred-for-human marker (one-shot) — the code-advisor WORKED and flagged items the
 # nightly agent did NOT apply; they await your manual decision this morning.
 if [[ -f "$DEFER" ]]; then
   SUMMARY="$(cat "$DEFER" 2>/dev/null)"
-  echo "🟡 Last night's memory maintenance DEFERRED ${SUMMARY:-some decisions} for your manual review (Codex/agent would not auto-apply). Act via /memory-curate — details: ~/.claude/logs/fixation/nightly/latest/REPORT.md"
+  echo "🟡 Last night's memory maintenance DEFERRED ${SUMMARY:-some decisions} for your manual review (code-advisor/agent would not auto-apply). Act via /memory-curate — details: ~/.claude/logs/fixation/nightly/latest/REPORT.md"
   rm -f "$DEFER" 2>/dev/null
 fi
 
-# 2. Current Codex availability.
-if ! timeout 12 python3 "$ADVISOR" --status 2>/dev/null | grep -qi "logged in"; then
-  echo "⚠️  Codex advisor UNAVAILABLE — the pre-commit/deploy review gate is FAILING OPEN (commits + the nightly memory apply proceed UNREVIEWED). Fix: codex login status"
+# 3. Current code-advisor availability. Judge by EXIT CODE, never by the status text.
+if ! timeout 20 python3 "$ADVISOR" --status >/dev/null 2>&1; then
+  echo "⚠️  code-advisor UNAVAILABLE — reviews cannot run (the nightly memory maintenance stays plan-only). Check: python3 $ADVISOR --status"
 fi
 exit 0
